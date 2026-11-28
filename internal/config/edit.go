@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"unicode"
@@ -41,7 +42,13 @@ var secretSettings = map[string]bool{"notify_urls": true, "media_server_token": 
 // lockedSettings cannot be changed through the API.
 var lockedSettings = map[string]bool{
 	"api_listen": true, "api_key": true, "api_hosts": true, "network_hosts": true, "web_ui": true,
-	"folder_roots": true,
+	"folder_roots": true, "api_locked": true,
+}
+
+// locked reports whether key cannot be changed through the API: always,
+// or because api_locked in s (mymule.conf, the environment applied) says so.
+func locked(key string, s Settings) bool {
+	return lockedSettings[key] || slices.Contains(s.APILocked, key)
 }
 
 var boolSettings = map[string]bool{"kad": true, "upnp": true, "sharing": true, "share_downloads": true, "web_ui": true, "arr_support": true, "update_check": true}
@@ -64,6 +71,10 @@ func ReadSettingsForEdit() ([]SettingInfo, error) {
 	if _, err := parseSettings(string(data), &s); err != nil {
 		return nil, fmt.Errorf("%s: %w", p, err)
 	}
+	withEnv := s
+	if err := applyEnv(&withEnv, os.LookupEnv); err != nil {
+		return nil, err
+	}
 	d := Defaults()
 	var out []SettingInfo
 	for _, st := range settingsDoc {
@@ -74,7 +85,7 @@ func ReadSettingsForEdit() ([]SettingInfo, error) {
 		case intSettings[st.key]:
 			kind = "int"
 		}
-		si := SettingInfo{Key: st.key, Value: st.value(s), Default: st.value(d), Comment: st.comment, Kind: kind, Locked: lockedSettings[st.key]}
+		si := SettingInfo{Key: st.key, Value: st.value(s), Default: st.value(d), Comment: st.comment, Kind: kind, Locked: locked(st.key, withEnv)}
 		if st.key == "api_key" {
 			si.Value, si.Default = "", "" // never sent out
 		}
@@ -138,6 +149,15 @@ func UpdateSettings(values map[string]string, check FolderCheck) error {
 	cur := Defaults()
 	if _, err := parseSettings(text, &cur); err != nil {
 		return fmt.Errorf("%s: %w", p, err)
+	}
+	withEnv := cur
+	if err := applyEnv(&withEnv, os.LookupEnv); err != nil {
+		return err
+	}
+	for k := range values {
+		if locked(k, withEnv) {
+			return fmt.Errorf("%s: %w", k, ErrLockedSetting)
+		}
 	}
 	for _, st := range settingsDoc { // in a fixed order
 		v, ok := values[st.key]

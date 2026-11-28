@@ -73,6 +73,10 @@ type Settings struct {
 	// the data folder and download_dir. Only mymule.conf sets them.
 	FolderRoots []string
 
+	// APILocked are more settings the web interface and the API may not
+	// change (besides the ones that never can). Only mymule.conf sets it.
+	APILocked []string
+
 	// WebUI serves the web interface on api_listen. Off by default.
 	WebUI bool
 
@@ -213,6 +217,8 @@ var settingsDoc = []setting{
 		func(s Settings) string { return strings.Join(s.NetworkHosts, ", ") }},
 	{"folder_roots", "Folders where the web interface may put category folders, and the\ndownload, temporary and shared folders, separated by ';' (e.g. /data).\nInside MyMule's folder and download_dir is always fine. Anywhere else is\nrefused: those folders get files from the network as they come, and a file\nin the wrong folder could be run by the system.",
 		func(s Settings) string { return strings.Join(s.FolderRoots, "; ") }},
+	{"api_locked", "More settings the web interface and the API may not change, separated\nby commas (e.g. notify_urls, media_server_url): whoever holds api_key could\nelse send notifications, or the media server token, somewhere else.\napi_listen, api_key, api_hosts, network_hosts, folder_roots, web_ui and\nthis one can only be changed here anyway.",
+		func(s Settings) string { return strings.Join(s.APILocked, ", ") }},
 	{"web_ui", "Web interface in your browser, on the api_listen address\n(e.g. http://127.0.0.1:4711/). Log in with api_key. true or false.",
 		func(s Settings) string { return strconv.FormatBool(s.WebUI) }},
 	{"tmdb_api_key", "Movie and series data and posters for the web interface come from TMDB\n(themoviedb.org). Empty = use MyMule's own key. Put your own key here,\nor off to use only Wikidata (no posters).",
@@ -495,6 +501,18 @@ func parseSettings(text string, s *Settings) (map[string]bool, error) {
 					s.NetworkHosts = append(s.NetworkHosts, h)
 				}
 			}
+		case "api_locked":
+			s.APILocked = nil
+			for _, k := range strings.Split(val, ",") {
+				k = strings.ToLower(strings.TrimSpace(k))
+				if k == "" {
+					continue
+				}
+				if !isSetting(k) {
+					return present, fmt.Errorf("line %d: api_locked: no setting is called %q", line, k)
+				}
+				s.APILocked = append(s.APILocked, k)
+			}
 		case "folder_roots":
 			s.FolderRoots = nil
 			for _, d := range strings.Split(val, ";") {
@@ -634,4 +652,14 @@ func checkSettings(s Settings) error {
 		return fmt.Errorf("port %d is the API's (api_listen): choose another one", s.Port)
 	}
 	return mediaserver.Check(s.MediaServer, s.MediaServerURL, s.MediaServerToken)
+}
+
+// isSetting reports whether key is the name of a setting.
+func isSetting(key string) bool {
+	for _, st := range settingsDoc {
+		if st.key == key {
+			return true
+		}
+	}
+	return false
 }

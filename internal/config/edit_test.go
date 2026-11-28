@@ -267,3 +267,42 @@ func TestUpdateSettingsInsideDataFolderChecked(t *testing.T) {
 		t.Fatal("mymule.conf changed")
 	}
 }
+
+// api_locked in mymule.conf (or the environment) keeps more settings from
+// being changed through the API, and is itself locked; a name that is no
+// setting is an error, not a lock that silently does nothing.
+func TestAPILocked(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("MYMULE_HOME", home)
+	p := filepath.Join(home, SettingsFile)
+	os.WriteFile(p, []byte("api_key = example-key-0123456789\napi_locked = notify_urls, Media_Server_URL\n"), 0o600)
+
+	for _, k := range []string{"notify_urls", "media_server_url", "api_locked"} {
+		if err := UpdateSettings(map[string]string{k: "x"}, okFolder); !errors.Is(err, ErrLockedSetting) {
+			t.Errorf("%s changed: %v", k, err)
+		}
+	}
+	if err := UpdateSettings(map[string]string{"nick": "Example"}, okFolder); err != nil {
+		t.Fatal(err)
+	}
+	list, err := ReadSettingsForEdit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, si := range list {
+		want := si.Key == "notify_urls" || si.Key == "media_server_url" || lockedSettings[si.Key]
+		if si.Locked != want {
+			t.Errorf("%s: locked %v", si.Key, si.Locked)
+		}
+	}
+
+	t.Setenv("MYMULE_API_LOCKED", "nick")
+	if err := UpdateSettings(map[string]string{"nick": "Other"}, okFolder); !errors.Is(err, ErrLockedSetting) {
+		t.Errorf("nick locked in the environment changed: %v", err)
+	}
+
+	var s Settings
+	if _, err := parseSettings("api_locked = notify_url\n", &s); err == nil {
+		t.Fatal("a misspelt setting was taken")
+	}
+}

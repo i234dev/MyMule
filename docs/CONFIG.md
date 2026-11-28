@@ -41,6 +41,7 @@ api_key = (random)      # generated on first run, required by the API
 api_hosts =            # extra names the API/web answer to (NAS name, proxy domain)
 network_hosts =        # Windows: computers whose \\host\share folders may be library folders
 folder_roots =         # where the web interface may put category, download and shared folders (e.g. /data)
+api_locked =           # more settings the web interface may not change (e.g. notify_urls, media_server_url)
 web_ui = false         # true: web interface at http://127.0.0.1:4711/
 tmdb_api_key =         # empty: MyMule's TMDB key; your own key; or off
 arr_support = false    # true: Radarr/Sonarr/Prowlarr support (see ARR.md)
@@ -229,6 +230,12 @@ What is up to you:
   gave them, so in the wrong folder (a web server's, one the system runs
   files from at login...) they could be run. Hidden files (`.something`)
   are never moved into a category's folder.
+- **Settings the web interface can't change.** `api_listen`, `api_key`,
+  `api_hosts`, `network_hosts`, `folder_roots`, `web_ui` and `api_locked`
+  are only changed in `mymule.conf`. List more in `api_locked` to keep
+  them there too: for example `notify_urls, media_server, media_server_url`,
+  so that whoever has the `api_key` can't send notifications, or the media
+  server token, to an address of their own.
 - **New versions.** With `update_check` (on by default), MyMule asks
   GitHub once a day for the number of the latest release and says in the
   web interface, the log and `mymule doctor` when a newer one is out. It

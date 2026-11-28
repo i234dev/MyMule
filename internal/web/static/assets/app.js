@@ -231,6 +231,7 @@ const STRINGS = {
     "kad.error": "Kad: not running",
     "server.lowhint": "LowID: other users can't connect to you. Forward the port in your router.",
     "err.network": "Can't reach MyMule. Is it running?",
+    "lang.switch": "View in English",
   },
   es: {
     "login.label": "Clave de la API",
@@ -458,10 +459,17 @@ const STRINGS = {
     "kad.error": "Kad: no funciona",
     "server.lowhint": "LowID: los demás no pueden conectar contigo. Abre el puerto en el router.",
     "err.network": "No se puede conectar con MyMule. ¿Está en marcha?",
+    "lang.switch": "Ver en español",
   },
 };
-const LANG = (navigator.languages || [navigator.language || "en"])
-  .map(l => l.slice(0, 2).toLowerCase()).find(l => STRINGS[l]) || "en";
+// The language chosen with the EN/ES button, else the browser's first
+// one the interface has. (navigator.languages can be empty, with some
+// privacy extensions: then navigator.language.)
+function savedLang() {
+  try { return localStorage.getItem("mymule.lang"); } catch { return null; }
+}
+const LANG = [savedLang(), ...(navigator.languages || []), navigator.language, "en"]
+  .filter(Boolean).map(l => l.slice(0, 2).toLowerCase()).find(l => STRINGS[l]);
 document.documentElement.lang = LANG;
 // Titles of movies and series are asked for in the browser's language,
 // even when the interface itself isn't translated to it.
@@ -478,6 +486,18 @@ function translatePage() {
   document.querySelectorAll("[data-t]").forEach(n => { n.textContent = t(n.dataset.t); });
   document.querySelectorAll("[data-tp]").forEach(n => { n.placeholder = t(n.dataset.tp); });
 }
+
+// The EN/ES buttons (header and login): they show the other language and
+// switch to it, remembered in this browser.
+document.querySelectorAll(".lang-toggle").forEach(b => {
+  const other = Object.keys(STRINGS).find(l => l !== LANG) || "en";
+  b.textContent = other.toUpperCase();
+  b.title = STRINGS[other]["lang.switch"] || "";
+  b.addEventListener("click", () => {
+    try { localStorage.setItem("mymule.lang", other); } catch {}
+    location.reload();
+  });
+});
 
 // ---------- Helpers ----------
 const $ = sel => document.querySelector(sel);

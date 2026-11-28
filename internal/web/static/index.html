@@ -18,7 +18,8 @@
 <body>
 <div id="login" class="login" hidden>
   <form id="login-form" class="card login-card">
-    <div class="brand big"><img src="/assets/icon.svg" alt="" width="40" height="40"><span>MyMule</span></div>
+    <div class="login-head"><div class="brand big"><img src="/assets/icon.svg" alt="" width="40" height="40"><span>MyMule</span></div>
+      <button class="ghost small lang-toggle" type="button"></button></div>
     <label for="login-key" data-t="login.label">API key</label>
     <input id="login-key" type="password" autocomplete="current-password" required autofocus>
     <p class="hint" data-t="login.hint">It is the api_key line in mymule.conf, next to the program.</p>
@@ -39,6 +40,7 @@
       <span id="chip-up" class="chip" title=""></span>
       <a id="chip-update" class="chip chip-update" hidden target="_blank" rel="noopener noreferrer"></a>
     </div>
+    <button class="ghost small lang-toggle" type="button"></button>
     <button id="logout" class="ghost small" data-t="logout">Log out</button>
   </header>
 

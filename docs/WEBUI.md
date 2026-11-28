@@ -73,7 +73,8 @@ searches and sources use all servers anyway.
 ## Phones and the app
 
 It works on phones, follows the system's light or dark theme and is shown
-in English or Spanish depending on the browser's language.
+in English or Spanish depending on the browser's language; the EN/ES
+button at the top switches it, remembered in that browser.
 
 It can be **installed as an app** (with its own icon and window, and it
 opens even without a network, showing the last page): browsers allow that

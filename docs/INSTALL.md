@@ -175,6 +175,21 @@ repository and the exact commit it was built from. With the GitHub CLI:
 gh attestation verify mymule-v1.3.9-linux-amd64.tar.gz --repo i234dev/MyMule
 ```
 
+Without a GitHub account, with [cosign](https://docs.sigstore.dev/cosign/system_config/installation/):
+`SHA256SUMS` is signed too (`SHA256SUMS.sigstore.json`, next to it in the
+release). Download both into the folder with the file, then:
+
+```sh
+cosign verify-blob --bundle SHA256SUMS.sigstore.json \
+  --certificate-identity-regexp '^https://github.com/i234dev/MyMule/\.github/workflows/ci\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  SHA256SUMS
+sha256sum --ignore-missing -c SHA256SUMS   # macOS: shasum -a 256 --ignore-missing -c SHA256SUMS
+```
+
+The first command checks that `SHA256SUMS` was signed by this repository's
+release workflow; the second, that your file is the one it lists.
+
 The Windows and macOS binaries are not signed with a commercial
 certificate, so Windows SmartScreen or macOS Gatekeeper may warn the
 first time you run them; the attestation above is how to check them.

@@ -67,7 +67,9 @@ func summarize(list []kad.Note) Notes {
 			byHash[n.UserHash] = u
 			users = append(users, u)
 		}
-		if n.Node.IsValid() {
+		// Only the nodes that gave this same note back it up: one that
+		// answers first with another rating must not borrow the others'.
+		if n.Node.IsValid() && n.Rating == u.note.Rating && n.Comment == u.note.Comment {
 			u.nets[nodeNet(n.Node)] = true
 		}
 	}

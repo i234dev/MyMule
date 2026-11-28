@@ -52,6 +52,13 @@ func TestSummarizeNotes(t *testing.T) {
 	if n := summarize(given(twoNets, kad.Note{Rating: 1}, kad.Note{Rating: 1}, kad.Note{Rating: 1})); n.Suspect || n.Fake != 3 {
 		t.Fatalf("two networks hid a file: %+v", n)
 	}
+	// One node answering first with a "fake" note under a user's hash does
+	// not borrow the networks of the nodes that gave that user's real note.
+	forged := given([]string{"192.0.2.1"}, kad.Note{Rating: 1})
+	forged = append(forged, given(threeNets, kad.Note{Rating: 5})...)
+	if n := summarize(forged); n.Suspect {
+		t.Fatalf("a forged note borrowed the real one's networks: %+v", n)
+	}
 	// Fake votes from different users, together from three networks.
 	split := append(given([]string{"192.0.2.1", "198.51.100.1"}, kad.Note{Rating: 1}),
 		given([]string{"198.51.100.1", "203.0.113.1"}, kad.Note{Rating: 2}, kad.Note{Rating: 1})[2:]...)

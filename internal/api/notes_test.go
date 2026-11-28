@@ -14,8 +14,11 @@ import (
 	"mymule/internal/wanted"
 )
 
-// twoNets are two nodes of different networks.
-var twoNets = []string{"192.0.2.1", "198.51.100.1"}
+// twoNets are two nodes of different networks; threeNets, three.
+var (
+	twoNets   = []string{"192.0.2.1", "198.51.100.1"}
+	threeNets = []string{"192.0.2.1", "198.51.100.1", "203.0.113.1"}
+)
 
 // given returns the notes of users (one each, in order) as every one of
 // nodes gives them.
@@ -38,11 +41,22 @@ func TestSummarizeNotes(t *testing.T) {
 	if n.Votes != 3 || n.Fake != 1 || n.Suspect || n.Average != 10.0/3 || len(n.Comments) != 3 || !n.Kad {
 		t.Fatalf("%+v", n)
 	}
-	if n := summarize(given(twoNets, kad.Note{Rating: 1}, kad.Note{Rating: 4})); !n.Suspect {
+	if n := summarize(given(threeNets, kad.Note{Rating: 1}, kad.Note{Rating: 4})); !n.Suspect {
 		t.Fatal("half call it fake: not suspect")
 	}
-	if n := summarize(given(twoNets, kad.Note{Rating: 1})); !n.Suspect {
+	if n := summarize(given(threeNets, kad.Note{Rating: 1})); !n.Suspect {
 		t.Fatal("the only vote says fake: not suspect")
+	}
+	// Two nodes of two networks (an attacker's, near the file's hash)
+	// making up users that call it fake: shown, but the file not hidden.
+	if n := summarize(given(twoNets, kad.Note{Rating: 1}, kad.Note{Rating: 1}, kad.Note{Rating: 1})); n.Suspect || n.Fake != 3 {
+		t.Fatalf("two networks hid a file: %+v", n)
+	}
+	// Fake votes from different users, together from three networks.
+	split := append(given([]string{"192.0.2.1", "198.51.100.1"}, kad.Note{Rating: 1}),
+		given([]string{"198.51.100.1", "203.0.113.1"}, kad.Note{Rating: 2}, kad.Note{Rating: 1})[2:]...)
+	if n := summarize(split); !n.Suspect {
+		t.Fatalf("fake votes from three networks: not suspect: %+v", n)
 	}
 	if n := summarize(nil); n.Suspect || n.Votes != 0 || n.Comments == nil {
 		t.Fatalf("%+v", n)
@@ -81,7 +95,7 @@ func TestNotes(t *testing.T) {
 	rest.testNotes = func(h ed2k.Hash) ([]kad.Note, error) {
 		asked++
 		if h.String() == "AAAA456789ABCDEF0123456789ABCDEF" {
-			return given(twoNets, kad.Note{Rating: 1, Comment: "fake"}, kad.Note{Rating: 1}, kad.Note{Rating: 3}), nil
+			return given(threeNets, kad.Note{Rating: 1, Comment: "fake"}, kad.Note{Rating: 1}, kad.Note{Rating: 3}), nil
 		}
 		return given(twoNets, kad.Note{Rating: 5}), nil
 	}

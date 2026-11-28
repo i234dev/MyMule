@@ -156,7 +156,8 @@ Kad for the notes of the first six:
   file goes to the end of the list and is never recommended.
 
 Every note is shown, but only the notes that Kad nodes of at least two
-different networks gave can mark a file as fake: a single node could
+different networks gave can mark a file as fake, and the "fake" ones must
+come from nodes of at least three networks in all: a node, or two, could
 make up any number of users, and must not be able to hide a good file.
 
 You can add yours: a finished download has a **Rate** button (*fake or

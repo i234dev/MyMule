@@ -37,6 +37,7 @@ type Comment struct {
 
 const (
 	maxComments  = 10
+	minFakeNets  = 3 // networks whose nodes must say "fake" (see summarize)
 	notesTTL     = time.Hour
 	maxNotesKept = 2000
 	notesWait    = 12 * time.Second // for the web interface
@@ -48,7 +49,9 @@ const (
 // which hides it, is decided only by the notes that nodes of at least two
 // networks gave: one node can make up any number of users. A file is
 // suspect when at least half of those ratings say "fake or corrupt" (one
-// vote alone counts too: it is all there is).
+// vote alone counts too: it is all there is), and the nodes that gave the
+// "fake" ones are of at least three networks: two nodes of two networks
+// near the file's hash in Kad could otherwise hide any file.
 func summarize(list []kad.Note) Notes {
 	out := Notes{Kad: true, Comments: []Comment{}}
 	type user struct {
@@ -69,6 +72,7 @@ func summarize(list []kad.Note) Notes {
 		}
 	}
 	sum, votes, fake := 0, 0, 0 // votes and fake: of the confirmed notes
+	fakeNets := map[netip.Prefix]bool{}
 	for _, u := range users {
 		n := u.note
 		if n.Rating > 0 {
@@ -81,6 +85,9 @@ func summarize(list []kad.Note) Notes {
 				votes++
 				if n.Rating == 1 {
 					fake++
+					for p := range u.nets {
+						fakeNets[p] = true
+					}
 				}
 			}
 		}
@@ -91,7 +98,7 @@ func summarize(list []kad.Note) Notes {
 	if out.Votes > 0 {
 		out.Average = float64(sum) / float64(out.Votes)
 	}
-	out.Suspect = fake > 0 && fake*2 >= votes
+	out.Suspect = fake > 0 && fake*2 >= votes && len(fakeNets) >= minFakeNets
 	return out
 }
 

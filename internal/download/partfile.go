@@ -75,6 +75,12 @@ type PartFile struct {
 	// first, so a crash before the state is removed is known to have
 	// finished).
 	finishing string
+
+	// saveMu keeps periodic saves one at a time; saves counts the states
+	// written, so a save that flushed without pf.mu does not write an
+	// older state over a newer one (see Save).
+	saveMu sync.Mutex
+	saves  uint64
 }
 
 type partMeta struct {
@@ -329,21 +335,94 @@ func LoadAll(dir string) (pfs []*PartFile, bad []error, err error) {
 }
 
 // Save writes the state file if anything changed.
+//
+// Flushing the data to disk can take seconds for a large file on a slow
+// disk, USB stick or network folder, so it is done without pf.mu:
+// meanwhile peers keep writing and the web interface keeps reading the
+// download's progress. The state written is the one taken before the
+// flush, so it never claims bytes that are not on the disk yet.
 func (pf *PartFile) Save() error {
+	pf.saveMu.Lock()
+	defer pf.saveMu.Unlock()
 	pf.mu.Lock()
-	defer pf.mu.Unlock()
-	if !pf.dirty {
+	if !pf.dirty || pf.deleted {
+		pf.mu.Unlock()
 		return nil
 	}
-	return pf.saveLocked()
+	data, err := pf.metaLocked()
+	if err != nil {
+		pf.mu.Unlock()
+		return err
+	}
+	f, saves := pf.f, pf.saves
+	pf.dirty = false // a write from now on makes it dirty again
+	pf.mu.Unlock()
+
+	var syncErr error
+	if f != nil {
+		syncErr = syncData(f)
+	}
+
+	pf.mu.Lock()
+	defer pf.mu.Unlock()
+	switch {
+	case pf.deleted:
+		return nil
+	case pf.f != f || pf.saves != saves:
+		// Closed, finished or saved meanwhile: that state is newer.
+		return nil
+	case syncErr != nil:
+		pf.dirty = true
+		return syncErr
+	}
+	if err := fsutil.WriteFile(pf.metaPath, data, 0o600); err != nil {
+		pf.dirty = true
+		return err
+	}
+	pf.saves++
+	return nil
 }
 
+// saveLocked writes the state file now, flushing the data first, all
+// under pf.mu (for the rare saves that must not let anything in between:
+// a new download, the start of a move).
 func (pf *PartFile) saveLocked() error {
 	if pf.deleted {
 		// A save that raced with cancelling (the periodic save, a pause)
 		// would bring the cancelled download back on the next start.
 		return nil
 	}
+	data, err := pf.metaLocked()
+	if err != nil {
+		return err
+	}
+	if pf.f != nil {
+		// Data before state, so the state never claims bytes that are not
+		// on the disk: if they cannot be flushed, the old state stays.
+		if err := syncData(pf.f); err != nil {
+			return err
+		}
+	}
+	if err := fsutil.WriteFile(pf.metaPath, data, 0o600); err != nil {
+		return err
+	}
+	pf.dirty = false
+	pf.saves++
+	return nil
+}
+
+// syncData flushes f to disk. Some network and FUSE file systems cannot
+// flush at all; there the state is saved as before rather than never.
+// (A variable so tests can make it slow.)
+var syncData = func(f *os.File) error {
+	if err := f.Sync(); err != nil && !errors.Is(err, syscall.EINVAL) && !errors.Is(err, errors.ErrUnsupported) && !errors.Is(err, syscall.ENOTSUP) {
+		return err
+	}
+	return nil
+}
+
+// metaLocked is the state file's contents.
+func (pf *PartFile) metaLocked() ([]byte, error) {
 	m := partMeta{
 		Hash:     pf.Hash.String(),
 		Name:     pf.Name,
@@ -365,24 +444,7 @@ func (pf *PartFile) saveLocked() error {
 	for _, r := range pf.done {
 		m.Done = append(m.Done, [2]int64{r.Start, r.End})
 	}
-	data, err := json.MarshalIndent(m, "", " ")
-	if err != nil {
-		return err
-	}
-	if pf.f != nil {
-		// Data before state, so the state never claims bytes that are not
-		// on the disk: if they cannot be flushed, the old state stays.
-		// (Some network and FUSE file systems cannot flush at all; there
-		// the state is saved as before rather than never.)
-		if err := pf.f.Sync(); err != nil && !errors.Is(err, syscall.EINVAL) && !errors.Is(err, errors.ErrUnsupported) && !errors.Is(err, syscall.ENOTSUP) {
-			return err
-		}
-	}
-	if err := fsutil.WriteFile(pf.metaPath, data, 0o600); err != nil {
-		return err
-	}
-	pf.dirty = false
-	return nil
+	return json.MarshalIndent(m, "", " ")
 }
 
 // Close saves state and closes the data file.

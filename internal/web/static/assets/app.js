@@ -615,12 +615,20 @@ window.addEventListener("popstate", () => {
 // ---------- Status polling ----------
 let status = null, timer = null;
 
+// One status request at a time: when the daemon is slow to answer (a big
+// download being flushed to a slow disk), requests every 2 seconds would
+// otherwise pile up and their answers arrive in bursts.
+let refreshing = false;
 async function refresh() {
+  if (refreshing) return;
+  refreshing = true;
   try {
     status = await api("GET", "/api/v1/status");
     render();
   } catch (e) {
     if (!(e instanceof AuthError)) $("#chip-server").textContent = e.message;
+  } finally {
+    refreshing = false;
   }
 }
 function startPolling() {
@@ -630,9 +638,20 @@ function startPolling() {
 function stopPolling() { clearInterval(timer); timer = null; }
 document.addEventListener("visibilitychange", () => { if (!document.hidden && timer) refresh(); });
 
+// The lists are drawn again on every refresh; a button pressed just as
+// that happened lost its click (pressed on the old one, released on the
+// new). While a button is held down they wait.
+let holding = false;
+document.addEventListener("pointerdown", e => { holding = !!e.target.closest("#dl-list, #slots"); });
+// After the click itself, which comes right after the button is let go.
+const letGo = () => { if (holding) { holding = false; setTimeout(render, 0); } };
+document.addEventListener("pointerup", letGo);
+document.addEventListener("pointercancel", letGo);
+
 function render() {
   if (!status) return;
   renderHeader();
+  if (holding) return;
   if (currentTab === "downloads") renderDownloads();
   if (currentTab === "sharing") renderSharing();
   if (currentTab === "search") markHave();

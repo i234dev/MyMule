@@ -274,3 +274,27 @@ func TestHelloKadFirewall(t *testing.T) {
 		t.Fatalf("buddy IP %08X (network order expected)", ip)
 	}
 }
+
+// A firewalled Kad source that published its address is only recognised
+// from it: its user hash is public, so another client could otherwise
+// connect in its place while we wait for its callback.
+func TestKadSourceFromItsAddress(t *testing.T) {
+	user := [16]byte{8, 8}
+	src := &Source{UserHash: ed2k.Hash(user), callbackAt: time.Now(),
+		kadFW: &kad.Source{UserHash: user, Type: 3, IP: netip.MustParseAddr("11.5.5.5")}}
+	h := peer.Hello{UserHash: ed2k.Hash(user)}
+	now := time.Now()
+	if !incomingMatches(src, h, net.IPv4(11, 5, 5, 5), now) {
+		t.Fatal("source not recognised from its own address")
+	}
+	if incomingMatches(src, h, net.IPv4(11, 6, 6, 6), now) {
+		t.Fatal("another address taken for the source because it gave the source's user hash")
+	}
+	if incomingMatches(src, h, nil, now) {
+		t.Fatal("recognised without an address")
+	}
+	src.State = StateQueued
+	if incomingMatches(src, h, net.IPv4(11, 6, 6, 6), now) {
+		t.Fatal("queued source taken from another address")
+	}
+}

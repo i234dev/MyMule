@@ -1106,6 +1106,15 @@ func incomingMatches(src *Source, h peer.Hello, ip net.IP, now time.Time) bool {
 		if src.UserHash != h.UserHash {
 			return false
 		}
+		// And from the address it published, when it published one: its
+		// user hash is public (anyone searching the file sees it), so on
+		// its own it would let another client take the source's place.
+		if a := src.kadFW.IP; a.IsValid() && !a.IsUnspecified() {
+			got, ok := netip.AddrFromSlice(ip)
+			if !ok || got.Unmap() != a.Unmap() {
+				return false
+			}
+		}
 		return src.State == StateQueued || (!src.callbackAt.IsZero() && now.Sub(src.callbackAt) <= callbackWait)
 	}
 	if src.LowID == 0 {

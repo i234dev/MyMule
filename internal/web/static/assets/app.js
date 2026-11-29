@@ -135,6 +135,12 @@ const STRINGS = {
     "cat.hintbtn": "Where the file goes when it finishes. Click to change.",
     "upd.chip": "MyMule {v} is out",
     "upd.hint": "A new version (you have {cur}). Click to see what is new and how to update.",
+    "upd.install": "Update to {v}",
+    "upd.confirm": "Install this update? MyMule will save its progress and restart.",
+    "upd.step.downloading": "Downloading MyMule {v}…",
+    "upd.step.installing": "Installing MyMule {v}…",
+    "upd.step.restarting": "Restarting MyMule…",
+    "upd.step.failed": "Update failed: {error}",
     "set.save": "Save", "set.saved": "Saved.",
     "adv.title": "Advanced settings (mymule.conf)",
     "adv.hint": "Everything in mymule.conf: ports, folders, speeds… Changes are written to the file and take effect when MyMule restarts.",
@@ -363,6 +369,12 @@ const STRINGS = {
     "cat.hintbtn": "A dónde va el archivo cuando termine. Pulsa para cambiarla.",
     "upd.chip": "Ya está MyMule {v}",
     "upd.hint": "Hay una versión nueva (tienes la {cur}). Pulsa para ver qué trae y cómo actualizar.",
+    "upd.install": "Actualizar a {v}",
+    "upd.confirm": "¿Instalar esta actualización? MyMule guardará el progreso y se reiniciará.",
+    "upd.step.downloading": "Descargando MyMule {v}…",
+    "upd.step.installing": "Instalando MyMule {v}…",
+    "upd.step.restarting": "Reiniciando MyMule…",
+    "upd.step.failed": "Error al actualizar: {error}",
     "set.save": "Guardar", "set.saved": "Guardado.",
     "adv.title": "Ajustes avanzados (mymule.conf)",
     "adv.hint": "Todo lo de mymule.conf: puertos, carpetas, velocidades… Los cambios se escriben en el fichero y se aplican al reiniciar MyMule.",
@@ -634,6 +646,24 @@ window.addEventListener("popstate", () => {
 
 // ---------- Status polling ----------
 let status = null, timer = null;
+let loadedVersion, updateSubmitting = false;
+
+function updateInProgress(state) {
+  return ["downloading", "installing", "restarting"].includes(state?.step);
+}
+
+async function readStatus() {
+  const next = await api("GET", "/api/v1/status");
+  if (!next.version) throw new Error(t("err.network"));
+  loadedVersion ??= next.version;
+  if (next.version !== loadedVersion) {
+    stopPolling();
+    location.reload();
+    return false;
+  }
+  status = next;
+  return true;
+}
 
 // One status request at a time: when the daemon is slow to answer (a big
 // download being flushed to a slow disk), requests every 2 seconds would
@@ -643,10 +673,11 @@ async function refresh() {
   if (refreshing) return;
   refreshing = true;
   try {
-    status = await api("GET", "/api/v1/status");
-    render();
+    if (await readStatus()) render();
   } catch (e) {
-    if (!(e instanceof AuthError)) $("#chip-server").textContent = e.message;
+    if (!(e instanceof AuthError) && !updateSubmitting && !updateInProgress(status?.updater)) {
+      $("#chip-server").textContent = e.message;
+    }
   } finally {
     refreshing = false;
   }
@@ -750,15 +781,38 @@ function renderHeader() {
   $("#chip-up").textContent = "↑ " + speed(status.upload ? status.upload.speed : 0);
   $("#version").textContent = "MyMule " + status.version;
   // A newer version is out: a link to its page (what is new, downloads).
-  const up = $("#chip-update"), u = status.update;
+  const up = $("#chip-update"), u = status.update, state = status.updater;
+  const install = $("#install-update");
   const page = u && /^https:\/\/github\.com\/i234dev\/MyMule\/releases\//.test(u.url) ? u.url : "";
-  up.hidden = !page;
-  if (page) {
-    up.textContent = t("upd.chip", { v: u.version });
-    up.title = t("upd.hint", { cur: status.version });
-    up.href = page;
-  }
+  up.hidden = !page && !state?.step;
+  if (page) up.href = page;
+  else up.removeAttribute("href");
+  const hint = state && !state.can ? state.why : t("upd.hint", { cur: status.version });
+  up.title = state?.error || hint || "";
+  up.textContent = state?.step ? t("upd.step." + state.step, { v: state.version, error: state.error || "" })
+    : u ? t("upd.chip", { v: u.version }) : "";
+  install.hidden = !(u && state?.can);
+  install.disabled = updateSubmitting || updateInProgress(state);
+  if (u) install.textContent = t("upd.install", { v: u.version });
 }
+
+$("#install-update").addEventListener("click", () => {
+  const v = status?.update?.version;
+  if (!v) return;
+  confirmAction(t("upd.confirm"), "MyMule " + v, t("upd.install", { v }), async () => {
+    updateSubmitting = true;
+    renderHeader();
+    try {
+      await api("POST", "/api/v1/update", { version: v });
+      await refresh();
+    } catch (e) {
+      if (!(e instanceof AuthError)) alert(e.message);
+    } finally {
+      updateSubmitting = false;
+      render();
+    }
+  });
+});
 
 // ---------- Downloads ----------
 function renderDownloads() {
@@ -2129,7 +2183,7 @@ $("#terms-link").addEventListener("click", e => { e.preventDefault(); showTerms(
 // ---------- Start ----------
 async function start() {
   try {
-    status = await api("GET", "/api/v1/status");
+    if (!(await readStatus())) return;
   } catch (e) {
     if (!(e instanceof AuthError)) {
       $("#login").hidden = false;

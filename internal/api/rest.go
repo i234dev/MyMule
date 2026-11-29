@@ -38,15 +38,16 @@ type REST struct {
 	mux         *http.ServeMux
 	also        func(*http.Request) bool // extra check, e.g. the web interface session
 	newer       func() *update.Release   // a newer MyMule that is out (see EnableUpdates)
-	media       meta.Source              // movie/series lookups; nil = disabled
-	prefs       *prefs.Store             // web preferences; nil = disabled
-	items       *library.Store           // downloads that are movies or episodes
-	onPrefs     func()                   // called after preferences change
-	servers     ServerControl            // server list and switching; nil = disabled
-	folderCheck config.FolderCheck       // new folders in mymule.conf; nil = refused
-	wanted      *wanted.Store            // the wish list; nil = disabled
-	nudge       chan struct{}            // wakes RunWanted
-	logf        func(string, ...any)     // MyMule's log (wish list)
+	installer   *update.Installer
+	media       meta.Source          // movie/series lookups; nil = disabled
+	prefs       *prefs.Store         // web preferences; nil = disabled
+	items       *library.Store       // downloads that are movies or episodes
+	onPrefs     func()               // called after preferences change
+	servers     ServerControl        // server list and switching; nil = disabled
+	folderCheck config.FolderCheck   // new folders in mymule.conf; nil = refused
+	wanted      *wanted.Store        // the wish list; nil = disabled
+	nudge       chan struct{}        // wakes RunWanted
+	logf        func(string, ...any) // MyMule's log (wish list)
 	// OnWantedFound is told when the wish list starts a download.
 	OnWantedFound func(title, file string)
 	// testSearch replaces the eD2K searches of movies and series in tests.
@@ -63,6 +64,36 @@ func (r *REST) AlsoAllow(f func(*http.Request) bool) { r.also = f }
 // EnableUpdates says in the status (update) whether a newer MyMule is
 // out, as newer tells.
 func (r *REST) EnableUpdates(newer func() *update.Release) { r.newer = newer }
+
+// EnableInstall allows installing the release currently advertised in status.
+func (r *REST) EnableInstall(in *update.Installer) {
+	r.installer = in
+	r.mux.HandleFunc("POST /api/v1/update", r.startUpdate)
+}
+
+func (r *REST) startUpdate(w http.ResponseWriter, req *http.Request) {
+	var body struct {
+		Version string `json:"version"`
+	}
+	if !decode(w, req, &body) {
+		return
+	}
+	var release *update.Release
+	if r.newer != nil {
+		release = r.newer()
+	}
+	if release == nil || strings.TrimPrefix(strings.TrimSpace(body.Version), "v") != release.Version {
+		fail(w, http.StatusConflict, errors.New("that version is not the update currently offered"))
+		return
+	}
+	if err := r.installer.Start(release.Version); err != nil {
+		fail(w, http.StatusConflict, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusAccepted)
+	reply(w, map[string]string{"version": release.Version})
+}
 
 // EnableStartLink adds POST /api/v1/web/link: a one-time login link for
 // the web interface (see web.UI.StartLink). A second copy of MyMule
@@ -191,6 +222,7 @@ type RStatus struct {
 	Totals        *stats.Totals   `json:"totals,omitempty"` // all time
 	Router        *RouterInfo     `json:"router,omitempty"` // ports opened on the router; absent: upnp off
 	Update        *update.Release `json:"update,omitempty"` // a newer MyMule that is out
+	Updater       *update.State   `json:"updater,omitempty"`
 }
 
 // ToRDownload converts a manager status to the REST format.
@@ -243,6 +275,10 @@ func (r *REST) getStatus(w http.ResponseWriter, req *http.Request) {
 	st.Router = RouterInfoOf(r.m.Router())
 	if r.newer != nil {
 		st.Update = r.newer()
+	}
+	if r.installer != nil {
+		state := r.installer.Status()
+		st.Updater = &state
 	}
 	reply(w, st)
 }

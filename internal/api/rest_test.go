@@ -15,6 +15,7 @@ import (
 	"mymule/internal/authlimit"
 	"mymule/internal/download"
 	"mymule/internal/stats"
+	"mymule/internal/update"
 )
 
 const restKey = "test-key-0123456789abcdef"
@@ -98,6 +99,65 @@ func TestRESTAuth(t *testing.T) {
 	req, _ := http.NewRequest("GET", empty.URL+"/api/v1/version?apikey=", nil)
 	if resp, _ := http.DefaultClient.Do(req); resp.StatusCode != 401 {
 		t.Fatalf("empty key accepted: %d", resp.StatusCode)
+	}
+}
+
+func TestRESTInstallUpdate(t *testing.T) {
+	dir := t.TempDir()
+	release := &update.Release{Version: "1.3.11"}
+	dist := httptest.NewServer(http.NotFoundHandler())
+	defer dist.Close()
+	in := &update.Installer{
+		Current: "1.3.10", Exe: filepath.Join(dir, "mymule"), DataDir: dir,
+		GOOS: "linux", Arch: "amd64", Base: dist.URL + "/", Client: dist.Client(),
+	}
+	defer in.Close()
+	rest := NewREST(download.NewManager(download.Config{TempDir: dir}), restKey, in.Current)
+
+	const path = "/api/v1/update"
+	const offered = `{"version":"1.3.11"}`
+	req := httptest.NewRequest("POST", path, strings.NewReader(offered))
+	req.Header.Set("X-Api-Key", restKey)
+	w := httptest.NewRecorder()
+	rest.ServeHTTP(w, req)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("disabled update endpoint: %d", w.Code)
+	}
+	rest.EnableUpdates(func() *update.Release { return release })
+	rest.EnableInstall(in)
+	srv := httptest.NewServer(rest)
+	defer srv.Close()
+
+	post := func(want int, body string) {
+		t.Helper()
+		if code := call(t, srv, "POST", path, "application/json", body, nil); code != want {
+			t.Fatalf("POST %s with %s: got %d, want %d", path, body, code, want)
+		}
+	}
+	resp, err := http.Post(srv.URL+path, "application/json", strings.NewReader(offered))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated update: %d", resp.StatusCode)
+	}
+	post(400, "{")
+	post(409, `{"version":"1.3.12"}`)
+	var st RStatus
+	if code := call(t, srv, "GET", "/api/v1/status", "", "", &st); code != 200 ||
+		st.Update == nil || st.Update.Version != release.Version || st.Updater == nil {
+		t.Fatalf("status: %d, %+v", code, st)
+	}
+	if !st.Updater.Can {
+		post(409, offered)
+		return
+	}
+	post(202, offered)
+	in.Close()
+	if code := call(t, srv, "GET", "/api/v1/status", "", "", &st); code != 200 ||
+		st.Updater == nil || st.Updater.Step != update.StepFailed || st.Updater.Error == "" {
+		t.Fatalf("status after failed download: %d, %+v", code, st.Updater)
 	}
 }
 

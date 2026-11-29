@@ -52,7 +52,7 @@ notify_on = completed, wanted, error  # which ones
 media_server =         # jellyfin, emby or plex: asked to scan its libraries when files arrive
 media_server_url =     # e.g. http://192.168.0.10:8096
 media_server_token =   # Jellyfin/Emby API key, or Plex token
-update_check = true    # tell when a new MyMule is out (asks GitHub once a day); false = never
+update_check = true    # check GitHub once a day and offer signed updates; false = disable both
 ```
 
 Settings added in newer versions are appended to an existing file, with
@@ -238,9 +238,15 @@ What is up to you:
   server token, to an address of their own.
 - **New versions.** With `update_check` (on by default), MyMule asks
   GitHub once a day for the number of the latest release and says in the
-  web interface, the log and `mymule doctor` when a newer one is out. It
-  only asks: nothing is downloaded or installed by itself. GitHub sees your
-  IP address, as with any visit; `update_check = false` stops it.
+  web interface, the log and `mymule doctor` when a newer one is out.
+  On request, it verifies the Ed25519 signature on the release checksums,
+  checks the archive's SHA-256 digest and runs the candidate to check its
+  version before replacing the executable. After three unsuccessful
+  starts, the next launch restores the previous executable. Two minutes
+  of continuous daemon operation confirm the update and remove the backup.
+  A service supervisor can supply the retries, or you can launch MyMule
+  again yourself. GitHub sees your IP address during checks and downloads.
+  Set `update_check = false` to disable checks and installation.
 - **Notifications leave your computer.** With `notify_urls` set, the names
   of finished downloads (and what the wish list found) are sent to the
   services you list there (ntfy, Telegram, Discord, your webhook). Use

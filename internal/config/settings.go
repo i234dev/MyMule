@@ -235,7 +235,7 @@ var settingsDoc = []setting{
 		func(s Settings) string { return s.MediaServerURL }},
 	{"arr_share_days", "With arr_support and share_downloads: how many days a finished download of\nRadarr, Sonarr and the like stays shared with other eD2K users. Then the\napp may remove it: it deletes the file from the download folder and\nkeeps its copy in the library. 0 = until the app removes it by hand\n(the file and its copy stay).",
 		func(s Settings) string { return strconv.Itoa(s.ArrShareDays) }},
-	{"update_check", "Look once a day for a new version of MyMule on GitHub, and tell in the\nweb interface, the log and mymule doctor when there is one. Only the\nversion number is asked for: nothing is downloaded or installed. false =\nnever ask.",
+	{"update_check", "Look once a day for a new version of MyMule on GitHub, and tell in the\nweb interface, the log and mymule doctor when there is one. Compatible\ninstallations can install signed releases on request. false = disable\nupdate checks and installation.",
 		func(s Settings) string { return strconv.FormatBool(s.UpdateCheck) }},
 	{"media_server_token", "An API key made in Jellyfin/Emby (Dashboard > API Keys), or your Plex\ntoken.",
 		func(s Settings) string { return s.MediaServerToken }},

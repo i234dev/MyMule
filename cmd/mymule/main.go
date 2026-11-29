@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"mymule/internal/api"
 	"mymule/internal/config"
+	"mymule/internal/update"
 )
 
 // version is overridden at build time by the release pipeline:
@@ -52,6 +54,10 @@ Everything lives next to the mymule executable (or in $MYMULE_HOME):
 `
 
 var exitCode int
+var restartPath string
+var resumedClick bool
+
+const restartClicked = "MYMULE_RESTART_CLICKED"
 
 // settings is loaded from mymule.conf before any command runs; flag
 // defaults come from it.
@@ -59,7 +65,29 @@ var settings = config.Defaults()
 
 func main() {
 	run()
+	if restartPath != "" {
+		env := os.Environ()
+		if clicked {
+			env = append(env, restartClicked+"=1")
+		}
+		if err := restart(restartPath, env); err != nil {
+			logf("restart failed: %v", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	os.Exit(exitCode)
+}
+
+func executablePath() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	if real, err := filepath.EvalSymlinks(exe); err == nil {
+		return real
+	}
+	return exe
 }
 
 // releaseLock is set by lockStandalone and released when run returns.
@@ -81,6 +109,9 @@ func lockStandalone() error {
 
 func run() {
 	defer func() { releaseLock() }()
+	resumedClick = os.Getenv(restartClicked) == "1"
+	clicked = resumedClick
+	os.Unsetenv(restartClicked)
 	if len(os.Args) < 2 {
 		if !startedByDoubleClick() {
 			fmt.Fprint(os.Stderr, usage)
@@ -89,10 +120,36 @@ func run() {
 		}
 		clicked = true // see clicked.go
 		os.Args = append(os.Args, "daemon")
+	}
+	if clicked {
 		defer waitIfFailed()
 	}
 	cmd, args := os.Args[1], os.Args[2:]
 	var err error
+	var daemonLockErr error
+	var daemonExe string
+	if cmd == "daemon" {
+		daemonLockErr = lockStandalone()
+		if daemonLockErr != nil && !clicked {
+			fmt.Fprintln(os.Stderr, "error:", daemonLockErr)
+			exitCode = 1
+			return
+		}
+		if daemonLockErr == nil {
+			daemonExe = executablePath()
+			if dir, err := config.Dir(); err == nil && daemonExe != "" {
+				rolledBack, err := update.AfterStart(dir, daemonExe, version)
+				if err != nil {
+					logf("checking pending update: %v", err)
+				}
+				if rolledBack {
+					logf("MyMule %s failed to start repeatedly; restarting the previous version", version)
+					restartPath = daemonExe
+					return
+				}
+			}
+		}
+	}
 	switch cmd {
 	case "version", "-v", "--version", "help", "-h", "--help":
 	default:
@@ -150,12 +207,14 @@ func run() {
 	case "log":
 		err = cmdLog(args)
 	case "daemon":
-		if clicked && openRunning() {
-			return
+		if daemonLockErr != nil {
+			if clicked && openRunning() {
+				return
+			}
+			err = daemonLockErr
+			break
 		}
-		if err = lockStandalone(); err == nil {
-			err = cmdDaemon(args)
-		}
+		err = cmdDaemon(args, daemonExe)
 	case "search", "s":
 		err = cmdSearch(args)
 	case "cancel":

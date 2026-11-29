@@ -67,6 +67,7 @@ Base URL: `http://127.0.0.1:4711` (or the address you set in `api_listen`).
 |---|---|---|
 | GET | `/api/v1/version` | Name and version |
 | GET | `/api/v1/status` | Server, Kad, speeds, downloads, uploads, shared files |
+| POST | `/api/v1/update` | Install the offered signed update when `web_ui` and `update_check` are on |
 | GET | `/api/v1/downloads` | All downloads |
 | GET | `/api/v1/downloads/{hash}` | One download |
 | POST | `/api/v1/downloads` | Add ed2k links |
@@ -235,6 +236,12 @@ No `method` and no `error`: still trying.
 With the web interface and `update_check` on, `GET /api/v1/status`
 includes `update` when a newer MyMule is out: `version` (e.g. `1.4.0`),
 `url` (its release page) and `published`.
+
+The `updater` object has `can` and, when installation is unavailable,
+`why`. During an update it also has `version` and `step` (`downloading`,
+`installing`, `restarting` or `failed`). A failure includes `error`.
+`POST /api/v1/update` takes `{"version":"1.4.0"}` and returns `202` when
+installation starts in the background, or `409` if it cannot start.
 
 ### Settings
 

@@ -14,6 +14,20 @@ with the `api_key` from `mymule.conf`.
 
 <sub>The Movies & series tab with demo data: the titles and files are made up.</sub>
 
+## Updating MyMule
+
+When a new release is available, the header links to its release notes.
+If MyMule can update itself, choose **Update to X** and confirm. MyMule
+verifies the release, saves your progress and restarts. The page
+reconnects and reloads when it sees the new version.
+
+For Homebrew, use `brew upgrade mymule`. For Scoop, use
+`scoop update mymule`. For containers, pull the new image and recreate
+the container. MyMule also needs a release for its platform and write
+access to the folder containing the executable. The release chip
+explains when installation is unavailable. Setting `update_check = false`
+disables the release check and installer.
+
 ## The tabs
 
 It has six tabs:

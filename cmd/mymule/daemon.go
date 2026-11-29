@@ -103,7 +103,8 @@ type engine struct {
 	// without it); see web.UI.StartLink.
 	startLink func() string
 	// updates tells whether a newer MyMule is out (nil: update_check off).
-	updates *update.Checker
+	updates   *update.Checker
+	installer *update.Installer
 
 	// ratings: the user's ratings of files, published in Kad.
 	ratings *ratings.Store
@@ -569,7 +570,7 @@ func (e engineFlags) manager(tmp string, stayAlive, withKad bool) (*engine, erro
 
 // cmdDaemon runs the engine in the foreground with the control API.
 // Use it directly under systemd/a NAS task scheduler, or via 'start'.
-func cmdDaemon(args []string) error {
+func cmdDaemon(args []string, exe string) error {
 	fs := flag.NewFlagSet("daemon", flag.ExitOnError)
 	ef := addEngineFlags(fs)
 	fs.Parse(args)
@@ -597,6 +598,15 @@ func cmdDaemon(args []string) error {
 	defer stop()
 
 	dir, _ := config.Dir()
+	if m.updates != nil && settings.WebUI {
+		m.installer = &update.Installer{
+			Current: version, Exe: exe, DataDir: dir, Context: ctx, Log: logf,
+			Restart: func() {
+				restartPath = exe
+				stop()
+			},
+		}
+	}
 	srv, err := api.Listen(m.Manager, dir, stop)
 	if err != nil {
 		if m.kad != nil {
@@ -620,8 +630,29 @@ func cmdDaemon(args []string) error {
 	if stopAPI := startPublicAPI(m, *ef.out); stopAPI != nil {
 		defer stopAPI()
 	}
+	var confirmed <-chan struct{}
+	var healthTimer *time.Timer
+	if dir != "" && exe != "" {
+		done := make(chan struct{})
+		confirmed = done
+		healthTimer = time.AfterFunc(update.Healthy, func() {
+			defer close(done)
+			if ctx.Err() == nil {
+				if err := update.Confirm(dir, exe, version); err != nil {
+					logf("confirming update: %v", err)
+				}
+			}
+		})
+	}
 
 	err = m.Run(ctx)
+	stop()
+	if healthTimer != nil && !healthTimer.Stop() {
+		<-confirmed
+	}
+	if m.installer != nil {
+		m.installer.Close()
+	}
 	m.saveCredits()
 	m.waitPortmap()
 	if m.kad != nil {
@@ -1028,6 +1059,9 @@ func publicRoutes(e *engine, downloadDir string) http.Handler {
 		if e.updates != nil {
 			rest.EnableUpdates(e.updates.Newer)
 		}
+		if e.installer != nil {
+			rest.EnableInstall(e.installer)
+		}
 		rest.EnableStartLink(ui.StartLink)
 		if settings.TMDBKey != "off" {
 			dir, _ := config.Dir()
@@ -1076,7 +1110,7 @@ func startPublicAPI(m *engine, downloadDir string) func() {
 	}
 	if settings.WebUI {
 		logf("web interface on %s (log in with api_key)", webURL(ln.Addr()))
-		if clicked && m.startLink != nil {
+		if clicked && !resumedClick && m.startLink != nil {
 			showStarted(localURL(ln.Addr()), m.startLink())
 		}
 	}

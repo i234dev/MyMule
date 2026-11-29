@@ -79,32 +79,38 @@ type State struct {
 
 // Installer installs new versions of the running MyMule.
 type Installer struct {
-	Current string // the running version (1.3.10 or v1.3.10)
-	Exe     string // the running executable
-	DataDir string // where update.json is kept (see AfterStart)
+	Current string          // the running version (1.3.10 or v1.3.10)
+	Exe     string          // the running executable
+	DataDir string          // where update.json is kept (see AfterStart)
+	Context context.Context // canceled when the daemon stops
 	Log     func(format string, args ...any)
 	// Restart is called once the new version is in place: MyMule stops,
 	// saving everything, and starts again with it.
 	Restart func()
 
 	// For tests: other platform, key, address and HTTP client.
-	GOOS, Arch string
-	Key        ed25519.PublicKey
-	Base       string
-	Client     *http.Client
-	SelfTest   func(ctx context.Context, exe, version string) error
+	GOOS, Arch  string
+	Key         ed25519.PublicKey
+	Base        string
+	Client      *http.Client
+	SelfTest    func(ctx context.Context, exe, version string) error
+	inContainer func() bool
 
-	mu    sync.Mutex
-	state State
-	busy  bool
+	mu     sync.Mutex
+	state  State
+	done   chan struct{} // the installation worker, including the restart callback
+	closed bool
 }
 
 // Status says whether it can install and what it is doing.
 func (in *Installer) Status() State {
 	in.mu.Lock()
 	st := in.state
+	closed := in.closed
 	in.mu.Unlock()
-	if err := in.Check(); err != nil {
+	if closed || (in.Context != nil && in.Context.Err() != nil) {
+		st.Can, st.Why = false, "MyMule is stopping"
+	} else if err := in.Check(); err != nil {
 		st.Can, st.Why = false, err.Error()
 	} else {
 		st.Can = true
@@ -121,6 +127,9 @@ func (in *Installer) Check() error {
 	if exe == "" {
 		return errors.New("where MyMule runs from is not known")
 	}
+	if in.DataDir == "" {
+		return errors.New("where MyMule keeps its data is not known")
+	}
 	low := strings.ToLower(filepath.ToSlash(exe))
 	switch {
 	case strings.Contains(low, "/cellar/") || strings.Contains(low, "/homebrew/") || strings.Contains(low, "/linuxbrew/"):
@@ -128,15 +137,31 @@ func (in *Installer) Check() error {
 	case strings.Contains(low, "/scoop/apps/"):
 		return errors.New("installed with Scoop: update with scoop update mymule")
 	}
-	if inContainer() {
+	container := in.inContainer
+	if container == nil {
+		container = inContainer
+	}
+	if container() {
 		return errors.New("running in a container: update its image (docker compose pull, then docker compose up -d)")
+	}
+	if _, err := os.Stat(filepath.Join(in.DataDir, markerFile)); err == nil {
+		return errors.New("waiting for the previous update to finish")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("checking for a pending update: %w", err)
 	}
 	f, err := os.CreateTemp(filepath.Dir(exe), ".mymule-update-*")
 	if err != nil {
 		return fmt.Errorf("MyMule cannot write in %s, where it runs from", filepath.Dir(exe))
 	}
 	f.Close()
-	os.Remove(f.Name())
+	if err := os.Remove(f.Name()); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(exe + ".old"); err == nil {
+		return errors.New("a previous executable backup is still present")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("checking for an executable backup: %w", err)
+	}
 	return nil
 }
 
@@ -202,28 +227,37 @@ func (in *Installer) Start(version string) error {
 	if !versionRe.MatchString(version) || !Newer(version, in.Current) {
 		return fmt.Errorf("%q is not a newer version than %s", version, strings.TrimPrefix(in.Current, "v"))
 	}
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	if in.closed || (in.Context != nil && in.Context.Err() != nil) {
+		return errors.New("MyMule is stopping")
+	}
+	if in.done != nil || in.state.Step == StepRestarting {
+		return errors.New("an update is already being installed")
+	}
 	if err := in.Check(); err != nil {
 		return err
 	}
-	in.mu.Lock()
-	if in.busy {
-		in.mu.Unlock()
-		return errors.New("an update is already being installed")
-	}
-	in.busy = true
+	done := make(chan struct{})
+	in.done = done
 	in.state = State{Version: version, Step: StepDownloading}
-	in.mu.Unlock()
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
-		defer cancel()
-		err := in.install(ctx, version)
-		in.mu.Lock()
-		in.busy = false
-		if err != nil {
-			in.state = State{Version: version, Step: StepFailed, Error: err.Error()}
+		defer func() {
+			in.mu.Lock()
+			in.done = nil
+			close(done)
+			in.mu.Unlock()
+		}()
+		parent := in.Context
+		if parent == nil {
+			parent = context.Background()
 		}
-		in.mu.Unlock()
-		if err != nil {
+		ctx, cancel := context.WithTimeout(parent, 15*time.Minute)
+		defer cancel()
+		if err := in.install(ctx, version); err != nil {
+			in.mu.Lock()
+			in.state = State{Version: version, Step: StepFailed, Error: err.Error()}
+			in.mu.Unlock()
 			in.log("update to %s failed: %v", version, err)
 			return
 		}
@@ -233,6 +267,18 @@ func (in *Installer) Start(version string) error {
 		}
 	}()
 	return nil
+}
+
+// Close refuses new requests and waits for an installation already in progress.
+// The daemon cancels Context first to interrupt any download or self-test.
+func (in *Installer) Close() {
+	in.mu.Lock()
+	in.closed = true
+	done := in.done
+	in.mu.Unlock()
+	if done != nil {
+		<-done
+	}
 }
 
 func (in *Installer) step(s string) {
@@ -295,9 +341,13 @@ func (in *Installer) install(ctx context.Context, version string) error {
 	if err != nil {
 		return err
 	}
-	newPath := in.Exe + ".new"
-	os.Remove(newPath)
-	if err := writeExecutable(newPath, bin); err != nil {
+	stage, err := os.MkdirTemp(filepath.Dir(in.Exe), ".mymule-update-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stage)
+	newPath := filepath.Join(stage, exeName)
+	if err := writeExecutable(newPath, bytes.NewReader(bin)); err != nil {
 		return err
 	}
 	test := in.SelfTest
@@ -305,27 +355,21 @@ func (in *Installer) install(ctx context.Context, version string) error {
 		test = selfTest
 	}
 	if err := test(ctx, newPath, version); err != nil {
-		os.Remove(newPath)
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	oldPath := in.Exe + ".old"
-	os.Remove(oldPath)
-	if err := os.Rename(in.Exe, oldPath); err != nil {
-		os.Remove(newPath)
-		return fmt.Errorf("keeping the running version: %w", err)
-	}
-	if err := os.Rename(newPath, in.Exe); err != nil {
-		os.Rename(oldPath, in.Exe)
-		os.Remove(newPath)
-		return fmt.Errorf("putting the new version in place: %w", err)
-	}
-	if err := writeMarker(in.DataDir, marker{From: strings.TrimPrefix(in.Current, "v"), To: version, Exe: in.Exe, Old: oldPath}); err != nil {
-		// Without it a new version that cannot start is not undone:
-		// better not to go on.
-		os.Rename(in.Exe, newPath)
-		os.Rename(oldPath, in.Exe)
-		os.Remove(newPath)
+	m := marker{From: strings.TrimPrefix(in.Current, "v"), To: version, Exe: in.Exe, Old: oldPath}
+	if err := writeMarker(in.DataDir, m); err != nil {
 		return err
+	}
+	if err := replaceExecutable(in.Exe, newPath, oldPath); err != nil {
+		if _, statErr := os.Stat(in.Exe); statErr != nil {
+			return err // keep the recovery record if restoring the executable failed
+		}
+		return errors.Join(err, removeMarker(in.DataDir))
 	}
 	in.step(StepRestarting)
 	return nil
@@ -411,6 +455,7 @@ func extract(archive []byte, inside, name string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer gz.Close()
 	tr := tar.NewReader(gz)
 	for {
 		h, err := tr.Next()
@@ -437,12 +482,12 @@ func readMax(r io.Reader) ([]byte, error) {
 	return b, nil
 }
 
-func writeExecutable(p string, b []byte) error {
+func writeExecutable(p string, src io.Reader) error {
 	f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o755)
 	if err != nil {
 		return err
 	}
-	if _, err := f.Write(b); err != nil {
+	if _, err := io.Copy(f, src); err != nil {
 		f.Close()
 		os.Remove(p)
 		return err
@@ -452,7 +497,11 @@ func writeExecutable(p string, b []byte) error {
 		os.Remove(p)
 		return err
 	}
-	return f.Close()
+	if err := f.Close(); err != nil {
+		os.Remove(p)
+		return err
+	}
+	return nil
 }
 
 // selfTest runs "exe version" and checks that it says version: the new
@@ -477,11 +526,12 @@ func selfTest(ctx context.Context, exe, version string) error {
 const markerFile = "update.json"
 
 type marker struct {
-	From   string `json:"from"`
-	To     string `json:"to"`
-	Exe    string `json:"exe"`
-	Old    string `json:"old"`
-	Starts int    `json:"starts"`
+	From      string `json:"from"`
+	To        string `json:"to"`
+	Exe       string `json:"exe"`
+	Old       string `json:"old"`
+	Starts    int    `json:"starts"`
+	Confirmed bool   `json:"confirmed,omitempty"`
 }
 
 // MaxStarts is how many times a new version may start without lasting
@@ -496,13 +546,34 @@ func writeMarker(dir string, m marker) error {
 	return fsutil.WriteFile(filepath.Join(dir, markerFile), b, 0o600)
 }
 
-func readMarker(dir string) (marker, bool) {
+func removeMarker(dir string) error {
+	err := os.Remove(filepath.Join(dir, markerFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+func readMarker(dir string) (marker, error) {
 	var m marker
 	b, err := os.ReadFile(filepath.Join(dir, markerFile))
-	if err != nil || json.Unmarshal(b, &m) != nil || m.To == "" || m.Old == "" || m.Exe == "" {
-		return m, false
+	if err != nil {
+		return m, err
 	}
-	return m, true
+	if err := json.Unmarshal(b, &m); err != nil {
+		return m, err
+	}
+	if m.To == "" || m.Exe == "" || !samePath(m.Old, m.Exe+".old") {
+		return m, errors.New("invalid update record")
+	}
+	return m, nil
+}
+
+func clearUpdate(dir string, m marker) error {
+	if err := os.Remove(m.Old); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return removeMarker(dir)
 }
 
 // AfterStart is called when MyMule starts as a daemon, before anything
@@ -511,47 +582,58 @@ func readMarker(dir string) (marker, bool) {
 // goes back in place and AfterStart returns true: MyMule must then start
 // again (it is the old one now).
 func AfterStart(dir, exe, current string) (rolledBack bool, err error) {
-	m, ok := readMarker(dir)
-	if !ok {
-		os.Remove(filepath.Join(dir, markerFile))
+	m, err := readMarker(dir)
+	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
-	if strings.TrimPrefix(current, "v") != m.To || !samePath(exe, m.Exe) {
-		// The old version is running (put back by hand?): nothing to do.
-		os.Remove(filepath.Join(dir, markerFile))
+	if err != nil {
+		return false, err
+	}
+	if !samePath(exe, m.Exe) {
 		return false, nil
+	}
+	if m.Confirmed || strings.TrimPrefix(current, "v") != m.To {
+		// The old version is running (put back by hand?): nothing to do.
+		return false, clearUpdate(dir, m)
 	}
 	m.Starts++
 	if m.Starts <= MaxStarts {
 		return false, writeMarker(dir, m)
 	}
 	if _, err := os.Stat(m.Old); err != nil {
-		os.Remove(filepath.Join(dir, markerFile))
-		return false, nil
+		return false, err
 	}
 	failed := exe + ".failed"
-	os.Remove(failed)
-	if err := os.Rename(exe, failed); err != nil {
+	if err := os.Remove(failed); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return false, err
 	}
-	if err := os.Rename(m.Old, exe); err != nil {
-		os.Rename(failed, exe)
+	if err := replaceExecutable(exe, m.Old, failed); err != nil {
 		return false, err
 	}
-	os.Remove(filepath.Join(dir, markerFile))
-	return true, nil
+	return true, removeMarker(dir)
 }
 
 // Confirm is called once the new version has run for Healthy: it is kept,
 // and the old one deleted.
-func Confirm(dir, current string) {
-	m, ok := readMarker(dir)
-	if !ok || strings.TrimPrefix(current, "v") != m.To {
-		return
+func Confirm(dir, exe, current string) error {
+	m, err := readMarker(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
 	}
-	os.Remove(m.Old)
-	os.Remove(m.Exe + ".failed")
-	os.Remove(filepath.Join(dir, markerFile))
+	if err != nil {
+		return err
+	}
+	if !samePath(exe, m.Exe) || strings.TrimPrefix(current, "v") != m.To {
+		return nil
+	}
+	if err := os.Remove(exe + ".failed"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	m.Confirmed = true
+	if err := writeMarker(dir, m); err != nil {
+		return err
+	}
+	return clearUpdate(dir, m)
 }
 
 func samePath(a, b string) bool {

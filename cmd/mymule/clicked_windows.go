@@ -16,9 +16,13 @@ var (
 // Windows then made a console window for it alone, so it is the only
 // process attached to it. From cmd or PowerShell, the shell is there too.
 func startedByDoubleClick() bool {
+	return consoleProcesses() == 1
+}
+
+func consoleProcesses() uintptr {
 	var ids [4]uint32
 	n, _, _ := procGetConsoleProcessList.Call(uintptr(unsafe.Pointer(&ids[0])), uintptr(len(ids)))
-	return n == 1
+	return n
 }
 
 // openBrowser opens url in the default browser, the way programs do on

@@ -1,6 +1,5 @@
-// Package update tells whether a newer MyMule is out: once a day it asks
-// GitHub for the latest release. It only asks for the version: nothing is
-// downloaded or installed.
+// Package update checks for newer MyMule releases and installs signed
+// releases on request.
 package update
 
 import (

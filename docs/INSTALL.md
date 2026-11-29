@@ -167,6 +167,10 @@ them.
 
 ## Checking a download
 
+Install MyMule 1.3.11 manually to get in-app updates. Signed releases
+include `SHA256SUMS.sig`, the Ed25519 signature MyMule verifies with
+its built-in release key before installing from the web interface.
+
 **Checking a download.** Every release has a `SHA256SUMS` file and a
 signed build provenance attestation, which ties each file to this
 repository and the exact commit it was built from. With the GitHub CLI:

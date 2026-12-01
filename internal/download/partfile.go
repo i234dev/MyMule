@@ -45,6 +45,9 @@ type PartFile struct {
 	reserved map[int64]string    // block start -> owner (peer key)
 	resAt    map[int64]time.Time // block start -> reserved or last written
 	corrupt  int                 // parts that failed verification (stats)
+	// verifying: parts complete and being hashed without pf.mu (see
+	// writeNew); nothing is written into them meanwhile.
+	verifying map[int]bool
 
 	// Who sent the data of each part being downloaded, to find a peer
 	// that sends bad data (see blameLocked).
@@ -280,7 +283,18 @@ func Open(metaPath string) (*PartFile, error) {
 		}
 	}
 	for p := range pf.verified {
-		if !pf.verified[p] && pf.done.Covered(pf.partRange(p)) > 0 {
+		if pf.verified[p] {
+			continue
+		}
+		if pf.done.Contains(pf.partRange(p)) {
+			// Complete but not verified: stopped while it was being
+			// hashed (or before). Nothing would download it again.
+			pf.verifyLocked(p)
+			if pf.verified[p] {
+				continue
+			}
+		}
+		if pf.done.Covered(pf.partRange(p)) > 0 {
 			pf.unknown[p] = true
 		}
 	}
@@ -766,32 +780,76 @@ func (pf *PartFile) Write(owner string, off int64, data []byte) (bool, error) {
 // writeNew is Write that also says how many of the bytes were new (not on
 // disk yet): only those count as progress, or a peer could keep what it
 // holds by sending the same bytes again and again.
+//
+// A part this write completes is hashed without pf.mu (9.28 MB read back
+// from the disk: on a slow one, long enough to hold up the web interface
+// and every other peer of this download), by this writer, before it
+// returns.
 func (pf *PartFile) writeNew(owner string, off int64, data []byte) (int64, bool, error) {
 	pf.mu.Lock()
+	fresh, jobs, err := pf.writeLocked(owner, off, data)
+	if err != nil || len(jobs) == 0 {
+		complete := err == nil && pf.completeLocked()
+		pf.mu.Unlock()
+		return fresh, complete, err
+	}
+	f := pf.f
+	pf.mu.Unlock()
+	pf.verifyUnlocked(f, jobs)
+	pf.mu.Lock()
 	defer pf.mu.Unlock()
+	return fresh, pf.completeLocked(), nil
+}
+
+// verifyJob is a complete part to hash, and the hash it must have.
+type verifyJob struct {
+	part int
+	want ed2k.Hash
+}
+
+// verifyUnlocked hashes the parts of jobs (marked in pf.verifying) from f
+// without pf.mu, then records each result, unless the download was closed,
+// reopened or cancelled meanwhile.
+func (pf *PartFile) verifyUnlocked(f *os.File, jobs []verifyJob) {
+	for _, j := range jobs {
+		ok := hashPart(f, pf.partRange(j.part), j.want)
+		pf.mu.Lock()
+		if pf.verifying[j.part] {
+			delete(pf.verifying, j.part)
+			if pf.f == f && !pf.deleted {
+				pf.applyVerifyLocked(j.part, ok)
+			}
+		}
+		pf.mu.Unlock()
+	}
+}
+
+// writeLocked is writeNew under pf.mu: it writes, and returns the parts the
+// write completed, to be hashed.
+func (pf *PartFile) writeLocked(owner string, off int64, data []byte) (int64, []verifyJob, error) {
 	if pf.f == nil {
-		return 0, false, errors.New("file closed")
+		return 0, nil, errors.New("file closed")
 	}
 	if len(data) == 0 {
-		return 0, false, nil // nothing to write; and no sign of progress
+		return 0, nil, nil // nothing to write; and no sign of progress
 	}
 	end := off + int64(len(data))
 	if off < 0 || end > pf.Size || end < off {
-		return 0, false, fmt.Errorf("write out of bounds: %d-%d", off, end)
+		return 0, nil, fmt.Errorf("write out of bounds: %d-%d", off, end)
 	}
 	blk := pf.blockAt(off)
 	if end > blk.End || pf.reserved[blk.Start] != owner ||
-		pf.verified[off/ed2k.PartSize] || pf.banned[owner] {
-		return 0, false, ErrNotReserved
+		pf.verified[off/ed2k.PartSize] || pf.verifying[int(off/ed2k.PartSize)] || pf.banned[owner] {
+		return 0, nil, ErrNotReserved
 	}
 	// Honest peers send a block in a few large pieces, nearly always in
 	// order. Countless tiny scattered pieces only serve to make our
 	// bookkeeping slow, so a block may be split into a few pieces only.
 	if pieces := pf.done.Pieces(blk) - pf.done.Pieces(Range{off, end}) + 1; pieces > maxPiecesPerBlock {
-		return 0, false, ErrNotReserved
+		return 0, nil, ErrNotReserved
 	}
 	if _, err := pf.f.WriteAt(data, off); err != nil {
-		return 0, false, err
+		return 0, nil, err
 	}
 	before := pf.done.Covered(blk)
 	pf.done.Add(Range{off, end})
@@ -812,15 +870,25 @@ func (pf *PartFile) writeNew(owner string, off int64, data []byte) (int64, bool,
 		pf.lastWr[part] = progressed(pf.lastWr[part], now, isolateAbandon, n)
 	}
 
-	// Verify any part this write completed.
+	// Any part this write completed is to be verified.
+	var jobs []verifyJob
 	first := int(off / ed2k.PartSize)
 	last := int((end - 1) / ed2k.PartSize)
 	for p := first; p <= last; p++ {
-		if !pf.verified[p] && pf.done.Contains(pf.partRange(p)) {
-			pf.verifyLocked(p)
+		if pf.verified[p] || pf.verifying[p] || !pf.done.Contains(pf.partRange(p)) {
+			continue
 		}
+		want, known := pf.wantLocked(p)
+		if !known {
+			continue // can't verify yet; SetHashSet will do it
+		}
+		if pf.verifying == nil {
+			pf.verifying = map[int]bool{}
+		}
+		pf.verifying[p] = true
+		jobs = append(jobs, verifyJob{p, want})
 	}
-	return fresh, pf.completeLocked(), nil
+	return fresh, jobs, nil
 }
 
 // verifyLocked checks part p against its hash. On mismatch the part's
@@ -830,6 +898,11 @@ func (pf *PartFile) verifyLocked(p int) {
 	if !known {
 		return // can't verify yet; SetHashSet will do it
 	}
+	pf.applyVerifyLocked(p, ok)
+}
+
+// applyVerifyLocked records whether part p matched its hash.
+func (pf *PartFile) applyVerifyLocked(p int, ok bool) {
 	pr := pf.partRange(p)
 	if ok {
 		pf.verified[p] = true
@@ -985,6 +1058,10 @@ func (pf *PartFile) wantLocked(p int) (ed2k.Hash, bool) {
 	}
 	return ed2k.Hash{}, false
 }
+
+// hashPart is hashMatches for parts hashed without pf.mu (a variable so
+// tests can make it slow).
+var hashPart = hashMatches
 
 // hashMatches hashes r of f and compares it with want.
 func hashMatches(f *os.File, r Range, want ed2k.Hash) bool {
@@ -1315,29 +1392,62 @@ func (pf *PartFile) HashSet() []ed2k.Hash {
 
 // ReadVerified reads data that lies entirely within verified parts, so we
 // never upload unchecked (possibly corrupt) data to other peers.
+//
+// A part verified per the state file only is hashed once before it is
+// served, so a planted or damaged state file cannot make us upload data
+// that does not match the hash; that hashing is done without pf.mu (see
+// writeNew). Nothing is written into a verified part meanwhile.
 func (pf *PartFile) ReadVerified(p []byte, off int64) (int, error) {
-	pf.mu.Lock()
-	defer pf.mu.Unlock()
+	unavailable := errors.New("range not available")
 	end := off + int64(len(p))
+	pf.mu.Lock()
 	if pf.f == nil || off < 0 || end > pf.Size || len(p) == 0 {
-		return 0, errors.New("range not available")
+		pf.mu.Unlock()
+		return 0, unavailable
 	}
+	var jobs []verifyJob
 	for part := int(off / ed2k.PartSize); part <= int((end-1)/ed2k.PartSize); part++ {
 		if !pf.verified[part] {
-			return 0, errors.New("range not available")
+			pf.mu.Unlock()
+			return 0, unavailable
 		}
 		if !pf.checked[part] {
-			// Verified per the state file only: hash it once before
-			// serving it, so a planted or damaged state file cannot make
-			// us upload data that does not match the hash.
-			if ok, _ := pf.checkPartLocked(part); !ok {
-				pf.verified[part] = false
-				pf.done.Remove(pf.partRange(part))
-				pf.corrupt++
-				pf.dirty = true
-				return 0, errors.New("range not available")
+			want, known := pf.wantLocked(part)
+			if !known {
+				pf.mu.Unlock()
+				return 0, unavailable
 			}
-			pf.checked[part] = true
+			jobs = append(jobs, verifyJob{part, want})
+		}
+	}
+	f := pf.f
+	pf.mu.Unlock()
+	for _, j := range jobs {
+		ok := hashPart(f, pf.partRange(j.part), j.want)
+		pf.mu.Lock()
+		if pf.f != f || pf.deleted || !pf.verified[j.part] {
+			pf.mu.Unlock()
+			return 0, unavailable
+		}
+		if !ok {
+			pf.verified[j.part] = false
+			pf.done.Remove(pf.partRange(j.part))
+			pf.corrupt++
+			pf.dirty = true
+			pf.mu.Unlock()
+			return 0, unavailable
+		}
+		pf.checked[j.part] = true
+		pf.mu.Unlock()
+	}
+	pf.mu.Lock()
+	defer pf.mu.Unlock()
+	if pf.f != f {
+		return 0, unavailable
+	}
+	for part := int(off / ed2k.PartSize); part <= int((end-1)/ed2k.PartSize); part++ {
+		if !pf.verified[part] || !pf.checked[part] {
+			return 0, unavailable
 		}
 	}
 	return pf.f.ReadAt(p, off)

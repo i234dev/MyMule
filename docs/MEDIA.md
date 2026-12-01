@@ -328,6 +328,30 @@ In **Settings › Advanced settings › Notifications and media server**:
 The **Test** button sends a notification and asks for a scan. Tokens are
 never shown again once saved. Changes take effect when MyMule restarts.
 
+## Telegram: search and download from your phone
+
+MyMule can answer you on Telegram. Write the bot what you are looking for
+("matrix 1080", "breaking bad 2x05") and it searches the eD2K network and
+Kad: it answers with the best files, the copies your preferences prefer
+first (languages, resolution, no cam copies), each with a **⬇** button
+that starts the download. Send it `ed2k://` links and it adds them;
+`/status` (or `/estado`) lists the downloads. It answers in Spanish or
+English, as your Telegram is set.
+
+1. In Telegram, talk to **@BotFather**, send `/newbot` and follow the
+   steps: you get the bot's token, like `123456789:AAH...`.
+2. Find your chat ID: talk to **@userinfobot** (or, for a group, add the
+   bot to it; group IDs are negative).
+3. In `mymule.conf`: `telegram_control = 123456789:AAH.../YOUR_CHAT_ID`,
+   then restart MyMule.
+
+It answers that chat only; messages from anyone else are ignored. Only
+`mymule.conf` can set it, never the web interface or the API: whoever sets
+it controls MyMule from that chat. MyMule asks Telegram for messages, so no
+port needs to be open. The same bot can also send you the notifications
+(`tgram://BOT_TOKEN/CHAT_ID` in `notify_urls`), so finished downloads come
+back to the same chat.
+
 ## For scripts: the API
 
 Everything in the tab is also in the HTTP API ([docs/API.md](API.md)):

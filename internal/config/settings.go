@@ -16,6 +16,7 @@ import (
 	"mymule/internal/fsutil"
 	"mymule/internal/mediaserver"
 	"mymule/internal/notify"
+	"mymule/internal/telegram"
 )
 
 // SettingsFile is the name of the configuration file in the base directory.
@@ -110,6 +111,10 @@ type Settings struct {
 	// NotifyOn the events to send (notify.AllKinds).
 	NotifyURLs string
 	NotifyOn   []string
+
+	// TelegramControl is BOT_TOKEN/CHAT_ID: that chat controls MyMule
+	// through the bot (see internal/telegram). Only mymule.conf sets it.
+	TelegramControl string
 
 	// MediaServer (jellyfin, emby, plex or empty) is asked to scan its
 	// libraries when MyMule puts new files in them.
@@ -232,6 +237,8 @@ var settingsDoc = []setting{
 		func(s Settings) string { return strconv.FormatBool(s.ArrSupport) }},
 	{"notify_urls", "Notifications when a download finishes, the wish list finds something,\nor something fails. Where to send them, separated by spaces:\nntfy://topic (ntfy.sh) or ntfy://your-server/topic, tgram://BOT_TOKEN/CHAT_ID\n(Telegram), discord://WEBHOOK_ID/WEBHOOK_TOKEN, or any https:// address\n(gets a JSON POST). Empty = no notifications.",
 		func(s Settings) string { return s.NotifyURLs }},
+	{"telegram_control", "Control MyMule from Telegram: BOT_TOKEN/CHAT_ID (the bot's token from\n@BotFather, and your chat ID). Write the bot what you are looking for and\nit answers with the best files to download; send it ed2k:// links;\n/status lists the downloads. It answers that chat only, and only\nmymule.conf can set this. Empty = off.",
+		func(s Settings) string { return s.TelegramControl }},
 	{"notify_on", "Which notifications to send, separated by commas: completed, wanted\n(the wish list found a file), error.",
 		func(s Settings) string { return strings.Join(s.NotifyOn, ", ") }},
 	{"media_server", "Your media server, asked to scan its libraries when MyMule adds files to\nthem: jellyfin, emby, plex, or empty (none).",
@@ -627,6 +634,13 @@ func parseSettings(text string, s *Settings) (map[string]bool, error) {
 			} else {
 				s.ScheduleDownloadLimit = n
 			}
+		case "telegram_control":
+			if val != "" {
+				if _, _, err := telegram.ParseControl(val); err != nil {
+					return present, fmt.Errorf("line %d: telegram_control: %v", line, err)
+				}
+			}
+			s.TelegramControl = val
 		case "notify_urls":
 			if err := notify.Parse(val); err != nil {
 				return present, fmt.Errorf("line %d: notify_urls: %v", line, err)

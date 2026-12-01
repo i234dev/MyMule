@@ -662,6 +662,7 @@ func cmdDaemon(args []string, exe string) error {
 			logf("WARNING: %s", w)
 		}
 	}
+	startTelegram(ctx, m)
 	if stopAPI := startPublicAPI(m, *ef.out); stopAPI != nil {
 		defer stopAPI()
 	}

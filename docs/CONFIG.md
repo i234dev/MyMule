@@ -50,6 +50,7 @@ search_languages =     # e.g. es: Radarr/Sonarr also search by Spanish titles
 arr_share_days = 7     # days a finished Radarr/Sonarr download stays shared before the app moves it; 0 = until removed by hand
 notify_urls =          # notifications: ntfy://topic, tgram://BOT_TOKEN/CHAT_ID, discord://ID/TOKEN, https://webhook
 notify_on = completed, wanted, error  # which ones
+telegram_control =      # BOT_TOKEN/CHAT_ID: search and download from Telegram (see MEDIA.md); only here
 media_server =         # jellyfin, emby or plex: asked to scan its libraries when files arrive
 media_server_url =     # e.g. http://192.168.0.10:8096
 media_server_token =   # Jellyfin/Emby API key, or Plex token
@@ -235,8 +236,8 @@ What is up to you:
   files from at login...) they could be run. Hidden files (`.something`)
   are never moved into a category's folder.
 - **Settings the web interface can't change.** `api_listen`, `api_key`,
-  `api_hosts`, `network_hosts`, `folder_roots`, `web_ui` and `api_locked`
-  are only changed in `mymule.conf`. List more in `api_locked` to keep
+  `api_hosts`, `network_hosts`, `folder_roots`, `web_ui`, `telegram_control`
+  and `api_locked` are only changed in `mymule.conf`. List more in `api_locked` to keep
   them there too: for example `notify_urls, media_server, media_server_url`,
   so that whoever has the `api_key` can't send notifications, or the media
   server token, to an address of their own.

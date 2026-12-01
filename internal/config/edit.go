@@ -37,12 +37,15 @@ type SettingInfo struct {
 }
 
 // secretSettings hold tokens (notification addresses carry them).
-var secretSettings = map[string]bool{"notify_urls": true, "media_server_token": true, "tmdb_api_key": true}
+var secretSettings = map[string]bool{"notify_urls": true, "media_server_token": true, "tmdb_api_key": true, "telegram_control": true}
 
 // lockedSettings cannot be changed through the API.
 var lockedSettings = map[string]bool{
 	"api_listen": true, "api_key": true, "api_hosts": true, "network_hosts": true, "web_ui": true,
 	"folder_roots": true, "api_locked": true,
+	// Whoever sets it controls MyMule from that chat, even after the
+	// api_key changes.
+	"telegram_control": true,
 }
 
 // locked reports whether key cannot be changed through the API: always,

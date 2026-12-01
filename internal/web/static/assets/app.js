@@ -238,6 +238,8 @@ const STRINGS = {
     "server.lowhint": "LowID: other users can't connect to you. Forward the port in your router.",
     "err.network": "Can't reach MyMule. Is it running?",
     "lang.switch": "View in English",
+    "disk.low": "Disk nearly full: downloads stopped ({s} free)",
+    "disk.lowhint": "Partial downloads' disk has less than 512 MB free. Downloads go on by themselves when there is 1 GB free: delete or move something.",
     "bk.title": "Backup",
     "bk.hint": "Settings, your identity on the network, credits, statistics, wish list, ratings, library and servers in one file (not partial downloads). It is encrypted with the password you choose here.",
     "bk.pw": "Password for this backup",
@@ -487,6 +489,8 @@ const STRINGS = {
     "server.lowhint": "LowID: los demás no pueden conectar contigo. Abre el puerto en el router.",
     "err.network": "No se puede conectar con MyMule. ¿Está en marcha?",
     "lang.switch": "Ver en español",
+    "disk.low": "Disco casi lleno: descargas paradas ({s} libres)",
+    "disk.lowhint": "Al disco de las descargas a medias le quedan menos de 512 MB. Siguen solas cuando haya 1 GB libre: borra o mueve algo.",
     "bk.title": "Copia de seguridad",
     "bk.hint": "Ajustes, tu identidad en la red, créditos, estadísticas, lista de deseos, notas, biblioteca y servidores en un fichero (no las descargas a medias). Va cifrado con la contraseña que elijas aquí.",
     "bk.pw": "Contraseña para esta copia",
@@ -807,6 +811,12 @@ function renderHeader() {
   }
   renderKad(status.kad);
   renderRouter(status.router);
+  const disk = $("#chip-disk");
+  disk.hidden = !status.disk_low;
+  if (status.disk_low) {
+    disk.textContent = t("disk.low", { s: size(status.disk_low.free) });
+    disk.title = t("disk.lowhint");
+  }
   $("#chip-down").textContent = "↓ " + speed(status.download_speed);
   $("#chip-up").textContent = "↑ " + speed(status.upload ? status.upload.speed : 0);
   $("#version").textContent = "MyMule " + status.version;

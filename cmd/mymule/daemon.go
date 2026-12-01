@@ -487,6 +487,12 @@ func (e engineFlags) manager(tmp string, stayAlive, withKad bool) (*engine, erro
 			eng.notify.Send(notify.Event{Kind: notify.Error, Title: "A download cannot be finished",
 				Message: name + ": " + err.Error()})
 		},
+		OnDiskLow: func(low bool, free uint64) {
+			if low {
+				eng.notify.Send(notify.Event{Kind: notify.Error, Title: "Disk nearly full: downloads stopped",
+					Message: fmt.Sprintf("%d MB free where partial downloads are. They go on by themselves when there is 1 GB free.", free>>20)})
+			}
+		},
 		Library:     lib,
 		Upload:      up,
 		Credits:     cred,

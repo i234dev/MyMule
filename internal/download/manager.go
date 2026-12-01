@@ -91,6 +91,9 @@ type Config struct {
 	// OnError is told when a download cannot be finished (once per
 	// download; it is tried again later).
 	OnError func(name string, err error)
+	// OnDiskLow is told when downloads stop because the temporary folder's
+	// disk is nearly full (low true), and when they go on again.
+	OnDiskLow func(low bool, free uint64)
 
 	// OnSilentServer is called once per connection when the connected
 	// server (address addr) leaves several searches in a row without an
@@ -245,6 +248,11 @@ type File struct {
 type Manager struct {
 	cfg Config
 
+	// diskLow: downloads stopped, the disk nearly full (see checkDisk).
+	diskLow     atomic.Bool
+	diskFreeNow atomic.Uint64
+	diskChecked time.Time // only Run's goroutine uses it
+
 	// listened is closed once Run tried to listen on the TCP port (see
 	// Listened).
 	listened     chan struct{}
@@ -396,6 +404,7 @@ func (m *Manager) Run(ctx context.Context) error {
 			m.saveAll()
 			m.refreshShared()
 		case <-tick.C:
+			m.checkDisk()
 			m.retryFinish()
 			if m.allFinished() {
 				cancel()
@@ -874,7 +883,7 @@ func (m *Manager) schedule(ctx context.Context) {
 	srv := m.srv
 	high := srv != nil && srv.Status().HighID
 	for _, f := range m.byPriorityLocked() {
-		if f.finished || f.paused {
+		if f.finished || f.paused || m.diskLow.Load() {
 			continue
 		}
 		for key, src := range f.sources {
@@ -1069,7 +1078,7 @@ func (m *Manager) claimSource(h peer.Hello, ip net.IP) *Source {
 	now := time.Now()
 	var best *Source
 	for _, f := range m.files {
-		if f.finished || f.paused {
+		if f.finished || f.paused || m.diskLow.Load() {
 			continue
 		}
 		for _, src := range f.sources {
@@ -1409,6 +1418,68 @@ func (m *Manager) connectBack(ctx context.Context, ip net.IP, port uint16, userH
 	case h.KadPort() != 0 && m.cfg.KadLegacyAck != nil:
 		m.cfg.KadLegacyAck(ip, h.KadPort())
 	}
+}
+
+// Below diskLowAt free on the temporary folder's disk, downloads stop
+// (writes would fail one after the other, and the system and other
+// programs need some room too); above diskOKAt they go on by themselves.
+// The gap keeps them from stopping and starting all the time.
+const (
+	diskLowAt   = 512 << 20
+	diskOKAt    = 1 << 30
+	diskCheckEv = 10 * time.Second
+)
+
+// checkDisk stops or resumes downloading as the free space on the
+// temporary folder's disk goes below diskLowAt or above diskOKAt.
+func (m *Manager) checkDisk() {
+	now := time.Now()
+	if now.Sub(m.diskChecked) < diskCheckEv {
+		return
+	}
+	m.diskChecked = now
+	free, ok := diskFree(m.cfg.TempDir)
+	if !ok {
+		return
+	}
+	m.diskFreeNow.Store(free)
+	low := m.diskLow.Load()
+	switch {
+	case !low && free < diskLowAt:
+		m.diskLow.Store(true)
+		m.mu.Lock()
+		for _, f := range m.files {
+			if !f.finished {
+				m.closeFileConnsLocked(f)
+			}
+		}
+		m.mu.Unlock()
+		m.cfg.Log("disk nearly full (%d MB free where partial downloads are): downloads stopped until there is %d MB free",
+			free>>20, uint64(diskOKAt)>>20)
+	case low && free >= diskOKAt:
+		m.diskLow.Store(false)
+		m.mu.Lock()
+		for _, f := range m.files {
+			for _, src := range f.sources {
+				if src.State != StateNoFile {
+					src.NextAsk = now
+				}
+			}
+		}
+		m.mu.Unlock()
+		m.cfg.Log("disk has room again (%d MB free): downloads go on", free>>20)
+	default:
+		return
+	}
+	if m.cfg.OnDiskLow != nil {
+		m.cfg.OnDiskLow(!low, free)
+	}
+}
+
+// DiskLow reports whether downloads are stopped because the disk is
+// nearly full, and the free space last seen (0: not known).
+func (m *Manager) DiskLow() (bool, uint64) {
+	return m.diskLow.Load(), m.diskFreeNow.Load()
 }
 
 // finishRetry is how often finishing a complete download is tried again

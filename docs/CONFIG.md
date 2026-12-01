@@ -172,6 +172,9 @@ to them, and MyMule stores nothing for others (it could not be searched).
   providers that slow it down (`obfuscation` in `mymule.conf`). It does not
   make you anonymous
 - Resume after a stop, a crash or a reboot
+- A full disk does not break downloads: when the disk of partial downloads
+  has less than 512 MB free, downloading stops (the web interface and a
+  notification say so) and goes on by itself once there is 1 GB free
 - HighID support (listen port) and server callbacks to reach firewalled peers
 - Runs as a background daemon, controlled with short commands
   (`status`, `add`, `pause`, `cancel`...) over a local, token-protected API

@@ -223,6 +223,9 @@ type RStatus struct {
 	Router        *RouterInfo     `json:"router,omitempty"` // ports opened on the router; absent: upnp off
 	Update        *update.Release `json:"update,omitempty"` // a newer MyMule that is out
 	Updater       *update.State   `json:"updater,omitempty"`
+	// DiskLow: downloads are stopped because the disk of partial
+	// downloads is nearly full (free: bytes left).
+	DiskLow *DiskLow `json:"disk_low,omitempty"`
 }
 
 // ToRDownload converts a manager status to the REST format.
@@ -279,6 +282,9 @@ func (r *REST) getStatus(w http.ResponseWriter, req *http.Request) {
 	if r.installer != nil {
 		state := r.installer.Status()
 		st.Updater = &state
+	}
+	if low, free := r.m.DiskLow(); low {
+		st.DiskLow = &DiskLow{Free: free}
 	}
 	reply(w, st)
 }
@@ -546,4 +552,9 @@ func (r *REST) Search(ctx context.Context, q server.Query, global bool) ([]Searc
 		return nil, err
 	}
 	return toSearchResults(res), nil
+}
+
+// DiskLow says downloads are stopped for lack of disk space.
+type DiskLow struct {
+	Free uint64 `json:"free"`
 }

@@ -822,13 +822,41 @@ function renderDownloads() {
   $("#dl-summary").textContent = dls.length ? t("dl.summary", { n: dls.length, active }) : "";
   $("#dl-clear").hidden = !dls.some(d => d.state === "finished");
   if (!dls.length) {
+    dlRows.clear();
     list.replaceChildren(el("div", { class: "card empty", text: t("dl.empty") }));
     return;
   }
-  list.replaceChildren(...dls.map(downloadRow));
+  // Every few seconds only what changed is drawn again: a row's buttons
+  // and name when its state, priority, category or rating change; else
+  // just its bar and numbers. Rows are moved only when the order changes.
+  const cats = categories.map(c => c.name).join("\n");
+  const nodes = dls.map(d => {
+    const mine = myRatings[d.hash.toUpperCase()];
+    const shape = JSON.stringify([d.name, d.state, d.priority, d.preview, d.category, d.media, mine && mine.rating, cats]);
+    let row = dlRows.get(d.hash);
+    if (!row || row.shape !== shape) {
+      row = { node: downloadRow(d), shape, numbers: "" };
+      dlRows.set(d.hash, row);
+    }
+    const numbers = JSON.stringify([d.progress, d.done, d.size, d.speed, d.eta, d.sources, d.downloading_from, d.queued_at, d.best_queue_rank]);
+    if (row.numbers !== numbers) {
+      row.numbers = numbers;
+      row.node.querySelector(".bar span").style.width = Math.min(100, d.progress * 100) + "%";
+      row.node.querySelector(".dl-meta").replaceChildren(...downloadMeta(d));
+    }
+    return row.node;
+  });
+  const keep = new Set(dls.map(d => d.hash));
+  for (const h of dlRows.keys()) if (!keep.has(h)) dlRows.delete(h);
+  nodes.forEach((n, i) => { if (list.children[i] !== n) list.insertBefore(n, list.children[i] || null); });
+  while (list.children.length > nodes.length) list.lastElementChild.remove();
 }
 
-function downloadRow(d) {
+// The rows of the download list, by hash (see renderDownloads).
+const dlRows = new Map();
+
+// downloadMeta is the numbers under a download's bar.
+function downloadMeta(d) {
   const pct = Math.floor(d.progress * 1000) / 10;
   const meta = [el("span", { text: size(d.done) + " / " + size(d.size) + " (" + pct + "%)" })];
   if (d.state !== "finished") {
@@ -840,6 +868,10 @@ function downloadRow(d) {
     if (d.best_queue_rank) src += " · " + t("meta.rank", { n: d.best_queue_rank });
     meta.push(el("span", { text: src }));
   }
+  return meta;
+}
+
+function downloadRow(d) {
   const actions = [];
   if (d.state !== "finished") {
     // The list is drawn again every few seconds: buttons, not menus.
@@ -876,7 +908,7 @@ function downloadRow(d) {
       el("span", { class: "badge " + d.state, text: t("state." + d.state) }),
       el("span", { class: "dl-actions" }, actions)),
     el("div", { class: "bar" }, el("span", { style: { width: Math.min(100, d.progress * 100) + "%" } })),
-    el("div", { class: "dl-meta" }, meta));
+    el("div", { class: "dl-meta" }, downloadMeta(d)));
 }
 
 // The user's ratings of files (published in Kad), by hash.

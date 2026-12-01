@@ -96,6 +96,7 @@
     <li>Das Credit-System von eMule mit sicherer Identifizierung: Wer dir Dateien hochlädt, rückt in deiner Warteschlange vor, und eMule- und aMule-Nutzer, denen du hochlädst, tun dasselbe für dich.</li>
     <li>Protokollverschleierung für Verbindungen zu Nutzern und Servern, die eMule-Verkehr vor Internetanbietern verbirgt, die ihn drosseln.</li>
     <li>Macht nach einem Stopp, Absturz oder Neustart dort weiter, wo es aufgehört hat.</li>
+    <li>Hält Downloads an, wenn die Festplatte fast voll ist, und macht von selbst weiter, sobald wieder Platz ist.</li>
     <li>HighID, mit automatisch im Router geöffneten Ports (UPnP oder NAT-PMP), Server-Callbacks und Kad-Buddys, um Nutzer hinter einer Firewall zu erreichen.</li>
     <li>Quellenaustausch und Warteschlangen-Abfragen per UDP mit anderen eMule- und aMule-Clients.</li>
     <li>IP-Filter: die ipfilter.dat von eMule oder eine Liste, die jede Woche heruntergeladen wird.</li>
@@ -106,6 +107,8 @@
   <h3>Eine Weboberfläche für jedes Gerät</h3>
   <ul class="plain">
     <li>Downloads, Suchen, Freigaben, Server und alle Einstellungen in jedem Browser, auch auf dem Handy. Sie lässt sich als App auf Handy oder Computer installieren.</li>
+    <li>Aktualisiert sich mit einem Klick über die Weboberfläche: Zuerst wird die Signatur der Version geprüft, und startet die neue nicht, kommt die vorherige von selbst zurück.</li>
+    <li>Verschlüsselte Sicherungen deiner Einstellungen, deiner Identität, Credits und Statistiken, erstellt und wiederhergestellt über die Weboberfläche oder die Kommandozeile. Ohne dein Passwort kann niemand sie lesen oder ändern.</li>
   </ul>
 
   <h3>Deine Bibliothek, geordnet</h3>
@@ -114,6 +117,8 @@
     <li>Wunschliste: MyMule sucht selbst nach den Filmen und Folgen, die du willst, ab dem Tag, an dem sie fürs Heimkino erscheinen oder ausgestrahlt werden, und lädt sie, sobald eine gute Datei auftaucht. Oder folge einer ganzen Serie: jede Folge, ausgestrahlt oder noch nicht.</li>
     <li>Bewertungen und Kommentare, die eMule-Nutzer zu Dateien hinterlassen, damit Fakes auffallen; die Wunschliste nimmt sie nie.</li>
     <li>Download-Prioritäten, erster und letzter Teil zuerst, um ein Video früher anzusehen, eMule-Kollektionen und Kategorien, die fertige Downloads in ihren eigenen Ordner verschieben.</li>
+    <li>Fertige Dateien können per Hardlink in deine Bibliothek gelegt statt verschoben werden: Sie bleiben freigegeben, ohne doppelt Platz zu belegen.</li>
+    <li>Ein eigener Telegram-Bot: Schreib, was du suchst, wähle Film oder Serie und die Kopie, und sie landet in deiner Bibliothek. Oder such etwas anderes, füge ed2k-Links hinzu und sieh deine Downloads. Kein offener Port nötig.</li>
   </ul>
 
   <figure>

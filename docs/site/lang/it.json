@@ -96,5 +96,10 @@
   "media_title": "Plex, Jellyfin ed Emby",
   "media_text": "Chiede loro di analizzare le librerie quando arrivano nuovi file, così compaiono subito.",
   "quick_status": "server, velocità e avanzamento di ogni download",
-  "quick_doctor": "cosa impedisce a MyMule di funzionare bene"
+  "quick_doctor": "cosa impedisce a MyMule di funzionare bene",
+  "feature_diskfull": "Ferma i download quando il disco è quasi pieno e riprende da solo quando c’è di nuovo spazio.",
+  "feature_update": "Si aggiorna dall’interfaccia web con un clic: prima verifica la firma della versione, e se la nuova non si avvia torna da sola la precedente.",
+  "feature_backup": "Backup cifrati delle tue impostazioni, della tua identità, dei crediti e delle statistiche, creati e ripristinati dall’interfaccia web o dalla riga di comando. Senza la tua password nessuno può leggerli né modificarli.",
+  "feature_hardlink": "I file completati possono essere collegati (hard link) nella tua libreria invece di essere spostati: restano condivisi senza occupare il doppio.",
+  "feature_telegram": "Un bot Telegram tutto tuo: scrivi cosa vuoi, scegli il film o la serie e la copia, e finisce nella tua libreria. Oppure cerca altro, aggiungi link ed2k e guarda i tuoi download. Nessuna porta da aprire."
 }

@@ -38,19 +38,32 @@ router by itself (UPnP / NAT-PMP).
 
 **A web interface for any device.** Downloads, search, sharing, servers
 and every setting, from any browser, phone included; it can be installed
-as an app. See the [web interface guide](docs/WEBUI.md).
+as an app. New versions install from it in one click: the release's
+signature is checked first, and the previous version comes back by itself
+if the new one does not start. See the [web interface guide](docs/WEBUI.md).
 
 **Your library, organized.** Look a movie or series up by its title and
 get its files scored by language and quality; finished files are renamed
 into your movie and series folders, ready for Plex, Jellyfin or Kodi.
 Ratings and comments from other eMule users warn about fakes, a wish list
 waits for a title to come out, and categories send other downloads to
-their own folders. See the [movies and series guide](docs/MEDIA.md).
+their own folders. Finished files can also be hard-linked into the
+library, so they stay shared without taking room twice. See the
+[movies and series guide](docs/MEDIA.md).
 
-**Always in view.** Speed and traffic statistics, notifications (ntfy,
-Telegram, Discord or a webhook) when something finishes or fails, and
-`mymule doctor`, which finds what keeps MyMule from working well and says
-how to fix it.
+**From your phone, with Telegram.** Write your own bot what you want:
+choose the movie or series and the copy, and it goes into your library;
+or search anything else, add `ed2k://` links and see your downloads. It
+answers your chat only, and needs no open port. See
+[Telegram](docs/MEDIA.md#telegram-search-and-download-from-your-phone).
+
+**Always in view, and safe.** Speed and traffic statistics, notifications
+(ntfy, Telegram, Discord or a webhook) when something finishes or fails,
+and `mymule doctor`, which finds what keeps MyMule from working well and
+says how to fix it. Downloads stop by themselves when the disk is nearly
+full, and go on when there is room. Encrypted backups of your settings,
+identity, credits and statistics are made and restored from the web
+interface or with `mymule backup` and `mymule restore`.
 
 > Only use MyMule for content you are allowed to download and share. See
 > the [terms of use and disclaimer](#terms-of-use-and-disclaimer).
@@ -112,6 +125,7 @@ mymule status                # server, speed and progress of every download
 mymule add "ed2k://|file|...|/"
 mymule top                   # live view (q to quit)
 mymule doctor                # what keeps MyMule from working well
+mymule backup                # encrypted backup (mymule restore to bring it back)
 ```
 
 ![mymule top: live view of downloads, uploads and shared files](docs/top-demo.png)
@@ -151,8 +165,8 @@ other, so either way you're helping keep eD2K and Kad alive.
 | Guide | What it covers |
 |---|---|
 | [Install](docs/INSTALL.md) | Every system, Docker, running as a service on a server or NAS, checking a download, building |
-| [Web interface](docs/WEBUI.md) | The tabs, phones and the app, using it from other devices |
-| [Movies and series](docs/MEDIA.md) | Finding titles, how files are chosen, fakes, your library, the wish list |
+| [Web interface](docs/WEBUI.md) | The tabs, updating MyMule, backups, phones and the app, using it from other devices |
+| [Movies and series](docs/MEDIA.md) | Finding titles, how files are chosen, fakes, your library, the wish list, the Telegram bot |
 | [Command line](docs/CLI.md) | Every command and `mymule top` |
 | [Configuration, network and security](docs/CONFIG.md) | `mymule.conf`, HighID, Kad, how MyMule works with the eMule network, security |
 | [Radarr, Sonarr...](docs/ARR.md) | Using MyMule as an indexer and download client for the *arr apps |
@@ -168,8 +182,12 @@ up to you, and how MyMule protects itself, is in
 [Security](docs/CONFIG.md#security). Remember that eD2K is public: other
 users see your IP address and the files you share.
 
-Every release has a `SHA256SUMS` file and a signed build provenance
-attestation; see [Checking a download](docs/INSTALL.md#checking-a-download).
+Every release has a `SHA256SUMS` file, signed twice (with Sigstore, to
+check by hand, and with MyMule's release key, which the web interface's
+updates check), and a signed build provenance attestation; see
+[Checking a download](docs/INSTALL.md#checking-a-download). Backups are
+encrypted with a password you choose: without it they can be neither
+read nor changed.
 
 To report a security problem, please open a GitHub issue asking for a
 private contact rather than describing it publicly.

@@ -242,7 +242,8 @@ What is up to you:
   On request, it verifies the Ed25519 signature on the release checksums,
   checks the archive's SHA-256 digest and runs the candidate to check its
   version before replacing the executable. After three unsuccessful
-  starts, the next launch restores the previous executable. Two minutes
+  starts, the next launch restores the previous executable, deletes the
+  one that failed and says so in the web interface. Two minutes
   of continuous daemon operation confirm the update and remove the backup.
   A service supervisor can supply the retries, or you can launch MyMule
   again yourself. GitHub sees your IP address during checks and downloads.

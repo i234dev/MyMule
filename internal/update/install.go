@@ -108,6 +108,14 @@ func (in *Installer) Status() State {
 	st := in.state
 	closed := in.closed
 	in.mu.Unlock()
+	if st.Step == "" && in.DataDir != "" {
+		// The last update was undone at start (see AfterStart): say so
+		// until another one is installed.
+		if r, ok := readRollback(in.DataDir); ok {
+			st.Step, st.Version = StepFailed, r.Version
+			st.Error = fmt.Sprintf("MyMule %s did not start (%d tries); MyMule %s was put back", r.Version, MaxStarts, r.Back)
+		}
+	}
 	if closed || (in.Context != nil && in.Context.Err() != nil) {
 		st.Can, st.Why = false, "MyMule is stopping"
 	} else if err := in.Check(); err != nil {
@@ -241,6 +249,7 @@ func (in *Installer) Start(version string) error {
 	done := make(chan struct{})
 	in.done = done
 	in.state = State{Version: version, Step: StepDownloading}
+	os.Remove(filepath.Join(in.DataDir, rollbackFile))
 	go func() {
 		defer func() {
 			in.mu.Lock()
@@ -584,6 +593,11 @@ func clearUpdate(dir string, m marker) error {
 func AfterStart(dir, exe, current string) (rolledBack bool, err error) {
 	m, err := readMarker(dir)
 	if errors.Is(err, os.ErrNotExist) {
+		// The version that failed, left by a rollback: it could not be
+		// deleted while it was running (Windows), it can now.
+		if err := os.Remove(exe + ".failed"); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return false, err
+		}
 		return false, nil
 	}
 	if err != nil {
@@ -610,7 +624,29 @@ func AfterStart(dir, exe, current string) (rolledBack bool, err error) {
 	if err := replaceExecutable(exe, m.Old, failed); err != nil {
 		return false, err
 	}
+	b, _ := json.Marshal(rollback{Version: m.To, Back: m.From})
+	if err := fsutil.WriteFile(filepath.Join(dir, rollbackFile), b, 0o600); err != nil {
+		return true, errors.Join(err, removeMarker(dir))
+	}
 	return true, removeMarker(dir)
+}
+
+// rollbackFile, in the data folder, says the last update was undone, for
+// the web interface (see Status).
+const rollbackFile = "update-failed.json"
+
+type rollback struct {
+	Version string `json:"version"` // the version that did not start
+	Back    string `json:"back"`    // the one put back
+}
+
+func readRollback(dir string) (rollback, bool) {
+	var r rollback
+	b, err := os.ReadFile(filepath.Join(dir, rollbackFile))
+	if err != nil || json.Unmarshal(b, &r) != nil || r.Version == "" {
+		return r, false
+	}
+	return r, true
 }
 
 // Confirm is called once the new version has run for Healthy: it is kept,

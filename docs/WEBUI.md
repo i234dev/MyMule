@@ -19,7 +19,8 @@ with the `api_key` from `mymule.conf`.
 When a new release is available, the header links to its release notes.
 If MyMule can update itself, choose **Update to X** and confirm. MyMule
 verifies the release, saves your progress and restarts. The page
-reconnects and reloads when it sees the new version.
+reconnects and reloads when it sees the new version. If the new version
+does not start, the previous one is put back and the chip says so.
 
 For Homebrew, use `brew upgrade mymule`. For Scoop, use
 `scoop update mymule`. For containers, pull the new image and recreate

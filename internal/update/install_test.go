@@ -361,6 +361,17 @@ func TestAfterStartAndConfirm(t *testing.T) {
 				}
 				checkFile(t, exe, oldBinary)
 				checkFile(t, exe+".failed", newBinary)
+				// The old version, started again, deletes the one that
+				// failed, and the web interface is told what happened.
+				in.Exe, in.Current = exe, oldVersion
+				if rolled, err := AfterStart(dir, exe, oldVersion); rolled || err != nil {
+					t.Fatalf("old version start: rolled back %v, err %v", rolled, err)
+				}
+				checkAbsent(t, exe+".failed")
+				st := in.Status()
+				if st.Step != StepFailed || st.Version != newVersion || !strings.Contains(st.Error, "did not start") {
+					t.Fatalf("status after a rollback: %+v", st)
+				}
 			case "confirm":
 				if err := Confirm(dir, exe+".other", newVersion); err != nil {
 					t.Fatal(err)

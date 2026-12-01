@@ -48,9 +48,12 @@ type Settings struct {
 	Sharing        bool     // master switch: share and upload at all
 	SharedDirs     []string // extra shared folders, absolute after Load
 	ShareDownloads bool     // share DownloadDir too
-	UploadSlots    int
-	UploadLimit    int // KB/s, 0 = unlimited
-	DownloadLimit  int // KB/s, 0 = unlimited
+	// HardlinkFinished: a finished download going to the library or a
+	// category on the same disk is linked there, not moved.
+	HardlinkFinished bool
+	UploadSlots      int
+	UploadLimit      int // KB/s, 0 = unlimited
+	DownloadLimit    int // KB/s, 0 = unlimited
 	// From ScheduleFrom to ScheduleTo ("HH:MM", every day; empty = off),
 	// these limits are used instead (see LimitsAt).
 	ScheduleFrom, ScheduleTo                   string
@@ -189,6 +192,8 @@ var settingsDoc = []setting{
 		func(s Settings) string { return s.Obfuscation }},
 	{"sharing", "Share files with other users at all: true or false. With false,\nnothing is shared or uploaded (other users give you lower priority).",
 		func(s Settings) string { return strconv.FormatBool(s.Sharing) }},
+	{"hardlink_finished", "When a finished download goes to the movie and series library or to a\ncategory's folder on the same disk, put a hard link there instead of\nmoving it: it also stays in download_dir, still shared, and takes no room\ntwice (deleting one leaves the other). On another disk it is moved as\nalways. true or false.",
+		func(s Settings) string { return strconv.FormatBool(s.HardlinkFinished) }},
 	{"share_downloads", "Share the files in download_dir with other users (like eMule's\nIncoming folder): true or false. Partial downloads are always shared,\nbut only the parts already verified.",
 		func(s Settings) string { return strconv.FormatBool(s.ShareDownloads) }},
 	{"shared_dirs", "More folders to share, separated by ';'. Subfolders are not included.\nExample: shared_dirs = D:\\Linux ISOs; E:\\Free books",
@@ -477,6 +482,12 @@ func parseSettings(text string, s *Settings) (map[string]bool, error) {
 				return present, fmt.Errorf("line %d: sharing must be true or false", line)
 			}
 			s.Sharing = b
+		case "hardlink_finished":
+			b, err := strconv.ParseBool(val)
+			if err != nil {
+				return present, fmt.Errorf("line %d: hardlink_finished must be true or false", line)
+			}
+			s.HardlinkFinished = b
 		case "share_downloads":
 			b, err := strconv.ParseBool(val)
 			if err != nil {

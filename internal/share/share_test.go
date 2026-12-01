@@ -306,3 +306,37 @@ func TestReplacedIdenticalFileServedAgain(t *testing.T) {
 		}
 	}
 }
+
+// A finished download linked into the library is known at both places
+// without being hashed again, and shared once.
+func TestLinked(t *testing.T) {
+	incoming, library := t.TempDir(), t.TempDir()
+	data := bytes.Repeat([]byte("linked"), 1000)
+	src := filepath.Join(incoming, "film.mkv")
+	os.WriteFile(src, data, 0o644)
+	want, _ := ed2k.HashReader(bytes.NewReader(data), nil)
+	l := NewLibrary([]string{incoming}, filepath.Join(t.TempDir(), "known.json"), nil)
+	l.SetTrees([]string{library})
+	l.AddComplete(src, want.Root, nil)
+
+	dst := filepath.Join(library, "Film (2017)", "Film (2017).mkv")
+	os.MkdirAll(filepath.Dir(dst), 0o755)
+	if err := os.Link(src, dst); err != nil {
+		t.Skipf("no hard links here: %v", err)
+	}
+	l.Linked(src, dst)
+	l.mu.Lock()
+	_, atSrc := l.cache[src]
+	_, atDst := l.cache[dst]
+	l.mu.Unlock()
+	if !atSrc || !atDst {
+		t.Fatalf("known at the download %v, at the link %v", atSrc, atDst)
+	}
+	if l.Get(want.Root) == nil || l.Status().ToHash != 0 {
+		t.Fatal("not shared, or to be hashed again")
+	}
+	l.scan(context.Background())
+	if l.Status().Files != 1 || l.Status().ToHash != 0 {
+		t.Fatalf("after a rescan: %d files, %d to hash", l.Status().Files, l.Status().ToHash)
+	}
+}

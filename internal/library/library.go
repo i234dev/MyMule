@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"mymule/internal/fsutil"
@@ -282,6 +283,56 @@ func Destination(st Settings, it Item, src string) string {
 		return ""
 	}
 	return filepath.Join(base, rel)
+}
+
+// ErrNotLinked is returned by Link when src cannot be linked at dst (on
+// another disk, or a file system without hard links): move it instead.
+var ErrNotLinked = errors.New("cannot be linked there")
+
+// Link puts a hard link to src at dst (or dst with " (2)"... when that
+// name is taken), so the file is at both places without taking room
+// twice, and returns where. src is left as it is.
+func Link(src, dst string) (string, error) {
+	if a, err := os.Stat(src); err == nil {
+		if b, err := os.Stat(dst); err == nil && os.SameFile(a, b) {
+			return dst, nil
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return "", err
+	}
+	// Link under a temporary name first: it fails at once on another
+	// disk, before a name is claimed.
+	tmp := filepath.Join(filepath.Dir(dst), fmt.Sprintf(".%s.%d.mymule-link", filepath.Base(dst), time.Now().UnixNano()))
+	if err := os.Link(src, tmp); err != nil {
+		return "", fmt.Errorf("%w: %v", ErrNotLinked, err)
+	}
+	ext := filepath.Ext(dst)
+	stem := strings.TrimSuffix(dst, ext)
+	for i := 2; ; i++ {
+		// Claim the name with an exclusive create, then rename the link
+		// over it: two files linked to one name at once cannot both get it.
+		f, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if err == nil {
+			f.Close()
+			break
+		}
+		if !errors.Is(err, os.ErrExist) {
+			os.Remove(tmp)
+			return "", err
+		}
+		if i > 99 {
+			os.Remove(tmp)
+			return "", fmt.Errorf("too many files named %s", filepath.Base(stem))
+		}
+		dst = fmt.Sprintf("%s (%d)%s", stem, i, ext)
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		os.Remove(tmp)
+		os.Remove(dst)
+		return "", err
+	}
+	return dst, nil
 }
 
 // Move moves src to dst, creating folders. If dst exists, " (2)", " (3)"...

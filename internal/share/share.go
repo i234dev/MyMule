@@ -611,7 +611,13 @@ func (l *Library) inSharedDirLocked(path string) bool {
 
 // Moved records that a shared or known file was moved or renamed, so it
 // is not hashed again; it stays shared if the new place is shared.
-func (l *Library) Moved(oldPath, newPath string) {
+func (l *Library) Moved(oldPath, newPath string) { l.placed(oldPath, newPath, true) }
+
+// Linked tells that newPath is a hard link to oldPath, which stays: the
+// file's hashes are known at both places.
+func (l *Library) Linked(oldPath, newPath string) { l.placed(oldPath, newPath, false) }
+
+func (l *Library) placed(oldPath, newPath string, moved bool) {
 	info, err := os.Stat(newPath)
 	if err != nil {
 		return
@@ -621,8 +627,10 @@ func (l *Library) Moved(oldPath, newPath string) {
 	ce, ok := l.cache[oldPath]
 	if ok {
 		ce.MTime = info.ModTime().UnixNano()
-		delete(l.cache, oldPath)
-		delete(l.disk, oldPath)
+		if moved {
+			delete(l.cache, oldPath)
+			delete(l.disk, oldPath)
+		}
 		l.cache[newPath] = ce
 		if id != nil && id.Size() != ce.Size {
 			id = nil
@@ -630,7 +638,7 @@ func (l *Library) Moved(oldPath, newPath string) {
 		if l.inSharedDirLocked(newPath) {
 			l.addDiskLocked(newPath, ce, id)
 		}
-		l.reindexLocked() // oldPath is gone
+		l.reindexLocked() // oldPath may be gone
 	}
 	l.mu.Unlock()
 	if ok {

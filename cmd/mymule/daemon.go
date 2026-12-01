@@ -219,19 +219,43 @@ func (e *engine) organize(h ed2k.Hash, name, path string) string {
 	if dst == "" {
 		return ""
 	}
-	final, err := library.Move(path, dst)
+	final, err := e.place(h, path, dst)
 	if err != nil {
 		logf("%s: cannot move to %s: %v", name, dst, err)
 		e.notify.Send(notify.Event{Kind: notify.Error, Title: "Could not move a download",
 			Message: name + ": cannot move it to the library: " + err.Error()})
 		return ""
 	}
+	logf("ORGANIZED %s -> %s", name, final)
+	return final
+}
+
+// place puts a finished download at dst. With hardlink_finished, on the
+// same disk, it is a hard link: the download also stays where it is,
+// still shared, and takes no room twice. Otherwise it is moved.
+func (e *engine) place(h ed2k.Hash, path, dst string) (string, error) {
+	if settings.HardlinkFinished {
+		final, err := library.Link(path, dst)
+		if err == nil {
+			if e.lib != nil {
+				e.lib.Linked(path, final)
+			}
+			return final, nil
+		}
+		if !errors.Is(err, library.ErrNotLinked) {
+			return "", err
+		}
+		logf("%s: cannot be linked into %s (%v); moved instead", filepath.Base(path), filepath.Dir(dst), err)
+	}
+	final, err := library.Move(path, dst)
+	if err != nil {
+		return "", err
+	}
 	e.SetFinishedPath(h, final)
 	if e.lib != nil {
 		e.lib.Moved(path, final)
 	}
-	logf("ORGANIZED %s -> %s", name, final)
-	return final
+	return final, nil
 }
 
 // toCategory moves a finished download into its category's folder,
@@ -248,16 +272,12 @@ func (e *engine) toCategory(h ed2k.Hash, name, path, category string) string {
 		logf("%s: hidden file, not moved to category %s; left in %s", name, c.Name, filepath.Dir(path))
 		return ""
 	}
-	final, err := library.Move(path, filepath.Join(c.Dir, filepath.Base(path)))
+	final, err := e.place(h, path, filepath.Join(c.Dir, filepath.Base(path)))
 	if err != nil {
 		logf("%s: cannot move to %s: %v", name, c.Dir, err)
 		e.notify.Send(notify.Event{Kind: notify.Error, Title: "Could not move a download",
 			Message: name + ": cannot move it to " + c.Name + ": " + err.Error()})
 		return ""
-	}
-	e.SetFinishedPath(h, final)
-	if e.lib != nil {
-		e.lib.Moved(path, final)
 	}
 	logf("CATEGORY %s -> %s", name, final)
 	return final

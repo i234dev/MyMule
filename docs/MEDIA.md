@@ -225,6 +225,15 @@ Then choose:
 - Whether to **share** those folders (with their subfolders). Moved files
   keep being shared without hashing them again.
 
+With `hardlink_finished = true` in `mymule.conf`, a finished movie or
+episode is not moved into the library but **hard-linked** there, when the
+library is on the same disk as `download_dir`: the file is in both places
+without taking room twice. It stays in `download_dir`, shared as usual,
+while the library (and Plex, Jellyfin or Emby) gets its tidy name. So you
+can keep sharing what MyMule downloads without sharing the rest of the
+library. On another disk (or a network folder from another computer) it is
+moved as always. Category folders work the same way.
+
 Only video, audio and subtitle files are organised. Names are made safe
 for Windows, macOS and Linux, files are never overwritten (a ` (2)` is
 added) and nothing is ever written outside the chosen folders. Settings

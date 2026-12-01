@@ -51,7 +51,7 @@ func locked(key string, s Settings) bool {
 	return lockedSettings[key] || slices.Contains(s.APILocked, key)
 }
 
-var boolSettings = map[string]bool{"kad": true, "upnp": true, "sharing": true, "share_downloads": true, "web_ui": true, "arr_support": true, "update_check": true}
+var boolSettings = map[string]bool{"kad": true, "upnp": true, "sharing": true, "share_downloads": true, "web_ui": true, "arr_support": true, "update_check": true, "hardlink_finished": true}
 var intSettings = map[string]bool{"port": true, "kad_port": true, "max_conns": true, "upload_slots": true, "upload_limit": true, "download_limit": true, "arr_share_days": true}
 
 // maxSettingValue bounds a value written from the API.

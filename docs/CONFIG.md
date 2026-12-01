@@ -27,6 +27,7 @@ max_conns = 40
 obfuscation = true     # hide eMule traffic: true, required (only obfuscated) or false
 sharing = true         # master switch: false = share and upload nothing
 share_downloads = true # share download_dir (partial downloads: verified parts only)
+hardlink_finished = false # true: finished downloads hard-linked into the library/categories on the same disk, not moved
 shared_dirs =          # more folders to share, separated by ';'
 upload_slots = 20      # peers served at the same time; the rest queue
 upload_limit = 1000    # KB/s, 0 = no limit

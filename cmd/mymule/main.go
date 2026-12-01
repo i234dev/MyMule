@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"mymule/internal/api"
+	"mymule/internal/backup"
 	"mymule/internal/config"
 	"mymule/internal/update"
 )
@@ -36,6 +38,8 @@ Daemon (recommended):
   clear                       Remove finished downloads from the list
   log [-n 50]                 Show the daemon log
   doctor                      Look for what keeps MyMule from working well
+  backup [-o file]            Encrypted backup of settings, identity, credits, stats...
+  restore <file>              Restore a backup, all of it (MyMule stopped)
   daemon [flags]              Run the engine in the foreground (systemd, NAS...)
 
 Standalone:
@@ -137,6 +141,15 @@ func run() {
 		}
 		if daemonLockErr == nil {
 			daemonExe = executablePath()
+			if dir, err := config.Dir(); err == nil {
+				// A restore from the web interface, staged before the
+				// restart that got us here: in place before anything is read.
+				if done, err := backup.ApplyPending(dir); err != nil {
+					logf("restoring the backup: %v", err)
+				} else if len(done) > 0 {
+					logf("restored from the backup: %s", strings.Join(done, ", "))
+				}
+			}
 			if dir, err := config.Dir(); err == nil && daemonExe != "" {
 				rolledBack, err := update.AfterStart(dir, daemonExe, version)
 				if err != nil {
@@ -233,6 +246,12 @@ func run() {
 		}
 	case "hash":
 		err = cmdHash(args)
+	case "backup":
+		err = cmdBackup(args)
+	case "restore":
+		if err = lockStandalone(); err == nil {
+			err = cmdRestore(args)
+		}
 	case "servers", "server":
 		err = cmdServers(args)
 	case "version", "-v", "--version":

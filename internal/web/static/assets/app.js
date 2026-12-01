@@ -238,6 +238,21 @@ const STRINGS = {
     "server.lowhint": "LowID: other users can't connect to you. Forward the port in your router.",
     "err.network": "Can't reach MyMule. Is it running?",
     "lang.switch": "View in English",
+    "bk.title": "Backup",
+    "bk.hint": "Settings, your identity on the network, credits, statistics, wish list, ratings, library and servers in one file (not partial downloads). It is encrypted with the password you choose here.",
+    "bk.pw": "Password for this backup",
+    "bk.pwhint": "At least 8 characters. It is not kept anywhere: without it the backup cannot be opened or restored. Nobody can read or change the backup without it.",
+    "bk.make": "Download a backup",
+    "bk.restore": "Restore a backup",
+    "bk.file": "Backup file",
+    "bk.rpw": "Its password",
+    "bk.restorehint": "MyMule restarts to put it in place. Who can reach the web interface, its key and the folders it may use stay as they are; to restore everything (moving MyMule to another computer), run mymule restore there.",
+    "bk.restorebtn": "Restore",
+    "bk.short": "The password must be at least 8 characters.",
+    "bk.made": "Backup downloaded. Keep the password: without it, it cannot be restored.",
+    "bk.need": "Choose the backup file and type its password.",
+    "bk.confirm": "Restore this backup? MyMule restarts and its data is replaced by the backup's.",
+    "bk.done": "Restored ({n} files, {s} settings). MyMule is restarting…",
   },
   es: {
     "login.label": "Clave de la API",
@@ -472,6 +487,21 @@ const STRINGS = {
     "server.lowhint": "LowID: los demás no pueden conectar contigo. Abre el puerto en el router.",
     "err.network": "No se puede conectar con MyMule. ¿Está en marcha?",
     "lang.switch": "Ver en español",
+    "bk.title": "Copia de seguridad",
+    "bk.hint": "Ajustes, tu identidad en la red, créditos, estadísticas, lista de deseos, notas, biblioteca y servidores en un fichero (no las descargas a medias). Va cifrado con la contraseña que elijas aquí.",
+    "bk.pw": "Contraseña para esta copia",
+    "bk.pwhint": "Al menos 8 caracteres. No se guarda en ningún sitio: sin ella la copia no se puede abrir ni restaurar. Sin ella nadie puede leer ni modificar la copia.",
+    "bk.make": "Descargar una copia",
+    "bk.restore": "Restaurar una copia",
+    "bk.file": "Fichero de la copia",
+    "bk.rpw": "Su contraseña",
+    "bk.restorehint": "MyMule se reinicia para ponerla en su sitio. Quién puede entrar a la web, su clave y las carpetas que puede usar se quedan como están; para restaurarlo todo (llevar MyMule a otro ordenador), ejecuta allí mymule restore.",
+    "bk.restorebtn": "Restaurar",
+    "bk.short": "La contraseña debe tener al menos 8 caracteres.",
+    "bk.made": "Copia descargada. Guarda la contraseña: sin ella no se puede restaurar.",
+    "bk.need": "Elige el fichero de la copia y escribe su contraseña.",
+    "bk.confirm": "¿Restaurar esta copia? MyMule se reinicia y sus datos se sustituyen por los de la copia.",
+    "bk.done": "Restaurada ({n} ficheros, {s} ajustes). MyMule se está reiniciando…",
   },
 };
 // The language chosen with the EN/ES button, else the browser's first
@@ -2351,6 +2381,49 @@ $("#adv-toggle").addEventListener("click", () => {
   body.hidden = !body.hidden;
   $("#adv-toggle").textContent = t(body.hidden ? "adv.show" : "adv.hide");
   if (!body.hidden) loadAdvanced();
+});
+
+// ---------- Backup ----------
+$("#bk-form").addEventListener("submit", async e => {
+  e.preventDefault();
+  const msg = $("#bk-msg"), pw = $("#bk-pw").value;
+  if (pw.length < 8) return showMsg(msg, t("bk.short"), "bad");
+  try {
+    const res = await fetch("/api/v1/backup", { method: "POST", credentials: "same-origin",
+      headers: { "X-MyMule-UI": "1", "Content-Type": "application/json" }, body: JSON.stringify({ password: pw }) });
+    if (res.status === 401) { showLogin(); return; }
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || res.statusText);
+    const name = (/filename="([^"]+)"/.exec(res.headers.get("Content-Disposition") || "") || [])[1] || "mymule.mymule-backup";
+    const url = URL.createObjectURL(await res.blob());
+    const a = el("a", { href: url, download: name });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    $("#bk-pw").value = "";
+    showMsg(msg, t("bk.made"), "ok");
+  } catch (err) {
+    showMsg(msg, err.message || t("err.network"), "bad");
+  }
+});
+
+$("#bk-restore").addEventListener("click", () => {
+  const msg = $("#bk-msg"), file = $("#bk-file").files[0], pw = $("#bk-rpw").value;
+  if (!file || !pw) return showMsg(msg, t("bk.need"), "bad");
+  confirmAction(t("bk.confirm"), file.name, t("bk.restorebtn"), async () => {
+    try {
+      const res = await fetch("/api/v1/restore", { method: "POST", credentials: "same-origin",
+        headers: { "X-MyMule-UI": "1", "Content-Type": "application/octet-stream", "X-Backup-Password": pw }, body: file });
+      if (res.status === 401) { showLogin(); return; }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || res.statusText);
+      $("#bk-rpw").value = "";
+      $("#bk-file").value = "";
+      showMsg(msg, t("bk.done", { n: (data.files || []).length, s: data.settings || 0 }), "ok");
+    } catch (err) {
+      showMsg(msg, err.message || t("err.network"), "bad");
+    }
+  });
 });
 
 $("#adv-form").addEventListener("submit", async e => {

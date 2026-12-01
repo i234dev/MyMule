@@ -258,3 +258,18 @@ func setLine(text, key, value string) string {
 	}
 	return text + line + "\n"
 }
+
+// SettingsFromText reads a mymule.conf text (from a backup) and returns
+// every setting's value as it says it (the default for those it does not
+// set), as UpdateSettings takes them.
+func SettingsFromText(text string) (map[string]string, error) {
+	s := Defaults()
+	if _, err := parseSettings(text, &s); err != nil {
+		return nil, err
+	}
+	out := map[string]string{}
+	for _, st := range settingsDoc {
+		out[st.key] = st.value(s)
+	}
+	return out, nil
+}

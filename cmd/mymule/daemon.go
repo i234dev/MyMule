@@ -105,6 +105,9 @@ type engine struct {
 	// updates tells whether a newer MyMule is out (nil: update_check off).
 	updates   *update.Checker
 	installer *update.Installer
+	// restart stops the daemon, saving everything, and starts it again
+	// (nil when where it runs from is not known).
+	restart func()
 
 	// ratings: the user's ratings of files, published in Kad.
 	ratings *ratings.Store
@@ -598,6 +601,12 @@ func cmdDaemon(args []string, exe string) error {
 	defer stop()
 
 	dir, _ := config.Dir()
+	if exe != "" {
+		m.restart = func() {
+			restartPath = exe
+			stop()
+		}
+	}
 	if m.updates != nil && settings.WebUI {
 		m.installer = &update.Installer{
 			Current: version, Exe: exe, DataDir: dir, Context: ctx, Log: logf,
@@ -1061,6 +1070,10 @@ func publicRoutes(e *engine, downloadDir string) http.Handler {
 		}
 		if e.installer != nil {
 			rest.EnableInstall(e.installer)
+		}
+		if dir, err := config.Dir(); err == nil {
+			rest.EnableBackup(api.BackupControl{Dir: dir, Version: version, Flush: e.saveCredits,
+				Restart: e.restart, Check: e.prefs.CheckRooted})
 		}
 		rest.EnableStartLink(ui.StartLink)
 		if settings.TMDBKey != "off" {

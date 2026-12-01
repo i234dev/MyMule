@@ -78,6 +78,22 @@ It has six tabs:
   Plex to tell, with a **Test** button; their tokens are never shown
   again once saved.
 
+## Backups
+
+**Settings → Backup** downloads a backup (settings, identity, credits,
+statistics, wish list, ratings, library, servers; not partial downloads),
+encrypted with a password you choose there. The password is not kept: you
+need it to restore, and nobody can read or change the backup without it.
+
+Restoring a backup there restarts MyMule to put it in place. From the
+backup's `mymule.conf` it takes only what the web interface may change:
+`api_listen`, `api_key`, `api_hosts`, `network_hosts`, `folder_roots`,
+`web_ui`, `api_locked` and what `api_locked` lists stay as they are, and
+new folders are checked as when you change them by hand. So whoever holds
+the `api_key` cannot use a backup of their own to open MyMule to the
+network or point it at other folders. To restore everything, use
+`mymule restore` on the computer itself (see CLI.md).
+
 ## The server list
 
 Click the server name at the top to see the server list, sorted by users

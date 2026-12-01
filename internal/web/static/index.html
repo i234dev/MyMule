@@ -256,6 +256,23 @@
         <div><button type="submit" class="primary" data-t="set.save">Save</button></div>
       </form>
 
+      <form id="bk-form" class="card settings">
+        <h2 data-t="bk.title">Backup</h2>
+        <p class="muted" data-t="bk.hint">Settings, your identity on the network, credits, statistics, wish list, ratings, library and servers in one file (not partial downloads). It is encrypted with the password you choose here.</p>
+        <label class="field"><span data-t="bk.pw">Password for this backup</span>
+          <input id="bk-pw" type="password" autocomplete="new-password" minlength="8"></label>
+        <p class="hint" data-t="bk.pwhint">At least 8 characters. It is not kept anywhere: without it the backup cannot be opened or restored. Nobody can read or change the backup without it.</p>
+        <div><button type="submit" class="primary" data-t="bk.make">Download a backup</button></div>
+        <h3 data-t="bk.restore">Restore a backup</h3>
+        <label class="field"><span data-t="bk.file">Backup file</span>
+          <input id="bk-file" type="file" accept=".mymule-backup"></label>
+        <label class="field"><span data-t="bk.rpw">Its password</span>
+          <input id="bk-rpw" type="password" autocomplete="off"></label>
+        <p class="hint" data-t="bk.restorehint">MyMule restarts to put it in place. Who can reach the web interface, its key and the folders it may use stay as they are; to restore everything (moving MyMule to another computer), run mymule restore there.</p>
+        <div><button type="button" id="bk-restore" class="ghost" data-t="bk.restorebtn">Restore</button></div>
+        <p id="bk-msg" class="msg" hidden></p>
+      </form>
+
       <form id="adv-form" class="card settings">
         <h2 data-t="adv.title">Advanced settings (mymule.conf)</h2>
         <p class="muted" data-t="adv.hint">Everything in mymule.conf.</p>

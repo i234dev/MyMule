@@ -40,6 +40,30 @@ thing it finds, and whether a newer MyMule is out, with how to update it
 the way it was installed (zip, Docker, Homebrew or Scoop). It also runs
 when `mymule.conf` has an error, and says which line.
 
+## Backups
+
+```sh
+mymule backup                       # asks for a password, writes mymule-backup-DATE.mymule-backup
+mymule backup -o /mnt/nas/mymule.mymule-backup
+mymule restore mymule-backup-2026-12-01.mymule-backup   # with MyMule stopped
+```
+
+A backup holds the settings (`mymule.conf`), your identity on the network
+(user hash, key, Kad ID), credits, statistics, the wish list, ratings, the
+library and the servers; not partial downloads, the poster cache or the
+log. It is encrypted and authenticated with the password you give
+(AES-256-GCM, the key derived from it with PBKDF2): without the password
+it can be neither read nor changed, and a changed backup is refused. The
+password is not kept anywhere; lose it and the backup is useless. For
+scripts, put it in `MYMULE_BACKUP_PASSWORD`.
+
+`mymule restore` restores all of it, `mymule.conf` included, so it is the
+way to move MyMule to another computer: install MyMule there, restore,
+check that the folders in `mymule.conf` exist there, then start it. The
+web interface (Settings) makes and restores backups too, but a restore
+there keeps who can reach MyMule, its key and the allowed folders as they
+are (see WEBUI.md).
+
 ## Every command
 
 ```

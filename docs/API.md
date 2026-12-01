@@ -270,6 +270,20 @@ MyMule started with, and answers how each went: `notify` and
 log)`: why it failed is written only to the log, so the API cannot be
 used to probe the network).
 
+### Backups
+
+`POST /api/v1/backup` with `{"password": "..."}` (at least 8 characters)
+returns a backup of the data folder (settings, identity, credits,
+statistics, wish list, ratings, library, servers), encrypted and
+authenticated with that password. `POST /api/v1/restore` takes a backup
+as the body (`application/octet-stream`) with its password in the
+`X-Backup-Password` header: a wrong password or a changed backup is
+refused (400). From the backup's `mymule.conf` it takes only the settings
+this API may change (the locked ones and those in `api_locked` stay as
+they are; folders are checked); the other files are put in place when
+MyMule restarts, which it does right after answering
+`{"files": [...], "settings": N, "restarting": true}`.
+
 ### Wish list
 
 Movies, episodes and seasons that MyMule searches for by itself and

@@ -2,18 +2,23 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"strings"
 	"time"
 
+	"mymule/internal/api"
 	"mymule/internal/download"
 	"mymule/internal/ed2k"
+	"mymule/internal/library"
+	"mymule/internal/meta"
 	"mymule/internal/release"
 	"mymule/internal/server"
 	"mymule/internal/telegram"
 )
 
-// startTelegram starts the Telegram bot of telegram_control, if set.
+// startTelegram starts the Telegram bot of telegram_control, if set. With
+// the web interface on, it also does movies and series as it does.
 func startTelegram(ctx context.Context, e *engine) {
 	if settings.TelegramControl == "" {
 		return
@@ -87,30 +92,150 @@ func rankFound(res []server.Result, prefs release.Prefs) []telegram.Found {
 	for _, x := range cs {
 		f := telegram.Found{Link: x.link, Name: x.c.Name, Size: x.c.Size, Sources: x.c.Sources}
 		if x.scored {
-			var about []string
-			for _, l := range x.c.Info.Languages {
-				about = append(about, strings.ToUpper(l))
-			}
-			if x.c.Info.Resolution != "" {
-				about = append(about, x.c.Info.Resolution)
-			}
-			f.About = strings.Join(about, " · ")
+			f.About = about(x.c.Info)
 		}
 		out = append(out, f)
 	}
 	return out
 }
 
-// Add adds an ed2k link.
-func (b botEngine) Add(link string) (string, error) {
+// Add adds an ed2k link, to go into category's folder when not "".
+func (b botEngine) Add(link, category string) (string, error) {
 	l, err := ed2k.ParseLink(link)
 	if err != nil {
 		return "", err
 	}
+	if category != "" {
+		c, ok := b.e.prefs.Category(category)
+		if !ok {
+			return "", fmt.Errorf("no category called %s (or its folder is no longer accepted)", category)
+		}
+		category = c.Name
+	}
 	if err := b.e.AddLink(l); err != nil {
 		return "", err
 	}
+	if category != "" {
+		b.e.items.Put(l.Hash.String(), library.Item{Kind: library.KindCategory, Category: category})
+	}
 	return l.Name, nil
+}
+
+// Categories are the names of the usable categories.
+func (b botEngine) Categories() []string {
+	var out []string
+	for _, c := range b.e.prefs.Categories() {
+		out = append(out, c.Name)
+	}
+	return out
+}
+
+// Media is what the web interface does for movies and series (nil when it
+// is off, or the movie database too).
+func (b botEngine) Media() telegram.Media {
+	if b.e.rest == nil || !b.e.rest.MediaEnabled() {
+		return nil
+	}
+	return botMedia{b.e.rest}
+}
+
+// botMedia is the web interface's movies and series, for the bot.
+type botMedia struct{ r *api.REST }
+
+func (m botMedia) Works(ctx context.Context, query, lang string) ([]telegram.Work, error) {
+	works, err := m.r.SearchWorks(ctx, query, lang)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]telegram.Work, 0, len(works))
+	for _, w := range works {
+		out = append(out, telegram.Work{ID: w.ID, Title: w.Title, Year: w.Year, Series: w.Kind == meta.Series, About: w.Description})
+	}
+	return out, nil
+}
+
+func (m botMedia) Seasons(ctx context.Context, id, lang string) ([]telegram.Season, error) {
+	w, err := m.r.GetWork(ctx, id, lang)
+	if err != nil {
+		return nil, err
+	}
+	var out []telegram.Season
+	for _, s := range w.Seasons {
+		if s.Number > 0 { // not the specials
+			out = append(out, telegram.Season{Number: s.Number, Episodes: s.Episodes})
+		}
+	}
+	return out, nil
+}
+
+func (m botMedia) Releases(ctx context.Context, id, lang string, season, episode int) ([]telegram.Found, error) {
+	rels, _, err := m.r.FindReleases(ctx, id, lang, season, episode)
+	if err != nil {
+		return nil, err
+	}
+	var out []telegram.Found
+	for _, x := range rels {
+		if x.Hidden {
+			continue // a cam copy, too big, not out yet...
+		}
+		out = append(out, telegram.Found{Link: x.Link, Name: x.Name, Size: x.Size, Sources: x.Sources, About: about(x.Info)})
+	}
+	return out, nil
+}
+
+func (m botMedia) AddMedia(ctx context.Context, link, id, lang string, season, episode int) (string, error) {
+	l, err := ed2k.ParseLink(link)
+	if err != nil {
+		return "", err
+	}
+	if err := m.r.AddMedia(ctx, l, id, lang, season, episode); err != nil {
+		return "", err
+	}
+	return l.Name, nil
+}
+
+// Want puts it on the wish list. A followed series is followed from its
+// last season: its episodes, and the new ones (not every season before).
+func (m botMedia) Want(ctx context.Context, id, lang string, season, episode int, follow bool) (string, error) {
+	from := 0
+	if follow {
+		w, err := m.r.GetWork(ctx, id, lang)
+		if err != nil {
+			return "", err
+		}
+		for _, s := range w.Seasons {
+			from = max(from, s.Number)
+		}
+		from = max(from, 1)
+	}
+	e, err := m.r.Want(ctx, id, lang, season, episode, follow, from, time.Time{})
+	if err != nil {
+		return "", err
+	}
+	what := e.Title
+	if e.Year > 0 {
+		what += fmt.Sprintf(" (%d)", e.Year)
+	}
+	switch {
+	case follow:
+		what += fmt.Sprintf(", T%d →", from)
+	case e.Season > 0 && e.Episode > 0:
+		what += fmt.Sprintf(" %dx%02d", e.Season, e.Episode)
+	case e.Season > 0:
+		what += fmt.Sprintf(" T%d", e.Season)
+	}
+	return what, nil
+}
+
+func about(info release.Info) string {
+	var parts []string
+	for _, l := range info.Languages {
+		parts = append(parts, strings.ToUpper(l))
+	}
+	if info.Resolution != "" {
+		parts = append(parts, info.Resolution)
+	}
+	return strings.Join(parts, " · ")
 }
 
 // Downloads lists the downloads, unfinished first.

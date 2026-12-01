@@ -331,12 +331,26 @@ never shown again once saved. Changes take effect when MyMule restarts.
 ## Telegram: search and download from your phone
 
 MyMule can answer you on Telegram. Write the bot what you are looking for
-("matrix 1080", "breaking bad 2x05") and it searches the eD2K network and
-Kad: it answers with the best files, the copies your preferences prefer
-first (languages, resolution, no cam copies), each with a **⬇** button
-that starts the download. Send it `ed2k://` links and it adds them;
+and it asks what it is:
+
+- **🎬 Movie/series**: it looks it up in the movie database and shows what
+  it found ("🎬 The Matrix (1999)", "📺 Breaking Bad (2008)"...). Choose
+  one: for a movie, its best copies come back, the ones your preferences
+  prefer first (languages, resolution, no cam copies), each with a **⬇**
+  button; the file goes into your library when it finishes, as from the
+  Movies tab. For a series, choose the season, then the whole season or an
+  episode (or write it: "breaking bad 2x05"). **⭐ Wish list** puts it on
+  the wish list (when there are no good copies yet), and **⭐ Follow the
+  series** follows it from its last season.
+- **📁 Other** (music, books, programs...): searched for as written, into
+  the category you choose when you have categories.
+- **✖ Cancel**.
+
+`/movie matrix` (`/peli`), `/series ...` (`/serie`) and `/other ...`
+(`/otro`) skip the question. Send it `ed2k://` links and it adds them;
 `/status` (or `/estado`) lists the downloads. It answers in Spanish or
-English, as your Telegram is set.
+English, as your Telegram is set. Movies and series need the web
+interface on (`web_ui`); without it everything is searched as written.
 
 1. In Telegram, talk to **@BotFather**, send `/newbot` and follow the
    steps: you get the bot's token, like `123456789:AAH...`.

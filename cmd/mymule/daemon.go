@@ -105,6 +105,9 @@ type engine struct {
 	// updates tells whether a newer MyMule is out (nil: update_check off).
 	updates   *update.Checker
 	installer *update.Installer
+	// rest is the web interface's API (nil when it is off), which the
+	// Telegram bot uses for movies and series.
+	rest *api.REST
 	// restart stops the daemon, saving everything, and starts it again
 	// (nil when where it runs from is not known).
 	restart func()
@@ -662,10 +665,10 @@ func cmdDaemon(args []string, exe string) error {
 			logf("WARNING: %s", w)
 		}
 	}
-	startTelegram(ctx, m)
 	if stopAPI := startPublicAPI(m, *ef.out); stopAPI != nil {
 		defer stopAPI()
 	}
+	startTelegram(ctx, m)
 	var confirmed <-chan struct{}
 	var healthTimer *time.Timer
 	if dir != "" && exe != "" {
@@ -1069,6 +1072,7 @@ func publicRoutes(e *engine, downloadDir string) http.Handler {
 	rest := api.NewREST(m, settings.APIKey, version)
 	mux.Handle("/api/v1/", rest)
 	if settings.WebUI {
+		e.rest = rest
 		ui := web.New(settings.APIKey, version)
 		if k, err := config.SigningKey(settings.APIKey); err == nil {
 			ui.SetSigningKey(k)

@@ -91,48 +91,69 @@ func (r *REST) addWanted(w http.ResponseWriter, req *http.Request) {
 		fail(w, http.StatusBadRequest, err)
 		return
 	}
-	work, err := r.media.Get(req.Context(), ar.WorkID, ar.Lang)
+	e, err := r.Want(req.Context(), ar.WorkID, ar.Lang, ar.Season, ar.Episode, ar.Follow, ar.FromSeason, day)
 	if err != nil {
-		fail(w, http.StatusBadGateway, mediaError{err})
+		var me mediaError
+		switch {
+		case errors.As(err, &me):
+			fail(w, http.StatusBadGateway, err)
+		case errors.Is(err, errOnlySeries):
+			fail(w, http.StatusBadRequest, err)
+		default:
+			fail(w, http.StatusConflict, err)
+		}
 		return
+	}
+	reply(w, map[string]any{"entry": e})
+}
+
+var errOnlySeries = errors.New("only a series can be followed")
+
+// Want puts a work on the wish list: a movie, an episode or a season of a
+// series (season, episode), or with follow every episode of a series from
+// fromSeason on. notBefore, if set, is when it comes out at home;
+// otherwise it is looked up.
+func (r *REST) Want(ctx context.Context, workID, lang string, season, episode int, follow bool, fromSeason int, notBefore time.Time) (wanted.Entry, error) {
+	if lang == "" {
+		lang = "en"
+	}
+	work, err := r.media.Get(ctx, workID, lang)
+	if err != nil {
+		return wanted.Entry{}, mediaError{err}
 	}
 	e := wanted.Entry{WorkID: work.ID, Kind: work.Kind, Title: work.Title, Year: work.Year,
-		Poster: work.Poster, Lang: ar.Lang}
-	if ar.Follow {
-		if work.Kind != "series" || ar.FromSeason < 0 || ar.FromSeason > 1000 {
-			fail(w, http.StatusBadRequest, errors.New("only a series can be followed"))
-			return
+		Poster: work.Poster, Lang: lang}
+	if follow {
+		if work.Kind != "series" || fromSeason < 0 || fromSeason > 1000 {
+			return wanted.Entry{}, errOnlySeries
 		}
-		e.Follow, e.FromSeason = true, ar.FromSeason
+		e.Follow, e.FromSeason = true, fromSeason
 		if e, err = r.wanted.Add(e); err != nil {
-			fail(w, http.StatusConflict, err)
-			return
+			return wanted.Entry{}, err
 		}
-		r.listEpisodes(req.Context(), e)
+		r.listEpisodes(ctx, e)
 		e, _ = r.wanted.Get(e.ID)
 		r.wake()
-		reply(w, map[string]any{"entry": e})
-		return
+		return e, nil
 	}
 	if work.Kind == "series" {
-		e.Season, e.Episode = ar.Season, ar.Episode
+		e.Season, e.Episode = season, episode
 	}
-	if !day.IsZero() {
-		e.NotBefore, e.NotBeforeIs = day, wanted.Manual
-	} else if a, ok := r.availability(req.Context(), work.ID, e.Season, e.Episode); ok {
+	if !notBefore.IsZero() {
+		e.NotBefore, e.NotBeforeIs = notBefore, wanted.Manual
+	} else if a, ok := r.availability(ctx, work.ID, e.Season, e.Episode); ok {
 		e.NotBefore, e.NotBeforeIs, e.DateChecked = a.Date, a.Kind, time.Now()
 	}
 	e, err = r.wanted.Add(e)
 	if err != nil {
-		fail(w, http.StatusConflict, err)
-		return
+		return wanted.Entry{}, err
 	}
 	if e.Follow && len(e.Episodes) == 0 { // a whole season: its episodes
-		r.listEpisodes(req.Context(), e)
+		r.listEpisodes(ctx, e)
 		e, _ = r.wanted.Get(e.ID)
 	}
 	r.wake()
-	reply(w, map[string]any{"entry": e})
+	return e, nil
 }
 
 func (r *REST) removeWanted(w http.ResponseWriter, req *http.Request) {

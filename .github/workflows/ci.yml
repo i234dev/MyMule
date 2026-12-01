@@ -56,6 +56,25 @@ jobs:
       - name: Test
         run: go test -count=1 -timeout 5m ./...
 
+  # The tests again with the race detector (it needs cgo, so Linux only
+  # here): two goroutines touching the same data without a lock is the
+  # kind of bug that corrupts a download now and then and no test sees.
+  race:
+    name: Race detector
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+
+      - name: Test with -race
+        env:
+          CGO_ENABLED: "1"
+        run: go test -race -count=1 -timeout 20m ./...
+
   vulncheck:
     name: Known vulnerabilities
     runs-on: ubuntu-latest
@@ -70,7 +89,7 @@ jobs:
 
   build:
     name: Build ${{ matrix.goos }}/${{ matrix.goarch }}${{ matrix.goarm && format('v{0}', matrix.goarm) || '' }}
-    needs: [test, vulncheck]
+    needs: [test, race, vulncheck]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -256,7 +275,7 @@ jobs:
   # :latest for pre-releases such as v1.0.0-beta1).
   docker:
     name: Container image
-    needs: [test, vulncheck]
+    needs: [test, race, vulncheck]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:

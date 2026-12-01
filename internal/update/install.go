@@ -311,7 +311,7 @@ func (in *Installer) install(ctx context.Context, version string) error {
 	}
 	base := in.Base
 	if base == "" {
-		base = DownloadBase
+		base = downloadBase()
 	}
 	base += "v" + version + "/"
 	sums, err := in.get(ctx, base+"SHA256SUMS", maxSums)

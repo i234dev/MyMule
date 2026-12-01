@@ -58,7 +58,7 @@ func (c *Checker) Newer() *Release {
 
 // Run asks a minute after it starts, then every day, until ctx is done.
 func (c *Checker) Run(ctx context.Context) {
-	wait := time.Minute
+	wait := firstCheck()
 	for {
 		select {
 		case <-ctx.Done():
@@ -96,7 +96,7 @@ func (c *Checker) url() string {
 	if c.URL != "" {
 		return c.URL
 	}
-	return LatestURL
+	return latestURL()
 }
 
 func (c *Checker) client() *http.Client {

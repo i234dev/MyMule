@@ -121,7 +121,16 @@ func LoadNodeKey(path string) (*NodeKey, error) {
 // parseNodeKeyPEM parses exactly one "PRIVATE KEY" PEM block holding a PKCS#8
 // Ed25519 key, with nothing but white space around it. Errors never contain
 // key material.
+//
+// pem.Decode skips anything before the first well-formed block, including
+// junk and a malformed block, so the trimmed input must itself begin with the
+// BEGIN line and contain no other one.
 func parseNodeKeyPEM(data []byte) (*NodeKey, error) {
+	data = bytes.TrimSpace(data)
+	if !bytes.HasPrefix(data, []byte("-----BEGIN "+pemType+"-----")) ||
+		bytes.Count(data, []byte("-----BEGIN")) != 1 || bytes.Count(data, []byte("-----END")) != 1 {
+		return nil, errors.New("ed3k identity: node key file is not exactly one PEM \"PRIVATE KEY\" block")
+	}
 	block, rest := pem.Decode(data)
 	if block == nil || block.Type != pemType || len(block.Headers) != 0 {
 		return nil, errors.New("ed3k identity: node key file is not a PEM \"PRIVATE KEY\" block")

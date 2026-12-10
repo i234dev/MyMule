@@ -99,13 +99,17 @@ func TestLoadRejectsMalformed(t *testing.T) {
 		return b
 	}()
 	for name, data := range map[string][]byte{
-		"empty":          nil,
-		"garbage":        []byte("not a key"),
-		"trailing data":  append(bytes.Clone(good), "junk"...),
-		"two blocks":     append(bytes.Clone(good), good...),
-		"wrong type":     bytes.Replace(good, []byte("PRIVATE KEY"), []byte("PUBLIC KEY"), 2),
-		"raw seed":       unhex(t, vecSeed1),
-		"too large file": bytes.Repeat([]byte(" "), maxKeyFileSize+1),
+		"empty":                   nil,
+		"garbage":                 []byte("not a key"),
+		"trailing data":           append(bytes.Clone(good), "junk"...),
+		"two blocks":              append(bytes.Clone(good), good...),
+		"wrong type":              bytes.Replace(good, []byte("PRIVATE KEY"), []byte("PUBLIC KEY"), 2),
+		"raw seed":                unhex(t, vecSeed1),
+		"too large file":          bytes.Repeat([]byte(" "), maxKeyFileSize+1),
+		"leading junk":            append([]byte("junk junk\nmore: junk\n"), good...),
+		"leading malformed block": append([]byte("-----BEGIN PRIVATE KEY-----\nAAAA\n"), good...),
+		"leading other block":     append([]byte("-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n"), good...),
+		"leading END line":        append([]byte("-----END PRIVATE KEY-----\n"), good...),
 	} {
 		path := filepath.Join(t.TempDir(), "k")
 		if err := os.WriteFile(path, data, 0o600); err != nil {
@@ -115,6 +119,20 @@ func TestLoadRejectsMalformed(t *testing.T) {
 			t.Errorf("%s: accepted", name)
 		} else if strings.Contains(err.Error(), vecSeed1) {
 			t.Errorf("%s: error reveals the seed", name)
+		}
+	}
+	// White space around the single block is allowed.
+	for name, data := range map[string][]byte{
+		"as saved":          good,
+		"surrounding space": append(append([]byte(" \n\t\n"), good...), "\n\n "...),
+		"CRLF":              bytes.ReplaceAll(good, []byte("\n"), []byte("\r\n")),
+	} {
+		path := filepath.Join(t.TempDir(), "k")
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if k, err := LoadNodeKey(path); err != nil || hex.EncodeToString(k.Public()) != vecPub1 {
+			t.Errorf("%s: rejected: %v", name, err)
 		}
 	}
 	if _, err := NodeKeyFromSeed(make([]byte, 31)); err == nil {

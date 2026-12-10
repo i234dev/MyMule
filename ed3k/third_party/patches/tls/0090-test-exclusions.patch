@@ -1,0 +1,39 @@
+ed3k TLS-090: test-only exclusions (no effect on non-test code).
+
+Upstream files: src/crypto/tls/handshake_server_test.go; adds
+src/crypto/tls/bogo_excluded_test.go (new file).
+
+Why: each change disables one upstream test or benchmark that cannot run
+outside GOROOT. Every entry is listed, with its reason, in
+third_party/EXCLUSIONS.md:
+- bogo_excluded_test.go: the generator drops bogo_shim*_test.go (BoGo needs
+  the BoringSSL runner, git and network); TestMain still references
+  bogoShim, so a stub that panics is provided (only reached with -bogo-mode).
+- benchmarkHandshakeServer: b.Skip, because it needs
+  crypto/internal/rand.SetTestingReader to make the server deterministic for
+  replay, a hook that only exists inside the standard library.
+
+Behaviour impact: none; _test.go files only.
+
+diff -ruN a/tls/bogo_excluded_test.go b/tls/bogo_excluded_test.go
+--- a/tls/bogo_excluded_test.go
++++ b/tls/bogo_excluded_test.go
+@@ -0,0 +1,7 @@
++// Added by the ed3k fork (not upstream Go); same license as this package.
++
++package tls
++
++// bogoShim replaces the BoGo shim of the excluded bogo_shim_test.go (see
++// third_party/EXCLUSIONS.md); TestMain only calls it with -bogo-mode.
++func bogoShim() { panic("tls: the BoGo shim is excluded from the ed3k fork") }
+diff -ruN a/tls/handshake_server_test.go b/tls/handshake_server_test.go
+--- a/tls/handshake_server_test.go
++++ b/tls/handshake_server_test.go
+@@ -1414,6 +1414,7 @@
+ }
+ 
+ func benchmarkHandshakeServer(b *testing.B, version uint16, cipherSuite uint16, curve CurveID, cert []byte, key crypto.PrivateKey) {
++	b.Skip("ed3k fork: needs crypto/internal/rand.SetTestingReader (GOROOT-only); see third_party/EXCLUSIONS.md")
+ 	config := testConfigServer.Clone()
+ 
+ 	// cryptotest.SetGlobalRandom does not support *testing.B

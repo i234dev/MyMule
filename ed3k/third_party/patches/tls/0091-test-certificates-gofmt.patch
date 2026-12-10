@@ -1,0 +1,38 @@
+ed3k TLS-091: TestGenerateCertificates compares modulo gofmt (test only).
+
+Upstream file: src/crypto/tls/certificates_generator_test.go.
+
+Why: the test regenerates certificates_test.go deterministically and
+compares it byte for byte with the file on disk. Upstream's
+certificates_test.go is not gofmt-clean (alignment of a few var lines), and
+the generator runs go/format on every generated file (CONTRACT.md step 5), so
+the copy on disk is the gofmt'd text. The test now gofmt's its generated text
+before comparing; it still detects any change of certificate content.
+
+Behaviour impact: none; _test.go file only.
+
+diff -ruN a/tls/certificates_generator_test.go b/tls/certificates_generator_test.go
+--- a/tls/certificates_generator_test.go
++++ b/tls/certificates_generator_test.go
+@@ -19,6 +19,7 @@
+ 	"encoding/pem"
+ 	"flag"
+ 	"fmt"
++	"go/format"
+ 	"math/big"
+ 	icryptotest "mymule/ed3k/third_party/shim/cryptotest"
+ 	testenv "mymule/ed3k/third_party/shim/testenv"
+@@ -478,7 +479,12 @@
+ 		if err != nil {
+ 			t.Fatal(err)
+ 		}
+-		if !bytes.Equal(existing, buf.Bytes()) {
++		// ed3k: the generator gofmt's every file, so compare modulo gofmt.
++		want, err := format.Source(buf.Bytes())
++		if err != nil {
++			t.Fatal(err)
++		}
++		if !bytes.Equal(existing, want) {
+ 			t.Fatal("certificates_test.go is out of date; run go generate to update it")
+ 		}
+ 	}

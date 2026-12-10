@@ -43,7 +43,11 @@ type clientHandshakeState struct {
 
 func (c *Conn) makeClientHello() (*clientHelloMsg, map[CurveID]*keySharePrivateKeys, *echClientContext, error) {
 	config := c.config
-	if len(config.ServerName) == 0 && !config.InsecureSkipVerify {
+	if config.RawPublicKeys != nil { // ed3k TLS-003
+		if _, err := config.rpkCheckConfig(); err != nil {
+			return nil, nil, nil, err
+		}
+	} else if len(config.ServerName) == 0 && !config.InsecureSkipVerify {
 		return nil, nil, nil, errors.New("tls: either ServerName or InsecureSkipVerify must be specified in the tls.Config")
 	}
 
@@ -129,6 +133,9 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, map[CurveID]*keySharePrivateK
 	if maxVersion >= VersionTLS12 {
 		hello.supportedSignatureAlgorithms = supportedSignatureAlgorithms(minVersion, maxVersion)
 		hello.supportedSignatureAlgorithmsCert = supportedSignatureAlgorithmsCert(minVersion, maxVersion)
+	}
+	if config.RawPublicKeys != nil {
+		hello.rpkClientHello() // ed3k TLS-003
 	}
 
 	var keyShareKeys map[CurveID]*keySharePrivateKeys
@@ -266,6 +273,9 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
 	session, earlySecret, binderKey, err := c.loadSession(hello)
 	if err != nil {
 		return err
+	}
+	if testingOnlyRPKModifyClientHello != nil {
+		testingOnlyRPKModifyClientHello(hello) // ed3k TLS-003 tests
 	}
 	if session != nil {
 		defer func() {

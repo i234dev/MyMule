@@ -996,6 +996,8 @@ func TestCloneNonFuncFields(t *testing.T) {
 			f.Set(reflect.ValueOf([]EncryptedClientHelloKey{
 				{Config: []byte{1}, PrivateKey: []byte{1}},
 			}))
+		case "RawPublicKeys": // ed3k TLS-003
+			f.Set(reflect.ValueOf(&RawPublicKeyConfig{PrivateKey: testEd25519Key}))
 		case "mutex", "autoSessionTicketKeys", "sessionTicketKeys":
 			continue // these are unexported fields that are handled separately
 		default:

@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"crypto"
+	"crypto/ed25519"
 	"crypto/hkdf"
 	"crypto/hmac"
 	"crypto/hpke"
@@ -61,6 +62,7 @@ type serverHandshakeStateTLS13 struct {
 	transcript      hash.Hash
 	clientFinished  []byte
 	echContext      *echServerContext
+	rpkPeerKey      ed25519.PublicKey // ed3k TLS-003: verified, not yet exposed
 }
 
 func (hs *serverHandshakeStateTLS13) handshake() error {
@@ -478,6 +480,10 @@ func cloneHash(in hash.Hash, h crypto.Hash) hash.Hash {
 func (hs *serverHandshakeStateTLS13) pickCertificate() error {
 	c := hs.c
 
+	if c.config.RawPublicKeys != nil {
+		return hs.rpkPickCertificate() // ed3k TLS-003
+	}
+
 	// Only one of PSK and certificates are used at a time.
 	if hs.usingPSK {
 		return nil
@@ -815,6 +821,16 @@ func (hs *serverHandshakeStateTLS13) sendServerParameters() error {
 		}
 	}
 
+	if c.config.RawPublicKeys != nil { // ed3k TLS-003: RFC 7250, Section 4.2
+		encryptedExtensions.hasClientCertType = true
+		encryptedExtensions.clientCertType = certificateTypeRawPublicKey
+		encryptedExtensions.hasServerCertType = true
+		encryptedExtensions.serverCertType = certificateTypeRawPublicKey
+	}
+	if testingOnlyRPKModifyEncryptedExtensions != nil {
+		testingOnlyRPKModifyEncryptedExtensions(encryptedExtensions) // ed3k TLS-003 tests
+	}
+
 	if _, err := hs.c.writeHandshakeRecord(encryptedExtensions, hs.transcript); err != nil {
 		return err
 	}
@@ -823,7 +839,8 @@ func (hs *serverHandshakeStateTLS13) sendServerParameters() error {
 }
 
 func (hs *serverHandshakeStateTLS13) requestClientCert() bool {
-	return hs.c.config.ClientAuth >= RequestClientCert && !hs.usingPSK
+	// ed3k TLS-003: the raw public key profile always requests the client's key.
+	return (hs.c.config.ClientAuth >= RequestClientCert || hs.c.config.RawPublicKeys != nil) && !hs.usingPSK
 }
 
 func (hs *serverHandshakeStateTLS13) sendServerCertificate() error {
@@ -844,8 +861,15 @@ func (hs *serverHandshakeStateTLS13) sendServerCertificate() error {
 		if c.config.ClientCAs != nil {
 			certReq.certificateAuthorities = c.config.ClientCAs.Subjects()
 		}
+		if c.config.RawPublicKeys != nil {
+			// ed3k TLS-003: Ed25519 only; no signature_algorithms_cert,
+			// certificate_authorities, OCSP or SCT request.
+			certReq = &certificateRequestMsgTLS13{supportedSignatureAlgorithms: []SignatureScheme{Ed25519}}
+		}
 
-		if _, err := hs.c.writeHandshakeRecord(certReq, hs.transcript); err != nil {
+		if testingOnlyRPKSkipCertificateRequest {
+			// ed3k TLS-003 tests: a server that does not request the client's key.
+		} else if _, err := hs.c.writeHandshakeRecord(certReq, hs.transcript); err != nil {
 			return err
 		}
 	}
@@ -1034,6 +1058,10 @@ func (c *Conn) sendSessionTicket(earlyData bool, extra [][]byte) error {
 func (hs *serverHandshakeStateTLS13) readClientCertificate() error {
 	c := hs.c
 
+	if c.config.RawPublicKeys != nil {
+		return hs.rpkReadClientCertificate() // ed3k TLS-003
+	}
+
 	if !hs.requestClientCert() {
 		// Make sure the connection is still being verified whether or not
 		// the server requested a client certificate.
@@ -1142,6 +1170,8 @@ func (hs *serverHandshakeStateTLS13) readClientFinished() error {
 		c.sendAlert(alertDecryptError)
 		return errors.New("tls: invalid client finished hash")
 	}
+	// ed3k TLS-003: the client's CertificateVerify and Finished are verified.
+	c.peerRawPublicKey = hs.rpkPeerKey
 
 	if err := c.setReadTrafficSecret(hs.suite, QUICEncryptionLevelApplication, hs.trafficSecret, false); err != nil {
 		return err

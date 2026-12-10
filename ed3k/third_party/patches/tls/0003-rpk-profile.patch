@@ -1,0 +1,1520 @@
+ed3k TLS-003: the RFC 7250 raw public key profile (Config.RawPublicKeys).
+
+Upstream files: src/crypto/tls/common.go, conn.go, handshake_client.go,
+handshake_client_tls13.go, handshake_server.go, handshake_server_tls13.go,
+tls_test.go (TestCloneNonFuncFields learns the new field); adds
+src/crypto/tls/rpk.go, rpk_ed25519.go and rpk_test.go (new files).
+
+Why: ed3k Protocol.md §4.1. With Config.RawPublicKeys set: TLS 1.3 only
+(MinVersion must be VersionTLS13), X25519 only, Ed25519 signatures only, no
+signature_algorithms_cert, no server_name whatever ServerName says, mutual
+authentication with a raw Ed25519 key (one SubjectPublicKeyInfo, byte-exact
+Ed25519 encoding without parameters) in both directions, no X.509. Verify
+and PrivateKey (a crypto.Signer for an Ed25519 key) are mandatory. The
+client aborts if the server does not select raw public keys for both
+certificates or sends no CertificateRequest; the server requires both
+offers, always requests the client's key (Ed25519 only, no CAs, OCSP or SCT)
+and answers an empty client Certificate with certificate_required. The peer
+key is checked and passed to Verify when its Certificate arrives (failure:
+bad_certificate, on the client before its own key is sent); it is stored in
+ConnectionState.PeerRawPublicKey only after the peer's CertificateVerify and
+Finished have both been verified (CONTRACT.md Rule 9). Config.Clone copies
+the profile. rpk_ed25519.go only checks lengths here; TLS-004 makes it
+strict. Test-only hooks (testingOnlyRPK*) build hostile peers.
+Design reference, read only: quic-go-ton tls/rpk.go, commit f2ad8f9 (MIT).
+
+Behaviour impact: none when RawPublicKeys is nil (every change is guarded by
+it), apart from the new exported identifiers.
+
+diff -ruN a/tls/common.go b/tls/common.go
+--- a/tls/common.go
++++ b/tls/common.go
+@@ -321,6 +321,12 @@
+ 	// client side.
+ 	ECHAccepted bool
+ 
++	// PeerRawPublicKey is the peer's raw Ed25519 public key when
++	// Config.RawPublicKeys is set. It is set only after the peer's
++	// CertificateVerify and Finished messages have both been verified.
++	// (ed3k TLS-003: not part of upstream crypto/tls.)
++	PeerRawPublicKey ed25519.PublicKey
++
+ 	// HelloRetryRequest indicates whether we sent a HelloRetryRequest if we
+ 	// are a server, or if we received a HelloRetryRequest if we are a client.
+ 	HelloRetryRequest bool
+@@ -915,6 +921,11 @@
+ 	// clients, see the EncryptedClientHelloConfigList field.
+ 	EncryptedClientHelloKeys []EncryptedClientHelloKey
+ 
++	// RawPublicKeys, if not nil, switches client and server connections to
++	// ed3k's RFC 7250 raw public key profile. See RawPublicKeyConfig.
++	// (ed3k TLS-003: not part of upstream crypto/tls.)
++	RawPublicKeys *RawPublicKeyConfig
++
+ 	// mutex protects sessionTicketKeys and autoSessionTicketKeys.
+ 	mutex sync.RWMutex
+ 	// sessionTicketKeys contains zero or more ticket keys. If set, it means
+@@ -1052,6 +1063,7 @@
+ 		EncryptedClientHelloConfigList:      c.EncryptedClientHelloConfigList,
+ 		EncryptedClientHelloRejectionVerify: c.EncryptedClientHelloRejectionVerify,
+ 		EncryptedClientHelloKeys:            c.EncryptedClientHelloKeys,
++		RawPublicKeys:                       c.RawPublicKeys.clone(), // ed3k TLS-003
+ 		sessionTicketKeys:                   c.sessionTicketKeys,
+ 		autoSessionTicketKeys:               c.autoSessionTicketKeys,
+ 	}
+@@ -1301,6 +1313,9 @@
+ 
+ // curveEnabled checks the configured curves without applying tlskex.
+ func (c *Config) curveEnabled(version uint16, x CurveID) bool {
++	if c != nil && c.RawPublicKeys != nil {
++		return x == X25519 // ed3k TLS-003: X25519 only (Protocol.md §4.1)
++	}
+ 	if c != nil && len(c.CurvePreferences) != 0 {
+ 		if !slices.Contains(c.CurvePreferences, x) {
+ 			return false
+diff -ruN a/tls/conn.go b/tls/conn.go
+--- a/tls/conn.go
++++ b/tls/conn.go
+@@ -10,6 +10,7 @@
+ 	"bytes"
+ 	"context"
+ 	"crypto/cipher"
++	"crypto/ed25519"
+ 	"crypto/subtle"
+ 	"crypto/x509"
+ 	"errors"
+@@ -54,6 +55,9 @@
+ 	ocspResponse     []byte   // stapled OCSP response
+ 	scts             [][]byte // signed certificate timestamps from server
+ 	peerCertificates []*x509.Certificate
++	// peerRawPublicKey is the peer's raw public key, set only once its
++	// CertificateVerify and Finished have been verified (ed3k TLS-003).
++	peerRawPublicKey ed25519.PublicKey
+ 	localCertificate [][]byte
+ 	// verifiedChains contains the certificate chains that we built, as
+ 	// opposed to the ones presented by the server.
+@@ -1648,6 +1652,7 @@
+ 		state.ekm = c.ekm
+ 	}
+ 	state.ECHAccepted = c.echAccepted
++	state.PeerRawPublicKey = c.peerRawPublicKey // ed3k TLS-003
+ 	return state
+ }
+ 
+diff -ruN a/tls/handshake_client.go b/tls/handshake_client.go
+--- a/tls/handshake_client.go
++++ b/tls/handshake_client.go
+@@ -43,7 +43,11 @@
+ 
+ func (c *Conn) makeClientHello() (*clientHelloMsg, map[CurveID]*keySharePrivateKeys, *echClientContext, error) {
+ 	config := c.config
+-	if len(config.ServerName) == 0 && !config.InsecureSkipVerify {
++	if config.RawPublicKeys != nil { // ed3k TLS-003
++		if _, err := config.rpkCheckConfig(); err != nil {
++			return nil, nil, nil, err
++		}
++	} else if len(config.ServerName) == 0 && !config.InsecureSkipVerify {
+ 		return nil, nil, nil, errors.New("tls: either ServerName or InsecureSkipVerify must be specified in the tls.Config")
+ 	}
+ 
+@@ -130,6 +134,9 @@
+ 		hello.supportedSignatureAlgorithms = supportedSignatureAlgorithms(minVersion, maxVersion)
+ 		hello.supportedSignatureAlgorithmsCert = supportedSignatureAlgorithmsCert(minVersion, maxVersion)
+ 	}
++	if config.RawPublicKeys != nil {
++		hello.rpkClientHello() // ed3k TLS-003
++	}
+ 
+ 	var keyShareKeys map[CurveID]*keySharePrivateKeys
+ 	if maxVersion >= VersionTLS13 {
+@@ -267,6 +274,9 @@
+ 	if err != nil {
+ 		return err
+ 	}
++	if testingOnlyRPKModifyClientHello != nil {
++		testingOnlyRPKModifyClientHello(hello) // ed3k TLS-003 tests
++	}
+ 	if session != nil {
+ 		defer func() {
+ 			// If we got a handshake failure when resuming a session, throw away
+diff -ruN a/tls/handshake_client_tls13.go b/tls/handshake_client_tls13.go
+--- a/tls/handshake_client_tls13.go
++++ b/tls/handshake_client_tls13.go
+@@ -8,6 +8,7 @@
+ 	"bytes"
+ 	"context"
+ 	"crypto"
++	"crypto/ed25519"
+ 	"crypto/hkdf"
+ 	"crypto/hmac"
+ 	"crypto/rsa"
+@@ -39,6 +40,8 @@
+ 	trafficSecret []byte // client_application_traffic_secret_0
+ 
+ 	echContext *echClientContext
++
++	rpkPeerKey ed25519.PublicKey // ed3k TLS-003: verified, not yet exposed
+ }
+ 
+ // handshake requires hs.c, hs.hello, hs.serverHello, hs.keyShareKeys, and,
+@@ -559,6 +562,11 @@
+ 	if err := c.checkEncryptedExtensionsCertTypes(hs.hello, encryptedExtensions); err != nil {
+ 		return err
+ 	}
++	if c.config.RawPublicKeys != nil {
++		if err := c.rpkCheckEncryptedExtensions(encryptedExtensions); err != nil {
++			return err // ed3k TLS-003
++		}
++	}
+ 
+ 	if !hs.hello.earlyData && encryptedExtensions.earlyData {
+ 		c.sendAlert(alertUnsupportedExtension)
+@@ -592,6 +600,10 @@
+ func (hs *clientHandshakeStateTLS13) readServerCertificate() error {
+ 	c := hs.c
+ 
++	if c.config.RawPublicKeys != nil {
++		return hs.rpkReadServerCertificate() // ed3k TLS-003
++	}
++
+ 	// Either a PSK or a certificate is always used, but not both.
+ 	// See RFC 8446, Section 4.1.1.
+ 	if hs.usingPSK {
+@@ -705,6 +717,8 @@
+ 		c.sendAlert(alertDecryptError)
+ 		return errors.New("tls: invalid server finished hash")
+ 	}
++	// ed3k TLS-003: the server's CertificateVerify and Finished are verified.
++	c.peerRawPublicKey = hs.rpkPeerKey
+ 
+ 	if err := transcriptMsg(finished, hs.transcript); err != nil {
+ 		return err
+@@ -737,6 +751,10 @@
+ func (hs *clientHandshakeStateTLS13) sendClientCertificate() error {
+ 	c := hs.c
+ 
++	if c.config.RawPublicKeys != nil {
++		return hs.rpkSendClientCertificate() // ed3k TLS-003
++	}
++
+ 	if hs.certReq == nil {
+ 		return nil
+ 	}
+diff -ruN a/tls/handshake_server.go b/tls/handshake_server.go
+--- a/tls/handshake_server.go
++++ b/tls/handshake_server.go
+@@ -175,6 +175,16 @@
+ 		}
+ 	}
+ 	c.ticketKeys = originalConfig.ticketKeys(configForClient)
++	if c.config.RawPublicKeys != nil { // ed3k TLS-003
++		if _, err := c.config.rpkCheckConfig(); err != nil {
++			c.sendAlert(alertInternalError)
++			return nil, nil, err
++		}
++		if ech != nil {
++			c.sendAlert(alertInternalError)
++			return nil, nil, errors.New("tls: RawPublicKeys cannot be combined with Encrypted Client Hello")
++		}
++	}
+ 
+ 	clientVersions := clientHello.supportedVersions
+ 	if clientHello.vers >= VersionTLS13 && len(clientVersions) == 0 {
+diff -ruN a/tls/handshake_server_tls13.go b/tls/handshake_server_tls13.go
+--- a/tls/handshake_server_tls13.go
++++ b/tls/handshake_server_tls13.go
+@@ -8,6 +8,7 @@
+ 	"bytes"
+ 	"context"
+ 	"crypto"
++	"crypto/ed25519"
+ 	"crypto/hkdf"
+ 	"crypto/hmac"
+ 	"crypto/hpke"
+@@ -61,6 +62,7 @@
+ 	transcript      hash.Hash
+ 	clientFinished  []byte
+ 	echContext      *echServerContext
++	rpkPeerKey      ed25519.PublicKey // ed3k TLS-003: verified, not yet exposed
+ }
+ 
+ func (hs *serverHandshakeStateTLS13) handshake() error {
+@@ -478,6 +480,10 @@
+ func (hs *serverHandshakeStateTLS13) pickCertificate() error {
+ 	c := hs.c
+ 
++	if c.config.RawPublicKeys != nil {
++		return hs.rpkPickCertificate() // ed3k TLS-003
++	}
++
+ 	// Only one of PSK and certificates are used at a time.
+ 	if hs.usingPSK {
+ 		return nil
+@@ -815,6 +821,16 @@
+ 		}
+ 	}
+ 
++	if c.config.RawPublicKeys != nil { // ed3k TLS-003: RFC 7250, Section 4.2
++		encryptedExtensions.hasClientCertType = true
++		encryptedExtensions.clientCertType = certificateTypeRawPublicKey
++		encryptedExtensions.hasServerCertType = true
++		encryptedExtensions.serverCertType = certificateTypeRawPublicKey
++	}
++	if testingOnlyRPKModifyEncryptedExtensions != nil {
++		testingOnlyRPKModifyEncryptedExtensions(encryptedExtensions) // ed3k TLS-003 tests
++	}
++
+ 	if _, err := hs.c.writeHandshakeRecord(encryptedExtensions, hs.transcript); err != nil {
+ 		return err
+ 	}
+@@ -823,7 +839,8 @@
+ }
+ 
+ func (hs *serverHandshakeStateTLS13) requestClientCert() bool {
+-	return hs.c.config.ClientAuth >= RequestClientCert && !hs.usingPSK
++	// ed3k TLS-003: the raw public key profile always requests the client's key.
++	return (hs.c.config.ClientAuth >= RequestClientCert || hs.c.config.RawPublicKeys != nil) && !hs.usingPSK
+ }
+ 
+ func (hs *serverHandshakeStateTLS13) sendServerCertificate() error {
+@@ -844,8 +861,15 @@
+ 		if c.config.ClientCAs != nil {
+ 			certReq.certificateAuthorities = c.config.ClientCAs.Subjects()
+ 		}
++		if c.config.RawPublicKeys != nil {
++			// ed3k TLS-003: Ed25519 only; no signature_algorithms_cert,
++			// certificate_authorities, OCSP or SCT request.
++			certReq = &certificateRequestMsgTLS13{supportedSignatureAlgorithms: []SignatureScheme{Ed25519}}
++		}
+ 
+-		if _, err := hs.c.writeHandshakeRecord(certReq, hs.transcript); err != nil {
++		if testingOnlyRPKSkipCertificateRequest {
++			// ed3k TLS-003 tests: a server that does not request the client's key.
++		} else if _, err := hs.c.writeHandshakeRecord(certReq, hs.transcript); err != nil {
+ 			return err
+ 		}
+ 	}
+@@ -1034,6 +1058,10 @@
+ func (hs *serverHandshakeStateTLS13) readClientCertificate() error {
+ 	c := hs.c
+ 
++	if c.config.RawPublicKeys != nil {
++		return hs.rpkReadClientCertificate() // ed3k TLS-003
++	}
++
+ 	if !hs.requestClientCert() {
+ 		// Make sure the connection is still being verified whether or not
+ 		// the server requested a client certificate.
+@@ -1142,6 +1170,8 @@
+ 		c.sendAlert(alertDecryptError)
+ 		return errors.New("tls: invalid client finished hash")
+ 	}
++	// ed3k TLS-003: the client's CertificateVerify and Finished are verified.
++	c.peerRawPublicKey = hs.rpkPeerKey
+ 
+ 	if err := c.setReadTrafficSecret(hs.suite, QUICEncryptionLevelApplication, hs.trafficSecret, false); err != nil {
+ 		return err
+diff -ruN a/tls/rpk.go b/tls/rpk.go
+--- a/tls/rpk.go
++++ b/tls/rpk.go
+@@ -0,0 +1,354 @@
++// Added by the ed3k fork (not upstream Go); distributed under the same
++// license as the rest of this package, found in the LICENSE file.
++
++// ed3k TLS-003: the RFC 7250 raw public key profile of ed3k (Protocol.md
++// §4.1). With Config.RawPublicKeys set, a connection is TLS 1.3 only, uses
++// X25519 only, sends no server_name, and authenticates both sides with a raw
++// Ed25519 public key carried as the single SubjectPublicKeyInfo of the
++// Certificate message; X.509 is never used or accepted. The handshake files
++// call into this file at points marked "ed3k TLS-003".
++//
++// Design reference (read, nothing copied): quic-go-ton tls/rpk.go, commit
++// f2ad8f9 (MIT). Unlike it, Verify and the local key are mandatory, the
++// client requires a CertificateRequest, the server always requests the
++// client's key, and the peer key is exposed in ConnectionState only after
++// CertificateVerify and Finished have both been verified.
++
++package tls
++
++import (
++	"bytes"
++	"crypto"
++	"crypto/ed25519"
++	"errors"
++	"hash"
++	"slices"
++)
++
++// RawPublicKeyConfig is ed3k's RFC 7250 raw public key profile. Setting
++// Config.RawPublicKeys to a non-nil value enables it for both client and
++// server connections:
++//
++//   - TLS 1.3 only (MinVersion must be VersionTLS13), X25519 only, Ed25519
++//     signatures only;
++//   - both sides send a raw Ed25519 public key and prove possession of it
++//     (mutual authentication is mandatory, Config.ClientAuth is ignored);
++//   - no X.509: Certificates, GetCertificate, GetClientCertificate, RootCAs,
++//     ClientCAs, InsecureSkipVerify, VerifyPeerCertificate and
++//     VerifyConnection are not used;
++//   - the client sends no server_name, whatever ServerName says;
++//   - no session resumption and no 0-RTT;
++//   - Encrypted Client Hello cannot be configured.
++//
++// The peer's key is checked when its Certificate message arrives: strict
++// Ed25519 encoding rules first, then Verify. A failure aborts the handshake
++// with a bad_certificate alert; on a client this happens before the client
++// has sent its own key. ConnectionState.PeerRawPublicKey is set only once
++// the peer's CertificateVerify and Finished have both been verified.
++type RawPublicKeyConfig struct {
++	// PrivateKey is this endpoint's identity key; it signs the
++	// CertificateVerify. Its Public method must return an ed25519.PublicKey
++	// and it must sign with pure Ed25519 when given crypto.Hash(0) options.
++	// ed25519.PrivateKey qualifies. Required.
++	PrivateKey crypto.Signer
++
++	// Verify is called with a copy of the peer's raw public key, after the
++	// strict key checks and before the peer's CertificateVerify is checked.
++	// A non-nil error aborts the handshake with bad_certificate. A client
++	// uses it to compare the server's key (or node ID) with the expected one.
++	// Required.
++	Verify func(peer ed25519.PublicKey) error
++}
++
++// clone returns a shallow copy of r (nil for nil).
++func (r *RawPublicKeyConfig) clone() *RawPublicKeyConfig {
++	if r == nil {
++		return nil
++	}
++	c := *r
++	return &c
++}
++
++// Test-only hooks for building hostile peers; never set outside tests.
++var (
++	testingOnlyRPKModifyClientHello         func(*clientHelloMsg)
++	testingOnlyRPKModifyEncryptedExtensions func(*encryptedExtensionsMsg)
++	testingOnlyRPKSkipCertificateRequest    bool
++	testingOnlyRPKEmptyClientCertificate    bool
++)
++
++// ed25519SPKIPrefix is the DER SubjectPublicKeyInfo of an Ed25519 key
++// (RFC 8410, Section 4) up to the 32 key bytes: SEQUENCE { SEQUENCE { OID
++// 1.3.101.112 } BIT STRING }, the algorithm without parameters. It is the
++// only encoding accepted, byte for byte.
++var ed25519SPKIPrefix = []byte{0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00}
++
++// rpkCheckConfig validates the raw public key profile of c (which must be
++// enabled) and returns the local public key.
++func (c *Config) rpkCheckConfig() (ed25519.PublicKey, error) {
++	r := c.RawPublicKeys
++	if r.Verify == nil {
++		return nil, errors.New("tls: RawPublicKeys.Verify is required")
++	}
++	if r.PrivateKey == nil {
++		return nil, errors.New("tls: RawPublicKeys.PrivateKey is required")
++	}
++	pub, ok := r.PrivateKey.Public().(ed25519.PublicKey)
++	if !ok || len(pub) != ed25519.PublicKeySize {
++		return nil, errors.New("tls: RawPublicKeys.PrivateKey is not an Ed25519 key")
++	}
++	if c.MinVersion < VersionTLS13 || (c.MaxVersion != 0 && c.MaxVersion < VersionTLS13) {
++		return nil, errors.New("tls: RawPublicKeys requires MinVersion = VersionTLS13")
++	}
++	if c.EncryptedClientHelloConfigList != nil || c.EncryptedClientHelloKeys != nil ||
++		c.GetEncryptedClientHelloKeys != nil {
++		return nil, errors.New("tls: RawPublicKeys cannot be combined with Encrypted Client Hello")
++	}
++	return pub, nil
++}
++
++// rpkCertificate returns the Certificate carrying the raw public key pub of
++// the local identity.
++func (c *Config) rpkCertificate(pub ed25519.PublicKey) *Certificate {
++	spki := append(slices.Clone(ed25519SPKIPrefix), pub...)
++	return &Certificate{Certificate: [][]byte{spki}, PrivateKey: c.RawPublicKeys.PrivateKey}
++}
++
++// rpkClientHello restricts a client's hello to the profile: raw public keys
++// in both directions, Ed25519 signatures only (and no
++// signature_algorithms_cert), no server_name, no OCSP or SCT request.
++func (m *clientHelloMsg) rpkClientHello() {
++	m.clientCertTypes = []uint8{certificateTypeRawPublicKey}
++	m.serverCertTypes = []uint8{certificateTypeRawPublicKey}
++	m.supportedSignatureAlgorithms = []SignatureScheme{Ed25519}
++	m.supportedSignatureAlgorithmsCert = nil
++	m.serverName = ""
++	m.ocspStapling = false
++	m.scts = false
++}
++
++// rpkPeerKey extracts the peer's raw public key from its non-empty
++// Certificate message and checks it: exactly one entry, the exact Ed25519
++// SubjectPublicKeyInfo, the strict key checks, then Verify.
++func (c *Conn) rpkPeerKey(certMsg *certificateMsgTLS13) (ed25519.PublicKey, error) {
++	if certMsg.ocspStapling || certMsg.scts {
++		c.sendAlert(alertUnsupportedExtension)
++		return nil, errors.New("tls: peer sent OCSP or SCT data that was not requested")
++	}
++	certs := certMsg.certificate.Certificate
++	if len(certs) != 1 {
++		c.sendAlert(alertBadCertificate)
++		return nil, errors.New("tls: peer did not send exactly one raw public key")
++	}
++	spki := certs[0]
++	if len(spki) != len(ed25519SPKIPrefix)+ed25519.PublicKeySize || !bytes.HasPrefix(spki, ed25519SPKIPrefix) {
++		c.sendAlert(alertBadCertificate)
++		return nil, errors.New("tls: peer raw public key is not an Ed25519 SubjectPublicKeyInfo")
++	}
++	pub := ed25519.PublicKey(slices.Clone(spki[len(ed25519SPKIPrefix):]))
++	if err := rpkCheckPublicKey(pub); err != nil {
++		c.sendAlert(alertBadCertificate)
++		return nil, errors.New("tls: invalid peer raw public key: " + err.Error())
++	}
++	if err := c.config.RawPublicKeys.Verify(slices.Clone(pub)); err != nil {
++		c.sendAlert(alertBadCertificate)
++		return nil, errors.New("tls: peer raw public key rejected: " + err.Error())
++	}
++	return pub, nil
++}
++
++// rpkCheckCertificateVerify checks the peer's CertificateVerify over
++// transcript under pub: Ed25519 only, then the signature.
++func (c *Conn) rpkCheckCertificateVerify(pub ed25519.PublicKey, certVerify *certificateVerifyMsg, context string, transcript hash.Hash) error {
++	if certVerify.signatureAlgorithm != Ed25519 {
++		c.sendAlert(alertIllegalParameter)
++		return errors.New("tls: raw public key used with a signature algorithm other than Ed25519")
++	}
++	if err := rpkVerifySignature(pub, signedMessage(context, transcript), certVerify.signature); err != nil {
++		c.sendAlert(alertDecryptError)
++		return errors.New("tls: invalid signature by the peer raw public key: " + err.Error())
++	}
++	c.peerSigAlg = Ed25519
++	return nil
++}
++
++// rpkCheckEncryptedExtensions requires the server to have selected raw
++// public keys for both its own and the client's certificate.
++func (c *Conn) rpkCheckEncryptedExtensions(ee *encryptedExtensionsMsg) error {
++	if !ee.hasServerCertType || ee.serverCertType != certificateTypeRawPublicKey ||
++		!ee.hasClientCertType || ee.clientCertType != certificateTypeRawPublicKey {
++		c.sendAlert(alertUnsupportedCertificate)
++		return errors.New("tls: server did not select raw public keys in both directions")
++	}
++	return nil
++}
++
++// rpkReadServerCertificate replaces readServerCertificate on a client: the
++// server must request the client's key, then send its own raw public key and
++// a valid CertificateVerify. A failure aborts before the client has sent
++// anything about its identity.
++func (hs *clientHandshakeStateTLS13) rpkReadServerCertificate() error {
++	c := hs.c
++	if hs.usingPSK {
++		c.sendAlert(alertHandshakeFailure)
++		return errors.New("tls: resumption is not allowed with raw public keys")
++	}
++
++	msg, err := c.readHandshake(hs.transcript)
++	if err != nil {
++		return err
++	}
++	certReq, ok := msg.(*certificateRequestMsgTLS13)
++	if !ok {
++		c.sendAlert(alertHandshakeFailure)
++		return errors.New("tls: server did not request the client's raw public key")
++	}
++	if !slices.Contains(certReq.supportedSignatureAlgorithms, Ed25519) {
++		c.sendAlert(alertHandshakeFailure)
++		return errors.New("tls: server does not accept Ed25519 client signatures")
++	}
++	hs.certReq = certReq
++
++	msg, err = c.readHandshake(hs.transcript)
++	if err != nil {
++		return err
++	}
++	certMsg, ok := msg.(*certificateMsgTLS13)
++	if !ok {
++		c.sendAlert(alertUnexpectedMessage)
++		return unexpectedMessageError(certMsg, msg)
++	}
++	pub, err := c.rpkPeerKey(certMsg)
++	if err != nil {
++		return err
++	}
++
++	// certificateVerifyMsg enters the transcript only after the signature
++	// over the transcript before it has been checked.
++	msg, err = c.readHandshake(nil)
++	if err != nil {
++		return err
++	}
++	certVerify, ok := msg.(*certificateVerifyMsg)
++	if !ok {
++		c.sendAlert(alertUnexpectedMessage)
++		return unexpectedMessageError(certVerify, msg)
++	}
++	if err := c.rpkCheckCertificateVerify(pub, certVerify, serverSignatureContext, hs.transcript); err != nil {
++		return err
++	}
++	if err := transcriptMsg(certVerify, hs.transcript); err != nil {
++		return err
++	}
++	hs.rpkPeerKey = pub // exposed after the server Finished (readServerFinished)
++	return nil
++}
++
++// rpkSendClientCertificate replaces sendClientCertificate on a client: it
++// sends the client's raw public key and CertificateVerify.
++func (hs *clientHandshakeStateTLS13) rpkSendClientCertificate() error {
++	c := hs.c
++	if hs.certReq == nil || hs.rpkPeerKey == nil {
++		return c.sendAlert(alertInternalError) // rpkReadServerCertificate guarantees both
++	}
++	pub, err := c.config.rpkCheckConfig()
++	if err != nil {
++		c.sendAlert(alertInternalError)
++		return err
++	}
++	certMsg := &certificateMsgTLS13{certificate: *c.config.rpkCertificate(pub)}
++	if testingOnlyRPKEmptyClientCertificate {
++		certMsg.certificate.Certificate = nil
++	}
++	if _, err := c.writeHandshakeRecord(certMsg, hs.transcript); err != nil {
++		return err
++	}
++	if len(certMsg.certificate.Certificate) == 0 {
++		return nil
++	}
++
++	sig, err := crypto.SignMessage(c.config.RawPublicKeys.PrivateKey, c.config.rand(),
++		signedMessage(clientSignatureContext, hs.transcript), crypto.Hash(0))
++	if err != nil {
++		c.sendAlert(alertInternalError)
++		return errors.New("tls: failed to sign handshake: " + err.Error())
++	}
++	certVerify := &certificateVerifyMsg{hasSignatureAlgorithm: true, signatureAlgorithm: Ed25519, signature: sig}
++	if _, err := c.writeHandshakeRecord(certVerify, hs.transcript); err != nil {
++		return err
++	}
++	return nil
++}
++
++// rpkPickCertificate replaces pickCertificate on a server: the client must
++// offer raw public keys in both directions and Ed25519 signatures.
++func (hs *serverHandshakeStateTLS13) rpkPickCertificate() error {
++	c := hs.c
++	if hs.usingPSK {
++		c.sendAlert(alertInternalError)
++		return errors.New("tls: resumption is not allowed with raw public keys")
++	}
++	ch := hs.clientHello
++	if !slices.Contains(ch.serverCertTypes, certificateTypeRawPublicKey) ||
++		!slices.Contains(ch.clientCertTypes, certificateTypeRawPublicKey) {
++		c.sendAlert(alertUnsupportedCertificate)
++		return errors.New("tls: client did not offer raw public keys in both directions")
++	}
++	if !slices.Contains(ch.supportedSignatureAlgorithms, Ed25519) {
++		c.sendAlert(alertHandshakeFailure)
++		return errors.New("tls: client does not accept Ed25519 signatures")
++	}
++	pub, err := c.config.rpkCheckConfig()
++	if err != nil {
++		c.sendAlert(alertInternalError)
++		return err
++	}
++	hs.cert = c.config.rpkCertificate(pub)
++	hs.sigAlg = Ed25519
++	return nil
++}
++
++// rpkReadClientCertificate replaces readClientCertificate on a server: the
++// client must send its raw public key (an empty Certificate is answered
++// with certificate_required) and a valid CertificateVerify.
++func (hs *serverHandshakeStateTLS13) rpkReadClientCertificate() error {
++	c := hs.c
++	msg, err := c.readHandshake(hs.transcript)
++	if err != nil {
++		return err
++	}
++	certMsg, ok := msg.(*certificateMsgTLS13)
++	if !ok {
++		c.sendAlert(alertUnexpectedMessage)
++		return unexpectedMessageError(certMsg, msg)
++	}
++	if len(certMsg.certificate.Certificate) == 0 {
++		c.sendAlert(alertCertificateRequired)
++		return errors.New("tls: client did not send a raw public key")
++	}
++	pub, err := c.rpkPeerKey(certMsg)
++	if err != nil {
++		return err
++	}
++
++	msg, err = c.readHandshake(nil)
++	if err != nil {
++		return err
++	}
++	certVerify, ok := msg.(*certificateVerifyMsg)
++	if !ok {
++		c.sendAlert(alertUnexpectedMessage)
++		return unexpectedMessageError(certVerify, msg)
++	}
++	if err := c.rpkCheckCertificateVerify(pub, certVerify, clientSignatureContext, hs.transcript); err != nil {
++		return err
++	}
++	if err := transcriptMsg(certVerify, hs.transcript); err != nil {
++		return err
++	}
++	hs.rpkPeerKey = pub // exposed after the client Finished (readClientFinished)
++
++	// Computes the expected client Finished (and would send tickets, which
++	// the profile never does: TLS-005).
++	return hs.sendSessionTickets()
++}
+diff -ruN a/tls/rpk_ed25519.go b/tls/rpk_ed25519.go
+--- a/tls/rpk_ed25519.go
++++ b/tls/rpk_ed25519.go
+@@ -0,0 +1,29 @@
++// Added by the ed3k fork (not upstream Go); distributed under the same
++// license as the rest of this package, found in the LICENSE file.
++
++// ed3k TLS-003: Ed25519 checks of the raw public key profile. This version
++// only checks lengths and uses crypto/ed25519; TLS-004 replaces both
++// functions with the strict rules of ed3k Protocol.md §10.7.
++
++package tls
++
++import (
++	"crypto/ed25519"
++	"errors"
++)
++
++// rpkCheckPublicKey checks a peer's raw Ed25519 public key.
++func rpkCheckPublicKey(pub []byte) error {
++	if len(pub) != ed25519.PublicKeySize {
++		return errors.New("public key is not 32 bytes")
++	}
++	return nil
++}
++
++// rpkVerifySignature checks an Ed25519 signature of msg under pub.
++func rpkVerifySignature(pub, msg, sig []byte) error {
++	if len(pub) != ed25519.PublicKeySize || !ed25519.Verify(ed25519.PublicKey(pub), msg, sig) {
++		return errors.New("Ed25519 verification failure")
++	}
++	return nil
++}
+diff -ruN a/tls/rpk_test.go b/tls/rpk_test.go
+--- a/tls/rpk_test.go
++++ b/tls/rpk_test.go
+@@ -0,0 +1,797 @@
++// Added by the ed3k fork (not upstream Go); distributed under the same
++// license as the rest of this package, found in the LICENSE file.
++
++// ed3k TLS-003 tests: the raw public key profile, Go client against Go
++// server over TCP loopback (net.Pipe can deadlock when a side aborts), with
++// hostile peers built from the testingOnlyRPK* hooks.
++
++package tls
++
++import (
++	"bytes"
++	"crypto"
++	"crypto/ecdsa"
++	"crypto/ed25519"
++	"crypto/elliptic"
++	"crypto/rand"
++	"errors"
++	"io"
++	"net"
++	"slices"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++const rpkALPN = "ed3k/1"
++
++func rpkNewKey(t testing.TB) ed25519.PrivateKey {
++	t.Helper()
++	_, k, err := ed25519.GenerateKey(rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return k
++}
++
++func rpkTestConfig(key crypto.Signer, verify func(ed25519.PublicKey) error) *Config {
++	return &Config{
++		MinVersion:    VersionTLS13,
++		NextProtos:    []string{rpkALPN},
++		RawPublicKeys: &RawPublicKeyConfig{PrivateKey: key, Verify: verify},
++	}
++}
++
++// rpkExpect returns a Verify callback accepting only want and counting its
++// calls in n.
++func rpkExpect(want ed25519.PublicKey, n *atomic.Int32) func(ed25519.PublicKey) error {
++	return func(got ed25519.PublicKey) error {
++		n.Add(1)
++		if !got.Equal(want) {
++			return errors.New("not the expected peer")
++		}
++		return nil
++	}
++}
++
++// rpkSigner hides the ed25519.PrivateKey type behind crypto.Signer.
++type rpkSigner struct{ k ed25519.PrivateKey }
++
++func (s rpkSigner) Public() crypto.PublicKey { return s.k.Public() }
++func (s rpkSigner) Sign(r io.Reader, m []byte, o crypto.SignerOpts) ([]byte, error) {
++	return s.k.Sign(r, m, o)
++}
++
++// rpkGarbageSigner presents a real public key but signs with random bytes.
++type rpkGarbageSigner struct{ k ed25519.PrivateKey }
++
++func (s rpkGarbageSigner) Public() crypto.PublicKey { return s.k.Public() }
++func (s rpkGarbageSigner) Sign(io.Reader, []byte, crypto.SignerOpts) ([]byte, error) {
++	sig := make([]byte, ed25519.SignatureSize)
++	rand.Read(sig[:32])
++	return sig, nil
++}
++
++// rpkRecordConn records what is written through it.
++type rpkRecordConn struct {
++	net.Conn
++	mu sync.Mutex
++	w  bytes.Buffer
++}
++
++func (c *rpkRecordConn) Write(b []byte) (int, error) {
++	c.mu.Lock()
++	c.w.Write(b)
++	c.mu.Unlock()
++	return c.Conn.Write(b)
++}
++
++func (c *rpkRecordConn) written() []byte {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	return bytes.Clone(c.w.Bytes())
++}
++
++type rpkResult struct {
++	clientErr, serverErr error
++	client, server       ConnectionState
++	clientWrote          []byte
++}
++
++// rpkRun runs one handshake over TCP loopback. After a successful
++// handshake the server writes one byte that the client reads, so an alert
++// the server sends after the client's last flight reaches clientErr.
++func rpkRun(t *testing.T, clientConfig, serverConfig *Config) rpkResult {
++	t.Helper()
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++	deadline := time.Now().Add(20 * time.Second)
++
++	var res rpkResult
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		conn, err := ln.Accept()
++		if err != nil {
++			res.serverErr = err
++			return
++		}
++		conn.SetDeadline(deadline)
++		s := Server(conn, serverConfig)
++		defer s.Close()
++		res.serverErr = s.Handshake()
++		if res.serverErr == nil {
++			_, res.serverErr = s.Write([]byte{1})
++		}
++		res.server = s.ConnectionState()
++	}()
++
++	conn, err := net.Dial("tcp", ln.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	conn.SetDeadline(deadline)
++	rec := &rpkRecordConn{Conn: conn}
++	c := Client(rec, clientConfig)
++	res.clientErr = c.Handshake()
++	if res.clientErr == nil {
++		_, res.clientErr = io.ReadFull(c, make([]byte, 1))
++	}
++	res.client = c.ConnectionState()
++	c.Close()
++	<-done
++	res.clientWrote = rec.written()
++	return res
++}
++
++// rpkRecordTypes splits TLS records and returns (content type, length)
++// pairs.
++func rpkRecordTypes(t *testing.T, b []byte) (types []byte, lengths []int) {
++	t.Helper()
++	for len(b) > 0 {
++		if len(b) < 5 {
++			t.Fatalf("truncated record header %x", b)
++		}
++		n := int(b[3])<<8 | int(b[4])
++		if len(b) < 5+n {
++			t.Fatalf("truncated record")
++		}
++		types = append(types, b[0])
++		lengths = append(lengths, n)
++		b = b[5+n:]
++	}
++	return
++}
++
++// rpkAssertOnlyHelloAndAlert checks that the client wrote its ClientHello,
++// possibly the compatibility ChangeCipherSpec, and exactly one encrypted
++// record the size of an alert (2 bytes, content type, 16-byte tag): it never
++// sent its Certificate.
++func rpkAssertOnlyHelloAndAlert(t *testing.T, wrote []byte) {
++	t.Helper()
++	types, lengths := rpkRecordTypes(t, wrote)
++	var hs, appData int
++	for i, typ := range types {
++		switch recordType(typ) {
++		case recordTypeHandshake:
++			hs++
++		case recordTypeChangeCipherSpec:
++		case recordTypeApplicationData:
++			appData++
++			if lengths[i] != 2+1+16 {
++				t.Errorf("encrypted client record of %d bytes, want only an alert (19)", lengths[i])
++			}
++		default:
++			t.Errorf("unexpected client record type %d", typ)
++		}
++	}
++	if hs != 1 || appData != 1 {
++		t.Errorf("client wrote %d plaintext handshake and %d encrypted records, want 1 and 1 (types %v)", hs, appData, types)
++	}
++}
++
++func rpkWantErr(t *testing.T, side string, err error, substr string) {
++	t.Helper()
++	if err == nil || !strings.Contains(err.Error(), substr) {
++		t.Errorf("%s error = %v, want one containing %q", side, err, substr)
++	}
++}
++
++func rpkSetHook[T any](t *testing.T, p *T, v T) {
++	var zero T
++	*p = v
++	t.Cleanup(func() { *p = zero })
++}
++
++func TestRPKHandshake(t *testing.T) {
++	for _, tc := range []struct {
++		name   string
++		signer func(ed25519.PrivateKey) crypto.Signer
++	}{
++		{"ed25519.PrivateKey", func(k ed25519.PrivateKey) crypto.Signer { return k }},
++		{"crypto.Signer", func(k ed25519.PrivateKey) crypto.Signer { return rpkSigner{k} }},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			ck, sk := rpkNewKey(t), rpkNewKey(t)
++			cpub, spub := ck.Public().(ed25519.PublicKey), sk.Public().(ed25519.PublicKey)
++			var cn, sn atomic.Int32
++			cc := rpkTestConfig(tc.signer(ck), rpkExpect(spub, &cn))
++			cc.ServerName = "host.example" // ignored in RPK mode
++			sc := rpkTestConfig(tc.signer(sk), rpkExpect(cpub, &sn))
++			res := rpkRun(t, cc, sc)
++			if res.clientErr != nil || res.serverErr != nil {
++				t.Fatalf("client error %v, server error %v", res.clientErr, res.serverErr)
++			}
++			if !res.client.PeerRawPublicKey.Equal(spub) {
++				t.Errorf("client PeerRawPublicKey = %x, want %x", res.client.PeerRawPublicKey, spub)
++			}
++			if !res.server.PeerRawPublicKey.Equal(cpub) {
++				t.Errorf("server PeerRawPublicKey = %x, want %x", res.server.PeerRawPublicKey, cpub)
++			}
++			if cn.Load() != 1 || sn.Load() != 1 {
++				t.Errorf("Verify calls: client %d, server %d, want 1 and 1", cn.Load(), sn.Load())
++			}
++			for side, s := range map[string]ConnectionState{"client": res.client, "server": res.server} {
++				if s.Version != VersionTLS13 || s.CurveID != X25519 || s.NegotiatedProtocol != rpkALPN ||
++					len(s.PeerCertificates) != 0 || s.DidResume || s.ServerName != "" ||
++					s.testingOnlyPeerSignatureAlgorithm != Ed25519 {
++					t.Errorf("%s state: version %x curve %v ALPN %q certs %d resumed %v SNI %q sigalg %v", side,
++						s.Version, s.CurveID, s.NegotiatedProtocol, len(s.PeerCertificates), s.DidResume,
++						s.ServerName, s.testingOnlyPeerSignatureAlgorithm)
++				}
++			}
++		})
++	}
++}
++
++// TestRPKPeerKeyNotExposedOnFailure: a peer whose key passes Verify but
++// whose CertificateVerify is invalid is never exposed (Rule 9).
++func TestRPKPeerKeyNotExposedOnFailure(t *testing.T) {
++	ck, sk := rpkNewKey(t), rpkNewKey(t)
++	cpub, spub := ck.Public().(ed25519.PublicKey), sk.Public().(ed25519.PublicKey)
++
++	t.Run("server signature", func(t *testing.T) {
++		var cn, sn atomic.Int32
++		res := rpkRun(t, rpkTestConfig(ck, rpkExpect(spub, &cn)), rpkTestConfig(rpkGarbageSigner{sk}, rpkExpect(cpub, &sn)))
++		rpkWantErr(t, "client", res.clientErr, "invalid signature by the peer raw public key")
++		rpkWantErr(t, "server", res.serverErr, "error decrypting message")
++		if cn.Load() != 1 || res.client.PeerRawPublicKey != nil {
++			t.Errorf("client: Verify calls %d, PeerRawPublicKey %x", cn.Load(), res.client.PeerRawPublicKey)
++		}
++		rpkAssertOnlyHelloAndAlert(t, res.clientWrote)
++	})
++	t.Run("client signature", func(t *testing.T) {
++		var cn, sn atomic.Int32
++		res := rpkRun(t, rpkTestConfig(rpkGarbageSigner{ck}, rpkExpect(spub, &cn)), rpkTestConfig(sk, rpkExpect(cpub, &sn)))
++		rpkWantErr(t, "server", res.serverErr, "invalid signature by the peer raw public key")
++		rpkWantErr(t, "client", res.clientErr, "error decrypting message")
++		if sn.Load() != 1 || res.server.PeerRawPublicKey != nil {
++			t.Errorf("server: Verify calls %d, PeerRawPublicKey %x", sn.Load(), res.server.PeerRawPublicKey)
++		}
++	})
++}
++
++func TestRPKClientWithoutKey(t *testing.T) {
++	rpkSetHook(t, &testingOnlyRPKEmptyClientCertificate, true)
++	ck, sk := rpkNewKey(t), rpkNewKey(t)
++	var cn, sn atomic.Int32
++	res := rpkRun(t, rpkTestConfig(ck, rpkExpect(sk.Public().(ed25519.PublicKey), &cn)),
++		rpkTestConfig(sk, rpkExpect(ck.Public().(ed25519.PublicKey), &sn)))
++	rpkWantErr(t, "server", res.serverErr, "client did not send a raw public key")
++	rpkWantErr(t, "client", res.clientErr, "certificate required")
++	if sn.Load() != 0 || res.server.PeerRawPublicKey != nil {
++		t.Errorf("server: Verify calls %d, PeerRawPublicKey %x", sn.Load(), res.server.PeerRawPublicKey)
++	}
++}
++
++func TestRPKServerWithoutCertificateRequest(t *testing.T) {
++	rpkSetHook(t, &testingOnlyRPKSkipCertificateRequest, true)
++	ck, sk := rpkNewKey(t), rpkNewKey(t)
++	var cn, sn atomic.Int32
++	res := rpkRun(t, rpkTestConfig(ck, rpkExpect(sk.Public().(ed25519.PublicKey), &cn)),
++		rpkTestConfig(sk, rpkExpect(ck.Public().(ed25519.PublicKey), &sn)))
++	rpkWantErr(t, "client", res.clientErr, "server did not request the client's raw public key")
++	if res.serverErr == nil {
++		t.Error("server handshake succeeded")
++	}
++	if cn.Load() != 0 || res.client.PeerRawPublicKey != nil {
++		t.Errorf("client: Verify calls %d, PeerRawPublicKey %x", cn.Load(), res.client.PeerRawPublicKey)
++	}
++	rpkAssertOnlyHelloAndAlert(t, res.clientWrote)
++}
++
++func TestRPKConfigErrors(t *testing.T) {
++	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, tc := range []struct {
++		name string
++		mod  func(*Config)
++		want string
++	}{
++		{"no Verify", func(c *Config) { c.RawPublicKeys.Verify = nil }, "Verify is required"},
++		{"no PrivateKey", func(c *Config) { c.RawPublicKeys.PrivateKey = nil }, "PrivateKey is required"},
++		{"ECDSA PrivateKey", func(c *Config) { c.RawPublicKeys.PrivateKey = ecKey }, "not an Ed25519 key"},
++		{"MinVersion unset", func(c *Config) { c.MinVersion = 0 }, "requires MinVersion"},
++		{"MinVersion TLS 1.2", func(c *Config) { c.MinVersion = VersionTLS12 }, "requires MinVersion"},
++		{"MaxVersion TLS 1.2", func(c *Config) { c.MaxVersion = VersionTLS12 }, "requires MinVersion"},
++		{"ECH", func(c *Config) {
++			c.EncryptedClientHelloConfigList = []byte{0}
++			c.EncryptedClientHelloKeys = []EncryptedClientHelloKey{{}}
++		}, "Encrypted Client Hello"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			ck, sk := rpkNewKey(t), rpkNewKey(t)
++			cpub, spub := ck.Public().(ed25519.PublicKey), sk.Public().(ed25519.PublicKey)
++			var cn, sn atomic.Int32
++
++			t.Run("client", func(t *testing.T) {
++				cc := rpkTestConfig(ck, rpkExpect(spub, &cn))
++				tc.mod(cc)
++				res := rpkRun(t, cc, rpkTestConfig(sk, rpkExpect(cpub, &sn)))
++				rpkWantErr(t, "client", res.clientErr, tc.want)
++				if res.serverErr == nil || len(res.clientWrote) != 0 {
++					t.Errorf("server error %v, client wrote %d bytes", res.serverErr, len(res.clientWrote))
++				}
++			})
++			t.Run("server", func(t *testing.T) {
++				sc := rpkTestConfig(sk, rpkExpect(cpub, &sn))
++				tc.mod(sc)
++				res := rpkRun(t, rpkTestConfig(ck, rpkExpect(spub, &cn)), sc)
++				rpkWantErr(t, "server", res.serverErr, tc.want)
++				rpkWantErr(t, "client", res.clientErr, "internal error")
++			})
++			if cn.Load() != 0 || sn.Load() != 0 {
++				t.Errorf("Verify called: client %d, server %d", cn.Load(), sn.Load())
++			}
++		})
++	}
++}
++
++func TestRPKX509ServerRPKClient(t *testing.T) {
++	ck := rpkNewKey(t)
++	var cn atomic.Int32
++	sc := &Config{
++		MinVersion:   VersionTLS13,
++		NextProtos:   []string{rpkALPN},
++		Certificates: []Certificate{testEd25519Cert},
++		Time:         testTime,
++	}
++	res := rpkRun(t, rpkTestConfig(ck, rpkExpect(nil, &cn)), sc)
++	rpkWantErr(t, "client", res.clientErr, "server did not select raw public keys")
++	rpkWantErr(t, "server", res.serverErr, "unsupported certificate")
++	if cn.Load() != 0 || res.client.PeerRawPublicKey != nil || len(res.client.PeerCertificates) != 0 {
++		t.Errorf("client: Verify calls %d, state %+v", cn.Load(), res.client)
++	}
++	rpkAssertOnlyHelloAndAlert(t, res.clientWrote)
++}
++
++func TestRPKX509ClientRPKServer(t *testing.T) {
++	sk := rpkNewKey(t)
++	var sn atomic.Int32
++	t.Run("X.509 client", func(t *testing.T) {
++		cc := testConfigClient.Clone()
++		cc.MinVersion = VersionTLS13
++		cc.NextProtos = []string{rpkALPN}
++		cc.InsecureSkipVerify = true
++		res := rpkRun(t, cc, rpkTestConfig(sk, rpkExpect(nil, &sn)))
++		rpkWantErr(t, "server", res.serverErr, "client did not offer raw public keys in both directions")
++		rpkWantErr(t, "client", res.clientErr, "unsupported certificate")
++	})
++	for _, tc := range []struct {
++		name string
++		mod  func(*clientHelloMsg)
++	}{
++		{"only server_certificate_type", func(m *clientHelloMsg) { m.clientCertTypes = nil }},
++		{"only client_certificate_type", func(m *clientHelloMsg) { m.serverCertTypes = nil }},
++		{"X.509 offered for the server", func(m *clientHelloMsg) { m.serverCertTypes = []uint8{certificateTypeX509} }},
++		{"no Ed25519 signatures", func(m *clientHelloMsg) { m.supportedSignatureAlgorithms = []SignatureScheme{ECDSAWithP256AndSHA256} }},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			rpkSetHook(t, &testingOnlyRPKModifyClientHello, tc.mod)
++			ck := rpkNewKey(t)
++			var cn atomic.Int32
++			res := rpkRun(t, rpkTestConfig(ck, rpkExpect(sk.Public().(ed25519.PublicKey), &cn)), rpkTestConfig(sk, rpkExpect(nil, &sn)))
++			if res.serverErr == nil || res.clientErr == nil {
++				t.Fatalf("handshake succeeded: client %v, server %v", res.clientErr, res.serverErr)
++			}
++			if cn.Load() != 0 {
++				t.Error("client saw a server key")
++			}
++		})
++	}
++	if sn.Load() != 0 {
++		t.Errorf("server Verify called %d times", sn.Load())
++	}
++}
++
++func TestRPKServerNotConfirming(t *testing.T) {
++	for _, tc := range []struct {
++		name string
++		mod  func(*encryptedExtensionsMsg)
++		want string
++	}{
++		{"no server_certificate_type", func(ee *encryptedExtensionsMsg) { ee.hasServerCertType = false }, "did not select raw public keys"},
++		{"no client_certificate_type", func(ee *encryptedExtensionsMsg) { ee.hasClientCertType = false }, "did not select raw public keys"},
++		{"neither", func(ee *encryptedExtensionsMsg) { ee.hasServerCertType, ee.hasClientCertType = false, false }, "did not select raw public keys"},
++		{"server X.509", func(ee *encryptedExtensionsMsg) { ee.serverCertType = certificateTypeX509 }, "not offered"},
++		{"client X.509", func(ee *encryptedExtensionsMsg) { ee.clientCertType = certificateTypeX509 }, "not offered"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			rpkSetHook(t, &testingOnlyRPKModifyEncryptedExtensions, tc.mod)
++			ck, sk := rpkNewKey(t), rpkNewKey(t)
++			var cn, sn atomic.Int32
++			res := rpkRun(t, rpkTestConfig(ck, rpkExpect(sk.Public().(ed25519.PublicKey), &cn)),
++				rpkTestConfig(sk, rpkExpect(ck.Public().(ed25519.PublicKey), &sn)))
++			rpkWantErr(t, "client", res.clientErr, tc.want)
++			if res.serverErr == nil || cn.Load() != 0 || sn.Load() != 0 {
++				t.Errorf("server error %v, Verify calls client %d server %d", res.serverErr, cn.Load(), sn.Load())
++			}
++			rpkAssertOnlyHelloAndAlert(t, res.clientWrote)
++		})
++	}
++}
++
++// TestRPKWrongPeer: the client's Verify rejects the server's key; the client
++// aborts with bad_certificate before sending its own key.
++func TestRPKWrongPeer(t *testing.T) {
++	ck, sk, other := rpkNewKey(t), rpkNewKey(t), rpkNewKey(t)
++	var cn, sn atomic.Int32
++	res := rpkRun(t, rpkTestConfig(ck, rpkExpect(other.Public().(ed25519.PublicKey), &cn)),
++		rpkTestConfig(sk, rpkExpect(ck.Public().(ed25519.PublicKey), &sn)))
++	rpkWantErr(t, "client", res.clientErr, "peer raw public key rejected: not the expected peer")
++	rpkWantErr(t, "server", res.serverErr, "remote error: tls: bad certificate")
++	if cn.Load() != 1 {
++		t.Errorf("client Verify calls %d, want 1", cn.Load())
++	}
++	if sn.Load() != 0 || res.server.PeerRawPublicKey != nil || res.client.PeerRawPublicKey != nil {
++		t.Errorf("server received the client's key: Verify calls %d, %x", sn.Load(), res.server.PeerRawPublicKey)
++	}
++	rpkAssertOnlyHelloAndAlert(t, res.clientWrote)
++	if bytes.Contains(res.clientWrote, ck.Public().(ed25519.PublicKey)) {
++		t.Error("the client's public key appears in its traffic")
++	}
++}
++
++func TestRPKALPNMismatch(t *testing.T) {
++	ck, sk := rpkNewKey(t), rpkNewKey(t)
++	var cn, sn atomic.Int32
++	sc := rpkTestConfig(sk, rpkExpect(ck.Public().(ed25519.PublicKey), &sn))
++	sc.NextProtos = []string{"other/1"}
++	res := rpkRun(t, rpkTestConfig(ck, rpkExpect(sk.Public().(ed25519.PublicKey), &cn)), sc)
++	rpkWantErr(t, "server", res.serverErr, "unsupported application protocols")
++	rpkWantErr(t, "client", res.clientErr, "no application protocol")
++	if cn.Load() != 0 || sn.Load() != 0 {
++		t.Errorf("Verify calls client %d server %d", cn.Load(), sn.Load())
++	}
++}
++
++// rpkCaptureClientHello returns the first TLS record a client with config
++// sends.
++func rpkCaptureClientHello(t *testing.T, config *Config) []byte {
++	t.Helper()
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++	got := make(chan []byte, 1)
++	go func() {
++		conn, err := ln.Accept()
++		if err != nil {
++			got <- nil
++			return
++		}
++		defer conn.Close()
++		conn.SetDeadline(time.Now().Add(10 * time.Second))
++		hdr := make([]byte, 5)
++		if _, err := io.ReadFull(conn, hdr); err != nil {
++			got <- nil
++			return
++		}
++		body := make([]byte, int(hdr[3])<<8|int(hdr[4]))
++		if _, err := io.ReadFull(conn, body); err != nil {
++			got <- nil
++			return
++		}
++		got <- append(hdr, body...)
++	}()
++	conn, err := net.Dial("tcp", ln.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	conn.SetDeadline(time.Now().Add(10 * time.Second))
++	c := Client(conn, config)
++	c.Handshake() // fails: the listener closes after the first record
++	c.Close()
++	rec := <-got
++	if rec == nil {
++		t.Fatal("no ClientHello record received")
++	}
++	return rec
++}
++
++// rpkReader is a minimal big-endian reader for parsing captured bytes
++// independently of the package's own parser.
++type rpkReader struct {
++	t *testing.T
++	b []byte
++}
++
++func (r *rpkReader) bytes(n int) []byte {
++	r.t.Helper()
++	if len(r.b) < n {
++		r.t.Fatalf("truncated: want %d bytes, have %d", n, len(r.b))
++	}
++	v := r.b[:n]
++	r.b = r.b[n:]
++	return v
++}
++func (r *rpkReader) u8() int  { return int(r.bytes(1)[0]) }
++func (r *rpkReader) u16() int { b := r.bytes(2); return int(b[0])<<8 | int(b[1]) }
++func (r *rpkReader) u24() int { b := r.bytes(3); return int(b[0])<<16 | int(b[1])<<8 | int(b[2]) }
++func (r *rpkReader) sub(n int) *rpkReader {
++	return &rpkReader{r.t, r.bytes(n)}
++}
++func (r *rpkReader) u16s() []int {
++	var v []int
++	for len(r.b) > 0 {
++		v = append(v, r.u16())
++	}
++	return v
++}
++func (r *rpkReader) done() {
++	r.t.Helper()
++	if len(r.b) != 0 {
++		r.t.Fatalf("%d trailing bytes: %x", len(r.b), r.b)
++	}
++}
++
++// rpkParseClientHelloExtensions parses a captured ClientHello record byte by
++// byte and returns its extensions in order.
++func rpkParseClientHelloExtensions(t *testing.T, rec []byte) (types []int, exts map[int][]byte, suites []int) {
++	t.Helper()
++	r := &rpkReader{t, rec}
++	if typ, vers := r.u8(), r.u16(); typ != 22 || (vers != 0x0301 && vers != 0x0303) {
++		t.Fatalf("record type %d version %x", typ, vers)
++	}
++	rr := r.sub(r.u16())
++	r.done()
++	if typ := rr.u8(); typ != 1 {
++		t.Fatalf("handshake type %d, want ClientHello", typ)
++	}
++	h := rr.sub(rr.u24())
++	rr.done()
++	if v := h.u16(); v != 0x0303 {
++		t.Errorf("legacy_version %x", v)
++	}
++	h.bytes(32)   // random
++	h.sub(h.u8()) // legacy_session_id
++	suites = h.sub(h.u16()).u16s()
++	if comp := h.sub(h.u8()); len(comp.b) != 1 || comp.b[0] != 0 {
++		t.Errorf("compression methods %x", comp.b)
++	}
++	e := h.sub(h.u16())
++	h.done()
++	exts = make(map[int][]byte)
++	for len(e.b) > 0 {
++		typ := e.u16()
++		body := e.bytes(e.u16())
++		if _, dup := exts[typ]; dup {
++			t.Errorf("extension %d twice", typ)
++		}
++		types = append(types, typ)
++		exts[typ] = body
++	}
++	return
++}
++
++func TestRPKClientHelloOnTheWire(t *testing.T) {
++	ck, sk := rpkNewKey(t), rpkNewKey(t)
++	var cn atomic.Int32
++	cc := rpkTestConfig(ck, rpkExpect(sk.Public().(ed25519.PublicKey), &cn))
++	cc.ServerName = "host.example"
++	rpkCheckClientHelloOnTheWire(t, rpkCaptureClientHello(t, cc))
++}
++
++// rpkCheckClientHelloOnTheWire checks a captured raw public key ClientHello
++// against Protocol.md §4.1 and the TLS-003/TLS-005 profile.
++func rpkCheckClientHelloOnTheWire(t *testing.T, rec []byte) {
++	t.Helper()
++	types, exts, suites := rpkParseClientHelloExtensions(t, rec)
++	for _, s := range suites {
++		if s>>8 != 0x13 {
++			t.Errorf("cipher suite %04x is not a TLS 1.3 suite", s)
++		}
++	}
++	body := func(typ int) *rpkReader {
++		b, ok := exts[typ]
++		if !ok {
++			t.Fatalf("extension %d missing (have %v)", typ, types)
++		}
++		return &rpkReader{t, b}
++	}
++	for _, absent := range []struct {
++		typ  int
++		name string
++	}{
++		{0, "server_name"}, {50, "signature_algorithms_cert"}, {41, "pre_shared_key"},
++		{45, "psk_key_exchange_modes"}, {42, "early_data"}, {5, "status_request"},
++		{18, "signed_certificate_timestamp"}, {35, "session_ticket"}, {0xfe0d, "encrypted_client_hello"},
++	} {
++		if _, ok := exts[absent.typ]; ok {
++			t.Errorf("ClientHello carries %s (%d)", absent.name, absent.typ)
++		}
++	}
++	if bytes.Contains(rec, []byte("host.example")) {
++		t.Error("ServerName appears in the ClientHello")
++	}
++
++	r := body(10) // supported_groups
++	if g := r.sub(r.u16()).u16s(); !slices.Equal(g, []int{0x001d}) {
++		t.Errorf("supported_groups %x, want [X25519]", g)
++	}
++	r.done()
++
++	r = body(51) // key_share
++	shares := r.sub(r.u16())
++	r.done()
++	if g := shares.u16(); g != 0x001d {
++		t.Errorf("key share group %x, want X25519", g)
++	}
++	if n := len(shares.bytes(shares.u16())); n != 32 {
++		t.Errorf("X25519 key share of %d bytes", n)
++	}
++	if len(shares.b) != 0 {
++		t.Errorf("more than one key share: %x", shares.b)
++	}
++
++	r = body(13) // signature_algorithms
++	if s := r.sub(r.u16()).u16s(); !slices.Equal(s, []int{0x0807}) {
++		t.Errorf("signature_algorithms %x, want [ed25519]", s)
++	}
++	r.done()
++
++	r = body(16) // ALPN
++	protos := r.sub(r.u16())
++	r.done()
++	if p := string(protos.bytes(protos.u8())); p != rpkALPN || len(protos.b) != 0 {
++		t.Errorf("ALPN %q + %x, want only %q", p, protos.b, rpkALPN)
++	}
++
++	r = body(43) // supported_versions
++	vs := r.sub(r.u8())
++	r.done()
++	if v := vs.u16s(); !slices.Equal(v, []int{0x0304}) {
++		t.Errorf("supported_versions %x, want [TLS 1.3]", v)
++	}
++
++	for _, typ := range []int{19, 20} {
++		r = body(typ)
++		if l := r.bytes(r.u8()); !bytes.Equal(l, []byte{2}) {
++			t.Errorf("extension %d lists %v, want [RawPublicKey]", typ, l)
++		}
++		r.done()
++	}
++}
++
++func TestRPKCloneConfig(t *testing.T) {
++	var n atomic.Int32
++	c := rpkTestConfig(rpkNewKey(t), rpkExpect(nil, &n))
++	c2 := c.Clone()
++	if c2.RawPublicKeys == nil || c2.RawPublicKeys == c.RawPublicKeys {
++		t.Fatal("Clone did not copy RawPublicKeys")
++	}
++	if !c2.RawPublicKeys.PrivateKey.(ed25519.PrivateKey).Equal(c.RawPublicKeys.PrivateKey) {
++		t.Error("Clone changed PrivateKey")
++	}
++	c2.RawPublicKeys.Verify(nil)
++	if n.Load() != 1 {
++		t.Error("Clone did not copy Verify")
++	}
++	c2.RawPublicKeys.Verify = nil
++	if c.RawPublicKeys.Verify == nil {
++		t.Error("changing the clone changed the original")
++	}
++	if (&Config{}).Clone().RawPublicKeys != nil {
++		t.Error("Clone invented a profile")
++	}
++}
++
++// TestRPKOffIsUpstream: without RawPublicKeys nothing of the profile shows.
++func TestRPKOffIsUpstream(t *testing.T) {
++	var offered atomic.Bool
++	rpkSetHook(t, &testingOnlyRPKModifyClientHello, func(m *clientHelloMsg) {
++		offered.Store(m.clientCertTypes != nil || m.serverCertTypes != nil)
++	})
++	serverState, clientState, err := testHandshake(t, testConfigClient.Clone(), testConfigServer.Clone())
++	if err != nil {
++		t.Fatal(err)
++	}
++	if offered.Load() || serverState.PeerRawPublicKey != nil || clientState.PeerRawPublicKey != nil {
++		t.Error("raw public key profile active without RawPublicKeys")
++	}
++}
++
++func TestRPKUnsolicitedCertTypeInEncryptedExtensions(t *testing.T) {
++	for _, mod := range []struct {
++		name string
++		f    func(*encryptedExtensionsMsg)
++	}{
++		{"server_certificate_type", func(ee *encryptedExtensionsMsg) { ee.hasServerCertType, ee.serverCertType = true, 0 }},
++		{"client_certificate_type", func(ee *encryptedExtensionsMsg) { ee.hasClientCertType, ee.clientCertType = true, 2 }},
++	} {
++		t.Run(mod.name, func(t *testing.T) {
++			rpkSetHook(t, &testingOnlyRPKModifyEncryptedExtensions, mod.f)
++			clientConfig := testConfigClient.Clone()
++			clientConfig.MinVersion = VersionTLS13
++			_, _, err := testHandshake(t, clientConfig, testConfigServer.Clone())
++			rpkWantErr(t, "handshake", err, "unsolicited certificate type")
++		})
++	}
++}
++
++// rpkSPKI returns the Ed25519 SubjectPublicKeyInfo of pub.
++func rpkSPKI(pub []byte) []byte { return append(slices.Clone(ed25519SPKIPrefix), pub...) }
++
++// TestRPKPeerCertificateForms feeds Certificate contents directly to the
++// peer key extraction.
++func TestRPKPeerCertificateForms(t *testing.T) {
++	pub := rpkNewKey(t).Public().(ed25519.PublicKey)
++	withParams := append([]byte{0x30, 0x2c, 0x30, 0x07, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x05, 0x00, 0x03, 0x21, 0x00}, pub...)
++	x25519 := append([]byte{0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x03, 0x21, 0x00}, pub...)
++	for _, tc := range []struct {
++		name string
++		msg  certificateMsgTLS13
++		ok   bool
++	}{
++		{"valid", certificateMsgTLS13{certificate: Certificate{Certificate: [][]byte{rpkSPKI(pub)}}}, true},
++		{"no entry", certificateMsgTLS13{}, false},
++		{"two entries", certificateMsgTLS13{certificate: Certificate{Certificate: [][]byte{rpkSPKI(pub), rpkSPKI(pub)}}}, false},
++		{"bare key", certificateMsgTLS13{certificate: Certificate{Certificate: [][]byte{pub}}}, false},
++		{"31-byte key", certificateMsgTLS13{certificate: Certificate{Certificate: [][]byte{
++			append([]byte{0x30, 0x29, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x20, 0x00}, pub[:31]...)}}}, false},
++		{"trailing byte", certificateMsgTLS13{certificate: Certificate{Certificate: [][]byte{append(rpkSPKI(pub), 0)}}}, false},
++		{"Ed25519 with NULL parameters", certificateMsgTLS13{certificate: Certificate{Certificate: [][]byte{withParams}}}, false},
++		{"X25519 key", certificateMsgTLS13{certificate: Certificate{Certificate: [][]byte{x25519}}}, false},
++		{"X.509 certificate", certificateMsgTLS13{certificate: Certificate{Certificate: testEd25519Cert.Certificate}}, false},
++		{"OCSP staple", certificateMsgTLS13{ocspStapling: true, certificate: Certificate{
++			Certificate: [][]byte{rpkSPKI(pub)}, OCSPStaple: []byte{1}}}, false},
++		{"SCT", certificateMsgTLS13{scts: true, certificate: Certificate{
++			Certificate: [][]byte{rpkSPKI(pub)}, SignedCertificateTimestamps: [][]byte{{1}}}}, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			var seen ed25519.PublicKey
++			config := rpkTestConfig(rpkNewKey(t), func(k ed25519.PublicKey) error {
++				seen = slices.Clone(k)
++				k[0] ^= 0xff // must not affect the handshake's copy
++				return nil
++			})
++			c := &Conn{conn: rpkDiscardConn{}, config: config}
++			got, err := c.rpkPeerKey(&tc.msg)
++			if (err == nil) != tc.ok {
++				t.Fatalf("rpkPeerKey error = %v, want ok %v", err, tc.ok)
++			}
++			if tc.ok && (!got.Equal(pub) || !seen.Equal(pub)) {
++				t.Errorf("key %x, Verify saw %x, want %x", got, seen, pub)
++			}
++			if !tc.ok && seen != nil {
++				t.Error("Verify called for a rejected certificate")
++			}
++		})
++	}
++
++	t.Run("Verify error", func(t *testing.T) {
++		c := &Conn{conn: rpkDiscardConn{}, config: rpkTestConfig(rpkNewKey(t), func(ed25519.PublicKey) error {
++			return errors.New("no")
++		})}
++		_, err := c.rpkPeerKey(&certificateMsgTLS13{certificate: Certificate{Certificate: [][]byte{rpkSPKI(pub)}}})
++		rpkWantErr(t, "rpkPeerKey", err, "peer raw public key rejected: no")
++	})
++}
+diff -ruN a/tls/tls_test.go b/tls/tls_test.go
+--- a/tls/tls_test.go
++++ b/tls/tls_test.go
+@@ -996,6 +996,8 @@
+ 			f.Set(reflect.ValueOf([]EncryptedClientHelloKey{
+ 				{Config: []byte{1}, PrivateKey: []byte{1}},
+ 			}))
++		case "RawPublicKeys": // ed3k TLS-003
++			f.Set(reflect.ValueOf(&RawPublicKeyConfig{PrivateKey: testEd25519Key}))
+ 		case "mutex", "autoSessionTicketKeys", "sessionTicketKeys":
+ 			continue // these are unexported fields that are handled separately
+ 		default:

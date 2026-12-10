@@ -1,0 +1,136 @@
+name: ed3k CI
+
+# Checks of the ed3k module (ed3k/, its own Go module mymule/ed3k): vet, tests,
+# tests with the race detector, every fuzz test for a while, the isolation
+# check of CONTRACT.md Rule 2 and, once the generator exists, the check that
+# third_party/gen is what tools/upstream-sync generates. The root workflows
+# (ci.yml, fuzz.yml) do not enter ed3k/: it is a nested module.
+#
+# Manual only while ed3k is a development branch (CONTRACT.md Rule 6); every
+# job must have passed before the branch is integrated.
+#
+# Actions are pinned to a commit (the version is in the comment), as in ci.yml.
+
+on:
+  workflow_dispatch:
+    inputs:
+      fuzztime:
+        description: "Time per fuzz test (e.g. 60s, 5m)"
+        default: "60s"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: ed3k
+
+jobs:
+  test:
+    name: Vet and test
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: ed3k/go.mod
+          cache-dependency-path: ed3k/go.sum
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -count=1 -timeout 15m ./...
+
+  race:
+    name: Test with the race detector
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: ed3k/go.mod
+          cache-dependency-path: ed3k/go.sum
+
+      - name: Test (-race)
+        env:
+          CGO_ENABLED: "1" # the race detector needs cgo; ed3k's own code stays pure Go
+        run: go test -race -count=1 -timeout 20m ./...
+
+  fuzz:
+    name: Fuzz
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: ed3k/go.mod
+          cache-dependency-path: ed3k/go.sum
+
+      - name: Run every fuzz test of the module
+        env:
+          FUZZTIME: ${{ inputs.fuzztime || '60s' }}
+        run: |
+          failed=0
+          # Every package of the module with fuzz tests, and the tests in it
+          # (go test -fuzz takes one target at a time).
+          for dir in $(grep -rl --include='*_test.go' '^func Fuzz' . | xargs -r -n1 dirname | sort -u); do
+            for name in $(grep -h -o '^func Fuzz[A-Za-z0-9_]*' "$dir"/*_test.go | sed 's/^func //' | sort -u); do
+              echo "::group::$dir $name ($FUZZTIME)"
+              if ! go test -run='^$' -fuzz="^${name}\$" -fuzztime="$FUZZTIME" "$dir"; then
+                echo "::error::$name in $dir failed"
+                failed=1
+              fi
+              echo "::endgroup::"
+            done
+          done
+          exit $failed
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: failure()
+        with:
+          name: ed3k-fuzz-failures
+          path: "ed3k/**/testdata/fuzz/**"
+          if-no-files-found: ignore
+
+  isolation:
+    name: Isolation and generated tree
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0 # check-isolation.sh compares go.mod/go.sum with master
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: ed3k/go.mod
+          cache-dependency-path: |
+            go.sum
+            ed3k/go.sum
+
+      - name: Isolation check (CONTRACT.md Rule 2)
+        working-directory: .
+        run: sh ed3k/scripts/check-isolation.sh origin/master
+
+      - name: Generated tree matches the generator
+        run: |
+          if [ -d tools/upstream-sync ]; then
+            go run ./tools/upstream-sync -check
+          else
+            echo "tools/upstream-sync does not exist yet; nothing to check"
+          fi

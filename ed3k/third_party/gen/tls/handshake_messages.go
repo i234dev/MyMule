@@ -98,6 +98,9 @@ type clientHelloMsg struct {
 	pskBinders                       [][]byte
 	quicTransportParameters          []byte
 	encryptedClientHello             []byte
+	// ed3k TLS-002: RFC 7250 offers, nil when the extension is absent.
+	clientCertTypes []uint8
+	serverCertTypes []uint8
 	// extensions are only populated on the server-side of a handshake
 	extensions []uint16
 }
@@ -249,6 +252,9 @@ func (m *clientHelloMsg) marshalMsg(echInner bool) ([]byte, error) {
 			})
 		}
 	}
+	// ed3k TLS-002: RFC 7250, Section 4.1.
+	marshalCertTypeList(&exts, extensionClientCertificateType, m.clientCertTypes)
+	marshalCertTypeList(&exts, extensionServerCertificateType, m.serverCertTypes)
 	if len(m.supportedVersions) > 0 {
 		// RFC 8446, Section 4.2.1
 		if echInner {
@@ -668,6 +674,17 @@ func (m *clientHelloMsg) unmarshal(data []byte) bool {
 			if !extData.ReadBytes(&m.encryptedClientHello, len(extData)) {
 				return false
 			}
+		case extensionClientCertificateType, extensionServerCertificateType:
+			// ed3k TLS-002: RFC 7250, Section 4.1.
+			types, ok := unmarshalCertTypeList(&extData)
+			if !ok {
+				return false
+			}
+			if extension == extensionClientCertificateType {
+				m.clientCertTypes = types
+			} else {
+				m.serverCertTypes = types
+			}
 		default:
 			// Ignore unknown extensions.
 			continue
@@ -715,6 +732,8 @@ func (m *clientHelloMsg) clone() *clientHelloMsg {
 		pskBinders:                       slices.Clone(m.pskBinders),
 		quicTransportParameters:          slices.Clone(m.quicTransportParameters),
 		encryptedClientHello:             slices.Clone(m.encryptedClientHello),
+		clientCertTypes:                  slices.Clone(m.clientCertTypes), // ed3k TLS-002
+		serverCertTypes:                  slices.Clone(m.serverCertTypes), // ed3k TLS-002
 	}
 }
 
@@ -985,6 +1004,8 @@ func (m *serverHelloMsg) unmarshal(data []byte) bool {
 				return false
 			}
 			m.serverNameAck = true
+		case extensionClientCertificateType, extensionServerCertificateType:
+			return false // ed3k TLS-002: TLS 1.3 forbids them here; never offered for TLS 1.2
 		default:
 			// Ignore unknown extensions.
 			continue
@@ -1008,6 +1029,11 @@ type encryptedExtensionsMsg struct {
 	earlyData               bool
 	echRetryConfigs         []byte
 	serverNameAck           bool
+	// ed3k TLS-002: RFC 7250 selected types, valid when has* is set.
+	hasClientCertType bool
+	clientCertType    uint8
+	hasServerCertType bool
+	serverCertType    uint8
 }
 
 func (m *encryptedExtensionsMsg) marshal() ([]byte, error) {
@@ -1046,6 +1072,17 @@ func (m *encryptedExtensionsMsg) marshal() ([]byte, error) {
 			if m.serverNameAck {
 				b.AddUint16(extensionServerName)
 				b.AddUint16(0) // empty extension_data
+			}
+			// ed3k TLS-002: RFC 7250, Section 4.2.
+			if m.hasClientCertType {
+				b.AddUint16(extensionClientCertificateType)
+				b.AddUint16(1)
+				b.AddUint8(m.clientCertType)
+			}
+			if m.hasServerCertType {
+				b.AddUint16(extensionServerCertificateType)
+				b.AddUint16(1)
+				b.AddUint8(m.serverCertType)
 			}
 		})
 	})
@@ -1107,6 +1144,17 @@ func (m *encryptedExtensionsMsg) unmarshal(data []byte) bool {
 				return false
 			}
 			m.serverNameAck = true
+		case extensionClientCertificateType:
+			// ed3k TLS-002: RFC 7250, Section 4.2.
+			if !extData.ReadUint8(&m.clientCertType) {
+				return false
+			}
+			m.hasClientCertType = true
+		case extensionServerCertificateType:
+			if !extData.ReadUint8(&m.serverCertType) {
+				return false
+			}
+			m.hasServerCertType = true
 		default:
 			// Ignore unknown extensions.
 			continue
@@ -1231,6 +1279,8 @@ func (m *newSessionTicketMsgTLS13) unmarshal(data []byte) bool {
 			if !extData.ReadUint32(&m.maxEarlyData) {
 				return false
 			}
+		case extensionClientCertificateType, extensionServerCertificateType:
+			return false // ed3k TLS-002: not allowed here (RFC 8446, Section 4.2)
 		default:
 			// Ignore unknown extensions.
 			continue
@@ -1375,6 +1425,8 @@ func (m *certificateRequestMsgTLS13) unmarshal(data []byte) bool {
 				}
 				m.certificateAuthorities = append(m.certificateAuthorities, ca)
 			}
+		case extensionClientCertificateType, extensionServerCertificateType:
+			return false // ed3k TLS-002: not allowed here (RFC 8446, Section 4.2)
 		default:
 			// Ignore unknown extensions.
 			continue
@@ -1557,6 +1609,9 @@ func unmarshalCertificate(s *cryptobyte.String, certificate *Certificate) bool {
 			if !extensions.ReadUint16(&extension) ||
 				!extensions.ReadUint16LengthPrefixed(&extData) {
 				return false
+			}
+			if extension == extensionClientCertificateType || extension == extensionServerCertificateType {
+				return false // ed3k TLS-002: not allowed here (RFC 8446, Section 4.2)
 			}
 			if len(certificate.Certificate) > 1 {
 				// This library only supports OCSP and SCT for leaf certificates.

@@ -175,6 +175,16 @@ func (c *Conn) readClientHello(ctx context.Context) (*clientHelloMsg, *echServer
 		}
 	}
 	c.ticketKeys = originalConfig.ticketKeys(configForClient)
+	if c.config.RawPublicKeys != nil { // ed3k TLS-003
+		if _, err := c.config.rpkCheckConfig(); err != nil {
+			c.sendAlert(alertInternalError)
+			return nil, nil, err
+		}
+		if ech != nil {
+			c.sendAlert(alertInternalError)
+			return nil, nil, errors.New("tls: RawPublicKeys cannot be combined with Encrypted Client Hello")
+		}
+	}
 
 	clientVersions := clientHello.supportedVersions
 	if clientHello.vers >= VersionTLS13 && len(clientVersions) == 0 {

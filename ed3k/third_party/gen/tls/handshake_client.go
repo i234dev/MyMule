@@ -43,7 +43,11 @@ type clientHandshakeState struct {
 
 func (c *Conn) makeClientHello() (*clientHelloMsg, map[CurveID]*keySharePrivateKeys, *echClientContext, error) {
 	config := c.config
-	if len(config.ServerName) == 0 && !config.InsecureSkipVerify {
+	if config.RawPublicKeys != nil { // ed3k TLS-003
+		if _, err := config.rpkCheckConfig(); err != nil {
+			return nil, nil, nil, err
+		}
+	} else if len(config.ServerName) == 0 && !config.InsecureSkipVerify {
 		return nil, nil, nil, errors.New("tls: either ServerName or InsecureSkipVerify must be specified in the tls.Config")
 	}
 
@@ -129,6 +133,9 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, map[CurveID]*keySharePrivateK
 	if maxVersion >= VersionTLS12 {
 		hello.supportedSignatureAlgorithms = supportedSignatureAlgorithms(minVersion, maxVersion)
 		hello.supportedSignatureAlgorithmsCert = supportedSignatureAlgorithmsCert(minVersion, maxVersion)
+	}
+	if config.RawPublicKeys != nil {
+		hello.rpkClientHello() // ed3k TLS-003
 	}
 
 	var keyShareKeys map[CurveID]*keySharePrivateKeys
@@ -267,6 +274,9 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
 	if err != nil {
 		return err
 	}
+	if testingOnlyRPKModifyClientHello != nil {
+		testingOnlyRPKModifyClientHello(hello) // ed3k TLS-003 tests
+	}
 	if session != nil {
 		defer func() {
 			// If we got a handshake failure when resuming a session, throw away
@@ -385,7 +395,9 @@ var fips140ems = godebug.New("fips140ems")
 
 func (c *Conn) loadSession(hello *clientHelloMsg) (
 	session *SessionState, earlySecret *tls13.EarlySecret, binderKey []byte, err error) {
-	if c.config.SessionTicketsDisabled || c.config.ClientSessionCache == nil {
+	// ed3k TLS-005: no resumption with raw public keys, so no PSK, no
+	// psk_key_exchange_modes and no early_data are offered.
+	if c.config.SessionTicketsDisabled || c.config.ClientSessionCache == nil || c.config.RawPublicKeys != nil {
 		return nil, nil, nil, nil
 	}
 

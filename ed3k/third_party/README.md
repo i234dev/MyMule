@@ -49,6 +49,19 @@ function bodies are copied from Go 1.27.5 (same license as `gen/tls`, copy in
 (`internal/itls/shim`, MIT, commit in `UPSTREAM.lock`), which was read as a
 reference; no go-iroh or quic-go-ton code was copied.
 
+Raw public keys (patches TLS-002..005): written for ed3k, under the license
+of the file patched (new files: same license as `gen/tls`). The design was
+read, not copied, from quic-go-ton `tls/rpk.go` and its `// RPK` hooks
+(commit f2ad8f9, MIT) and, secondarily, go-iroh
+`internal/itls/tls/rawkey.go` (MIT, commit in `UPSTREAM.lock`). Known
+defects of both are avoided: no `client_certificate_type` in a
+CertificateRequest, no X.509 fallback, `Verify` mandatory, a client without a
+CertificateRequest aborts, and the server ignores PSK offers in RPK mode. The
+strict Ed25519 checks of TLS-004 repeat `ed3k/identity`'s; the test
+`identity/tlsfork_crosscheck_test.go` compares the two (it reaches the
+fork's unexported functions with `go:linkname`; the fork imports nothing of
+ed3k).
+
 ## Import map extensions
 
 The generator applies CONTRACT.md's map to every generated tree. Beyond the
@@ -124,7 +137,9 @@ GNU `patch`.
 4. Test-only exclusions go in `patches/tls/009x-*.patch` (or `tlsDropped` in
    `tools/upstream-sync/copy.go` for whole files) and in `EXCLUSIONS.md`.
 
-Current tls series: `0001-std-aead` (TLS-001), `0006-quic-exports` (TLS-006),
+Current tls series: `0001-std-aead` (TLS-001), `0002-rfc7250-messages`
+(TLS-002), `0003-rpk-profile` (TLS-003), `0004-strict-ed25519` (TLS-004),
+`0005-rpk-no-resumption` (TLS-005), `0006-quic-exports` (TLS-006),
 `0007-quic-test-exports` (TLS-007, `QUICNextTrafficSecret` for quic-go's
 TestHKDF only), `0090-test-exclusions`, `0091-test-certificates-gofmt`.
 

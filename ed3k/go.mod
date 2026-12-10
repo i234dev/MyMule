@@ -4,9 +4,16 @@ go 1.27.5
 
 require (
 	filippo.io/edwards25519 v1.2.0
-	golang.org/x/crypto v0.52.1-0.20260526024921-9beb694f9766
-	golang.org/x/sys v0.45.0
+	github.com/quic-go/go-ossfuzz-seeds v0.1.0
+	github.com/stretchr/testify v1.12.1
+	go.uber.org/mock v0.5.2
+	golang.org/x/crypto v0.54.0
+	golang.org/x/net v0.56.0
+	golang.org/x/sys v0.47.0
 	lukechampine.com/blake3 v1.5.3
 )
 
-require github.com/klauspost/cpuid/v2 v2.0.9 // indirect
+require (
+	github.com/klauspost/cpuid/v2 v2.0.9 // indirect
+	go.yaml.in/yaml/v3 v3.0.5 // indirect
+)

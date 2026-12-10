@@ -215,3 +215,31 @@ func TestSigner(t *testing.T) {
 		t.Errorf("signature does not verify after the earlier clears: %v", err)
 	}
 }
+
+// TestZeroNodeKey: the zero NodeKey (and a nil *NodeKey) fails cleanly
+// instead of panicking, and Save writes nothing.
+func TestZeroNodeKey(t *testing.T) {
+	for name, k := range map[string]*NodeKey{"zero value": new(NodeKey), "nil pointer": nil} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "z")
+			if err := k.Save(path); err == nil {
+				t.Errorf("Save succeeded")
+			}
+			if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("Save left a file behind: %v", err)
+			}
+			if k.Public() != nil || k.NodeID() != [NodeIDSize]byte{} {
+				t.Errorf("Public/NodeID of the zero key: %x %x", k.Public(), k.NodeID())
+			}
+			if _, err := k.Signer().Sign(nil, []byte("m"), crypto.Hash(0)); err == nil {
+				t.Errorf("Signer().Sign succeeded")
+			}
+			if k.Signer().Public() != nil {
+				t.Errorf("Signer().Public() is not nil")
+			}
+		})
+	}
+	if s := fmt.Sprint(NodeKey{}); s != "ed3k node key (none)" {
+		t.Errorf("zero NodeKey prints %q", s)
+	}
+}

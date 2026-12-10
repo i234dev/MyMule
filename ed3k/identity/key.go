@@ -145,7 +145,11 @@ func parseNodeKeyPEM(data []byte) (*NodeKey, error) {
 // Save writes the key to path in the format described on NodeKey, with mode
 // 0600. It never overwrites: if path exists, Save fails and leaves it alone.
 func (k *NodeKey) Save(path string) error {
-	der, err := x509.MarshalPKCS8PrivateKey(k.secret().priv)
+	sec := k.secret()
+	if sec == nil {
+		return errNoKey
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(sec.priv)
 	if err != nil {
 		return fmt.Errorf("ed3k identity: encoding node key: %w", err)
 	}

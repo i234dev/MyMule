@@ -395,7 +395,9 @@ var fips140ems = godebug.New("fips140ems")
 
 func (c *Conn) loadSession(hello *clientHelloMsg) (
 	session *SessionState, earlySecret *tls13.EarlySecret, binderKey []byte, err error) {
-	if c.config.SessionTicketsDisabled || c.config.ClientSessionCache == nil {
+	// ed3k TLS-005: no resumption with raw public keys, so no PSK, no
+	// psk_key_exchange_modes and no early_data are offered.
+	if c.config.SessionTicketsDisabled || c.config.ClientSessionCache == nil || c.config.RawPublicKeys != nil {
 		return nil, nil, nil, nil
 	}
 

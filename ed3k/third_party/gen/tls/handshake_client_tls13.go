@@ -843,7 +843,7 @@ func (hs *clientHandshakeStateTLS13) sendClientFinished() error {
 
 	c.setWriteTrafficSecret(hs.suite, QUICEncryptionLevelApplication, hs.trafficSecret)
 
-	if !c.config.SessionTicketsDisabled && c.config.ClientSessionCache != nil {
+	if !c.config.SessionTicketsDisabled && c.config.ClientSessionCache != nil && c.config.RawPublicKeys == nil {
 		c.resumptionSecret = hs.masterSecret.ResumptionMasterSecret(hs.transcript)
 	}
 
@@ -860,7 +860,8 @@ func (c *Conn) handleNewSessionTicket(msg *newSessionTicketMsgTLS13) error {
 		return errors.New("tls: received new session ticket from a client")
 	}
 
-	if c.config.SessionTicketsDisabled || c.config.ClientSessionCache == nil {
+	// ed3k TLS-005: tickets are ignored, never stored, with raw public keys.
+	if c.config.SessionTicketsDisabled || c.config.ClientSessionCache == nil || c.config.RawPublicKeys != nil {
 		return nil
 	}
 

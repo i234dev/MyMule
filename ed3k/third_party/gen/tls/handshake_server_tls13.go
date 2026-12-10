@@ -294,7 +294,9 @@ func (hs *serverHandshakeStateTLS13) processClientHello() error {
 func (hs *serverHandshakeStateTLS13) checkForResumption() error {
 	c := hs.c
 
-	if c.config.SessionTicketsDisabled {
+	// ed3k TLS-005: with raw public keys the PSK offer is ignored before
+	// anything of it is read (full handshake, 0-RTT refused).
+	if c.config.SessionTicketsDisabled || c.config.RawPublicKeys != nil {
 		return nil
 	}
 
@@ -967,7 +969,7 @@ func (hs *serverHandshakeStateTLS13) sendServerFinished() error {
 }
 
 func (hs *serverHandshakeStateTLS13) shouldSendSessionTickets() bool {
-	if hs.c.config.SessionTicketsDisabled {
+	if hs.c.config.SessionTicketsDisabled || hs.c.config.RawPublicKeys != nil { // ed3k TLS-005
 		return false
 	}
 

@@ -52,11 +52,16 @@ func HExtended(out []byte, ctx string, data ...[]byte) {
 // the network MUST first check it with ValidatePublicKey, and MUST NOT treat
 // the result as an authenticated identity before the TLS handshake proved
 // possession of the key (see the package documentation).
-func NodeID(pub ed25519.PublicKey) [NodeIDSize]byte {
-	h := H(CtxNodeID, pub)
+//
+// A key that is not 32 bytes long gives an error wrapping ErrKeyLength.
+func NodeID(pub ed25519.PublicKey) ([NodeIDSize]byte, error) {
 	var id [NodeIDSize]byte
+	if len(pub) != ed25519.PublicKeySize {
+		return id, ErrKeyLength
+	}
+	h := H(CtxNodeID, pub)
 	copy(id[:], h[:NodeIDSize])
-	return id
+	return id, nil
 }
 
 // ObfID returns §4.3's obf_id: the first 12 bytes of a node ID (of the node

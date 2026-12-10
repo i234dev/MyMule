@@ -45,28 +45,47 @@ func sigError(part string, reason error) error {
 // This is ed25519-dalek's verify_strict plus the check that A's encoding is
 // canonical, as §10.7 requires. It is the only signature check ed3k may use,
 // including for the TLS CertificateVerify of a raw public key.
+//
+// pub and sig are copied when VerifyStrict starts, and every check and the
+// equation use those copies, so a caller changing its buffers meanwhile
+// cannot make the equation run on bytes that were not checked. msg is read
+// once, by the equation.
 func VerifyStrict(pub, msg, sig []byte) error {
 	if len(sig) != ed25519.SignatureSize {
 		return sigError("signature", ErrSignatureLength)
 	}
-	if _, err := new(edwards25519.Scalar).SetCanonicalBytes(sig[32:]); err != nil {
+	var s [ed25519.SignatureSize]byte
+	copy(s[:], sig)
+	var a [ed25519.PublicKeySize]byte
+	pubLenOK := len(pub) == ed25519.PublicKeySize
+	if pubLenOK {
+		copy(a[:], pub)
+	}
+
+	if _, err := new(edwards25519.Scalar).SetCanonicalBytes(s[32:]); err != nil {
 		return sigError("S", ErrSNotReduced)
 	}
-	if _, err := decodeStrict(sig[:32]); err != nil {
-		if errors.Is(err, ErrKeyLength) { // unreachable: sig[:32] is 32 bytes
-			return sigError("R", ErrSignatureLength)
-		}
+	if _, err := decodeStrict(s[:32]); err != nil {
 		return sigError("R", err)
 	}
-	if _, err := decodeStrict(pub); err != nil {
+	if !pubLenOK {
+		return sigError("public key", ErrKeyLength)
+	}
+	if _, err := decodeStrict(a[:]); err != nil {
 		return sigError("public key", err)
 	}
-	// Steps 1-4 passed: pub is exactly 32 bytes (ed25519.Verify would panic
-	// otherwise) and every encoding is strict. crypto/ed25519 checks the
-	// equation without the cofactor; it re-checks S < L and compares the
-	// recomputed R with sig[:32] byte for byte.
-	if !ed25519.Verify(ed25519.PublicKey(pub), msg, sig) {
+	if testHookVerifyAfterChecks != nil {
+		testHookVerifyAfterChecks()
+	}
+	// Steps 1-4 passed on a and s: every encoding is strict. crypto/ed25519
+	// checks the equation without the cofactor; it re-checks S < L and
+	// compares the recomputed R with s[:32] byte for byte.
+	if !ed25519.Verify(a[:], msg, s[:]) {
 		return sigError("equation", ErrEquation)
 	}
 	return nil
 }
+
+// testHookVerifyAfterChecks, if set (by tests only), runs between VerifyStrict's
+// strict checks and the equation.
+var testHookVerifyAfterChecks func()

@@ -44,8 +44,10 @@ jobs:
           FUZZTIME: ${{ inputs.fuzztime || (github.event_name == 'schedule' && '3m') || '30s' }}
         run: |
           failed=0
-          # Every package with fuzz tests, and the tests in it.
-          for dir in $(grep -rl --include='*_test.go' '^func Fuzz' . | xargs -n1 dirname | sort -u); do
+          # Every package with fuzz tests, and the tests in it. ./ed3k/ is a
+          # nested module (mymule/ed3k) that go test cannot reach from here;
+          # its fuzz tests run in ed3k-ci.yml.
+          for dir in $(grep -rl --include='*_test.go' '^func Fuzz' . | grep -v '^\(\./\)\?ed3k/' | xargs -n1 dirname | sort -u); do
             for name in $(grep -h -o '^func Fuzz[A-Za-z0-9_]*' "$dir"/*_test.go | sed 's/^func //' | sort -u); do
               echo "::group::$dir $name ($FUZZTIME)"
               if ! go test -run='^$' -fuzz="^${name}\$" -fuzztime="$FUZZTIME" "$dir"; then

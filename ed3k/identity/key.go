@@ -13,11 +13,18 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"runtime"
 )
 
 // pemType is the PEM block type of a saved node key.
 const pemType = "PRIVATE KEY"
+
+// ErrKeyFileEmpty is wrapped by LoadNodeKey's error for an empty key file. Save
+// never leaves one (see Save), but an interrupted non-atomic writer can; it
+// holds no key, and Save refuses to overwrite it, so the caller has to remove
+// it before saving a new key.
+var ErrKeyFileEmpty = errors.New("ed3k identity: node key file is empty")
 
 // maxKeyFileSize bounds what LoadNodeKey reads; a PKCS#8 Ed25519 PEM is
 // about 120 bytes.
@@ -134,6 +141,9 @@ func LoadNodeKey(path string) (*NodeKey, error) {
 	if len(data) > maxKeyFileSize {
 		return nil, fmt.Errorf("ed3k identity: %s is too large for a node key", path)
 	}
+	if len(data) == 0 {
+		return nil, fmt.Errorf("ed3k identity: %s: %w", path, ErrKeyFileEmpty)
+	}
 	return parseNodeKeyPEM(data)
 }
 
@@ -170,9 +180,33 @@ func parseNodeKeyPEM(data []byte) (*NodeKey, error) {
 	return NodeKeyFromSeed(priv.Seed())
 }
 
+// saveTempPrefix starts the name of Save's temporary file, in the directory of
+// the key file: "." + base name of the key file + saveTempPrefix + random.
+const saveTempPrefix = ".tmp-"
+
+// testHookSaveBeforeLink, if set (by tests only), runs after the temporary
+// file is written and synced and before it is linked to path; an error makes
+// Save stop there, as an interrupted Save would.
+var testHookSaveBeforeLink func(tmp string) error
+
 // Save writes the key to path in the format described on NodeKey, with mode
-// 0600. It never overwrites: if path exists, Save fails and leaves it alone.
-func (k *NodeKey) Save(path string) error {
+// 0600. It never overwrites: if path exists (whatever it is, a dangling
+// symbolic link included), Save fails with an error wrapping fs.ErrExist and
+// leaves it alone.
+//
+// Save is crash-safe: path either does not exist or holds the complete key.
+// The key is written to a new temporary file in the same directory (created
+// with O_EXCL, mode 0600), synced, then hard-linked to path (os.Link, which
+// fails if path exists), after which the temporary name is removed and the
+// directory is synced. The file system must support hard links.
+//
+// Leftovers of an interrupted Save are only temporary files named
+// "." + base(path) + ".tmp-" + random digits; they never block a later Save
+// or LoadNodeKey and may be deleted. A key file that is empty (as an older,
+// non-atomic writer could leave) is never overwritten: LoadNodeKey reports it
+// with ErrKeyFileEmpty, and the caller decides whether to remove it and
+// create a new key.
+func (k *NodeKey) Save(path string) (err error) {
 	sec := k.secret()
 	if sec == nil {
 		return errNoKey
@@ -185,19 +219,57 @@ func (k *NodeKey) Save(path string) error {
 	data := pem.EncodeToMemory(&pem.Block{Type: pemType, Bytes: der})
 	defer clear(data)
 
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if _, err := os.Lstat(path); err == nil {
+		return fmt.Errorf("ed3k identity: %s: %w", path, fs.ErrExist)
+	}
+	dir, base := filepath.Split(path)
+	if dir == "" {
+		dir = "."
+	}
+	// os.CreateTemp opens with O_RDWR|O_CREATE|O_EXCL and mode 0600.
+	f, err := os.CreateTemp(dir, "."+base+saveTempPrefix+"*")
 	if err != nil {
 		return fmt.Errorf("ed3k identity: %w", err)
 	}
+	tmp := f.Name()
+	defer os.Remove(tmp) // after the link, only the temporary name goes away
 	if _, err = f.Write(data); err == nil {
 		err = f.Sync()
 	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
+	if err == nil && testHookSaveBeforeLink != nil {
+		err = testHookSaveBeforeLink(tmp)
+	}
 	if err != nil {
-		os.Remove(path)
 		return fmt.Errorf("ed3k identity: writing node key: %w", err)
+	}
+	if err := os.Link(tmp, path); err != nil {
+		return fmt.Errorf("ed3k identity: %w", err)
+	}
+	if err := os.Remove(tmp); err != nil {
+		return fmt.Errorf("ed3k identity: removing temporary file: %w", err)
+	}
+	return syncDir(dir)
+}
+
+// syncDir makes the new directory entry durable. Windows cannot sync a
+// directory (NTFS journals the metadata), so it is skipped there.
+func syncDir(dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("ed3k identity: syncing directory: %w", err)
+	}
+	err = d.Sync()
+	if cerr := d.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return fmt.Errorf("ed3k identity: syncing directory: %w", err)
 	}
 	return nil
 }

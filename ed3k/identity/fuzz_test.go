@@ -81,6 +81,9 @@ func FuzzVerifyStrict(f *testing.F) {
 	} {
 		f.Add(unhex(f, c[0]), signed, unhex(f, c[1]))
 	}
+	// Mixed-order key: accepted (k ≡ 0 mod 8) and rejected (ErrEquation).
+	f.Add(unhex(f, vecMixedPub), []byte(vecMixedMsgOK), unhex(f, vecMixedSigOK))
+	f.Add(unhex(f, vecMixedPub), []byte(vecMixedMsgBad), unhex(f, vecMixedSigBad))
 	f.Add([]byte{}, []byte{}, []byte{})
 	f.Fuzz(func(t *testing.T, pub, msg, sig []byte) {
 		err := VerifyStrict(pub, msg, sig)

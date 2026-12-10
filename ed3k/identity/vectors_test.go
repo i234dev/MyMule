@@ -286,3 +286,93 @@ func TestRejectedSignatureVectors(t *testing.T) {
 		})
 	}
 }
+
+// Mixed-order key vectors. vecMixedPub = A + T8, A the sample key (vecPub1)
+// and T8 the excerpt's order-8 point; it is not of small order, so
+// ValidatePublicKey accepts it. Both signatures were made with the sample
+// seed's scalar a and RFC 8032's deterministic nonce, with k = SHA-512(R ‖
+// vecMixedPub ‖ M) mod L and S = r + k·a. The verifier sees R + [k]A' =
+// [S]B + [k]T8, so the cofactorless equation holds iff k ≡ 0 (mod 8), while a
+// cofactored verifier ([8][S]B = [8]R + [8][k]A') would accept both.
+const (
+	vecT8         = "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"
+	vecMixedPub   = "9158312a9a8d6e3b34c891d6d61444f8b8211c5117ebad15bdb0bd68b07e0245"
+	vecMixedMsgOK = "ed3k mixed-order vector 8" // k ≡ 0 (mod 8): accepted
+	vecMixedSigOK = "8858563118c4405fa58f9910163e7fc39dbfb3e90e89f394cb982bdd58a413d8" +
+		"a849dc6f8a219729c1ef75dd72276b76ff4816713f29d096f87960281a745905"
+	vecMixedMsgBad = "ed3k mixed-order vector 0" // k ≡ 2 (mod 8): rejected
+	vecMixedSigBad = "d13671ca1990447cbddc68134319cc8a7275b984707f27f8420a9f1e6a743e1e" +
+		"6c2b676f9eac163888f963afa6f0903111af5c5533572227dcf67c8c0a43000c"
+)
+
+// kMod8 returns SHA-512(R ‖ A ‖ M) mod L, mod 8.
+func kMod8(t *testing.T, pub, msg, sig []byte) byte {
+	h := sha512.New()
+	h.Write(sig[:32])
+	h.Write(pub)
+	h.Write(msg)
+	k, err := new(edwards25519.Scalar).SetUniformBytes(h.Sum(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k.Bytes()[0] & 7
+}
+
+// cofactoredEquationHolds reports whether [8][S]B = [8]R + [8][k]A.
+func cofactoredEquationHolds(t *testing.T, pub, msg, sig []byte) bool {
+	R, _ := new(edwards25519.Point).SetBytes(sig[:32])
+	A, _ := new(edwards25519.Point).SetBytes(pub)
+	S, err := new(edwards25519.Scalar).SetCanonicalBytes(sig[32:])
+	if R == nil || A == nil || err != nil {
+		t.Fatal("vector does not decode")
+	}
+	h := sha512.New()
+	h.Write(sig[:32])
+	h.Write(pub)
+	h.Write(msg)
+	k, _ := new(edwards25519.Scalar).SetUniformBytes(h.Sum(nil))
+	lhs := new(edwards25519.Point).ScalarBaseMult(S)
+	rhs := new(edwards25519.Point).Add(R, new(edwards25519.Point).ScalarMult(k, A))
+	return new(edwards25519.Point).MultByCofactor(lhs).Equal(new(edwards25519.Point).MultByCofactor(rhs)) == 1
+}
+
+// TestMixedOrderKeySignatures pins the cofactorless equation of §10.7 with a
+// mixed-order public key: one signature (k ≡ 0 mod 8) is accepted, the other
+// is rejected with ErrEquation although a cofactored verifier accepts it.
+func TestMixedOrderKeySignatures(t *testing.T) {
+	A, _ := new(edwards25519.Point).SetBytes(unhex(t, vecPub1))
+	T8, _ := new(edwards25519.Point).SetBytes(unhex(t, vecT8))
+	if got := hex.EncodeToString(new(edwards25519.Point).Add(A, T8).Bytes()); got != vecMixedPub {
+		t.Fatalf("A + T8 = %s, want %s", got, vecMixedPub)
+	}
+	pub := unhex(t, vecMixedPub)
+	if err := ValidatePublicKey(pub); err != nil {
+		t.Fatalf("mixed-order key rejected: %v", err)
+	}
+	for _, c := range []struct {
+		msg, sig string
+		kMod8    byte
+		want     error
+	}{
+		{vecMixedMsgOK, vecMixedSigOK, 0, nil},
+		{vecMixedMsgBad, vecMixedSigBad, 2, ErrEquation},
+	} {
+		msg, sig := []byte(c.msg), unhex(t, c.sig)
+		if m := kMod8(t, pub, msg, sig); m != c.kMod8 {
+			t.Fatalf("%q: k mod 8 = %d, want %d", c.msg, m, c.kMod8)
+		}
+		if !cofactoredEquationHolds(t, pub, msg, sig) {
+			t.Fatalf("%q: vector broken, cofactored equation does not hold", c.msg)
+		}
+		err := VerifyStrict(pub, msg, sig)
+		if c.want == nil && err != nil {
+			t.Errorf("%q: VerifyStrict = %v, want accepted", c.msg, err)
+		}
+		if c.want != nil && (!errors.Is(err, c.want) || !errors.Is(err, ErrInvalidSignature)) {
+			t.Errorf("%q: VerifyStrict = %v, want %v", c.msg, err, c.want)
+		}
+		if got := ed25519.Verify(pub, msg, sig); got != (c.want == nil) {
+			t.Errorf("%q: crypto/ed25519.Verify = %v", c.msg, got)
+		}
+	}
+}

@@ -1,0 +1,50 @@
+ed3k QUIC-090 (test only): TestHKDF uses the tls fork's exports.
+
+Upstream file: internal/handshake/hkdf_test.go (quic-go v0.66.0).
+
+Why: the test pulls crypto/tls.cipherSuitesTLS13 and
+crypto/tls.(*cipherSuiteTLS13).nextTrafficSecret with go:linkname. In
+gen/quic those would refer to the standard library, not to the fork in
+gen/tls that this copy uses, and the test binary does not link (it has no
+crypto/tls). The two linknames become calls to tls.QUICCipherSuitesTLS13
+(TLS-006) and tls.QUICNextTrafficSecret (TLS-007). Everything else is as
+upstream: the suites are still read through upstream's mirror struct
+(cipherSuiteTLS13 cast with unsafe.Pointer), and TestHKDF and the two
+benchmarks are unchanged.
+
+Behaviour impact: test only.
+
+diff -ruN a/quic/internal/handshake/hkdf_test.go b/quic/internal/handshake/hkdf_test.go
+--- a/quic/internal/handshake/hkdf_test.go
++++ b/quic/internal/handshake/hkdf_test.go
+@@ -20,12 +20,11 @@
+ 	Hash   crypto.Hash
+ }
+ 
+-//go:linkname cipherSuitesTLS13 crypto/tls.cipherSuitesTLS13
+-var cipherSuitesTLS13 []unsafe.Pointer
+-
++// ed3k QUIC-090: the tls fork's table (TLS-006) instead of go:linkname to
++// crypto/tls.cipherSuitesTLS13.
+ func cipherSuiteTLS13ByID(id uint16) *cipherSuiteTLS13 {
+-	for _, v := range cipherSuitesTLS13 {
+-		cs := (*cipherSuiteTLS13)(v)
++	for _, v := range *tls.QUICCipherSuitesTLS13() {
++		cs := (*cipherSuiteTLS13)(unsafe.Pointer(v))
+ 		if cs.ID == id {
+ 			return cs
+ 		}
+@@ -33,8 +32,11 @@
+ 	return nil
+ }
+ 
+-//go:linkname nextTrafficSecret crypto/tls.(*cipherSuiteTLS13).nextTrafficSecret
+-func nextTrafficSecret(cs *cipherSuiteTLS13, trafficSecret []byte) []byte
++// ed3k QUIC-090: the tls fork's export (TLS-007) instead of go:linkname to
++// crypto/tls.(*cipherSuiteTLS13).nextTrafficSecret.
++func nextTrafficSecret(cs *cipherSuiteTLS13, trafficSecret []byte) []byte {
++	return tls.QUICNextTrafficSecret(cs.ID, trafficSecret)
++}
+ 
+ func TestHKDF(t *testing.T) {
+ 	for _, id := range tls13CipherSuites {

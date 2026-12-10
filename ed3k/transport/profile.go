@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"mymule/ed3k/identity"
@@ -120,7 +121,7 @@ func checkPeerKey(isClient bool, pub ed25519.PublicKey, expected *[identity.Node
 // The transport uses it for QUIC; the interop peer uses it over TCP.
 func ServerTLSConfig(key *identity.NodeKey) *tls.Config {
 	c := baseTLSConfig()
-	applyRPK(c, key, false, func(pub ed25519.PublicKey) error {
+	applyRPK(c, key, func(pub ed25519.PublicKey) error {
 		return checkPeerKey(false, pub, nil)
 	})
 	return c
@@ -130,9 +131,20 @@ func ServerTLSConfig(key *identity.NodeKey) *tls.Config {
 // the server to have node ID expected (§4.1): a different key aborts the
 // handshake with bad_certificate before our key is sent.
 func ClientTLSConfig(key *identity.NodeKey, expected [identity.NodeIDSize]byte) *tls.Config {
+	return clientTLSConfig(key, expected, nil)
+}
+
+// clientTLSConfig is ClientTLSConfig; wrongPeer, if not nil, is set when the
+// server's key was refused for its node ID. The TLS fork reports a Verify
+// failure as text only, so this is how Dial tells ErrWrongPeer apart.
+func clientTLSConfig(key *identity.NodeKey, expected [identity.NodeIDSize]byte, wrongPeer *atomic.Bool) *tls.Config {
 	c := baseTLSConfig()
-	applyRPK(c, key, true, func(pub ed25519.PublicKey) error {
-		return checkPeerKey(true, pub, &expected)
+	applyRPK(c, key, func(pub ed25519.PublicKey) error {
+		err := checkPeerKey(true, pub, &expected)
+		if errors.Is(err, ErrWrongPeer) && wrongPeer != nil {
+			wrongPeer.Store(true)
+		}
+		return err
 	})
 	return c
 }

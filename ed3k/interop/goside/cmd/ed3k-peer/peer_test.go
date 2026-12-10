@@ -110,10 +110,10 @@ func TestPositive(t *testing.T) {
 				if r.PeerPub != x.pub || r.PeerNodeID != x.node {
 					t.Errorf("%s: peer %s / %s", x.name, r.PeerPub, r.PeerNodeID)
 				}
-				if r.CertTypeServer == "x509" {
-					t.Skipf("%s: transport still uses the X.509 stand-in for RFC 7250 (report: ok=%v %q)", x.name, r.OK, r.Error)
+				if len(r.Inferred) != 2 {
+					t.Errorf("%s: inferred %v, want both cert types", x.name, r.Inferred)
 				}
-				if !r.OK || x.r.status != 0 || r.CertTypeServer != "rpk" || r.CertTypeClient != "rpk" {
+				if !r.OK || r.Error != "" || x.r.status != 0 || r.CertTypeServer != "rpk" || r.CertTypeClient != "rpk" {
 					t.Errorf("%s: status %d, report %+v", x.name, x.r.status, r)
 				}
 			}

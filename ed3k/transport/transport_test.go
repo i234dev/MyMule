@@ -7,6 +7,8 @@ import (
 	"errors"
 	"io"
 	"net"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -28,6 +30,12 @@ func checkProfile(t *testing.T, c *Conn) {
 	}
 	if cs.NegotiatedProtocol != ALPN {
 		t.Errorf("ALPN %q", cs.NegotiatedProtocol)
+	}
+	if len(cs.PeerCertificates) != 0 || cs.PeerRawPublicKey == nil {
+		t.Errorf("peer authenticated by %d certificates, raw key %x", len(cs.PeerCertificates), cs.PeerRawPublicKey)
+	}
+	if st, ct, _ := CertTypes(cs); st != "rpk" || ct != "rpk" {
+		t.Errorf("cert types %q/%q", st, ct)
 	}
 	if cs.DidResume {
 		t.Error("handshake resumed a session")
@@ -169,34 +177,87 @@ func TestWrongPeer(t *testing.T) {
 	}
 }
 
-// TestClientWithoutKey: a client presenting no key fails inside TLS
-// (certificate_required); the server never hands the connection out. A TLS
-// 1.3 client completes its side of the handshake before the server judges
-// its Certificate, so the client may see either a failed dial or a
-// connection closed right away with the alert.
-func TestClientWithoutKey(t *testing.T) {
+// TestClientWithoutRPK: a client that does not use the raw public key
+// profile (an ordinary TLS 1.3 client: X.509 certificate types only, and no
+// key of its own) is refused by the server inside TLS with
+// unsupported_certificate, and the server never hands the connection out.
+// (An RPK client sending an empty Certificate is answered with
+// certificate_required: the fork's TestRPKClientWithoutKey covers it; its
+// hook is not exported, so it is not reachable from here.)
+func TestClientWithoutRPK(t *testing.T) {
 	srv := newNode(t, Config{})
 	cli := newNode(t, Config{})
 	conf := baseTLSConfig()
-	applyNoKeyClient(conf)
-	c, err := cli.tr.dialTLS(ctxT(t, 10*time.Second), srv.addr(), conf)
-	if err == nil {
-		select {
-		case <-c.Context().Done():
-			err = context.Cause(c.Context())
-		case <-time.After(5 * time.Second):
-			t.Fatal("connection without a client key stayed open")
-		}
-	}
-	if code := transportErrorCode(err); code != cryptoCertificateRequired {
-		t.Errorf("client error %v (code %#x), want certificate_required", err, code)
+	conf.InsecureSkipVerify = true // never reached: the server refuses first
+	_, err := cli.tr.dialTLS(ctxT(t, 10*time.Second), srv.addr(), conf)
+	if code := transportErrorCode(err); code != cryptoUnsupportedCertificate {
+		t.Errorf("client error %v (code %#x), want unsupported_certificate", err, code)
 	}
 	rerr := expectRejected(t, srv)
-	t.Logf("server: %v", rerr)
-	if code := transportErrorCode(rerr); code != cryptoCertificateRequired {
-		t.Errorf("server error code %#x, want certificate_required", code)
+	if code := transportErrorCode(rerr); code != cryptoUnsupportedCertificate {
+		t.Errorf("server error %v (code %#x), want unsupported_certificate", rerr, code)
 	}
 	expectNoAccept(t, srv, 500*time.Millisecond)
+}
+
+// TestClientHelloProfile: the ClientHello of a dialler, as parsed by the
+// server on receipt: no server_name although the dialled IP is known, only
+// X25519, only Ed25519, only TLS 1.3, only ed3k/1, raw public keys in both
+// directions, and no pre_shared_key, psk_key_exchange_modes, early_data,
+// session_ticket or signature_algorithms_cert.
+func TestClientHelloProfile(t *testing.T) {
+	var (
+		mu    sync.Mutex
+		hello *tls.ClientHelloInfo
+	)
+	setHooks(t, nil, func(isClient bool, c *tls.Config) {
+		if !isClient {
+			c.GetConfigForClient = func(h *tls.ClientHelloInfo) (*tls.Config, error) {
+				mu.Lock()
+				hello = h
+				mu.Unlock()
+				return nil, nil
+			}
+		}
+	}, nil)
+	srv := newNode(t, Config{})
+	cli := newNode(t, Config{})
+	dialAccept(t, cli.tr, srv)
+	mu.Lock()
+	h := hello
+	mu.Unlock()
+	if h == nil {
+		t.Fatal("no ClientHello seen")
+	}
+	if h.ServerName != "" {
+		t.Errorf("server_name %q", h.ServerName)
+	}
+	if !slices.Equal(h.SupportedCurves, []tls.CurveID{tls.X25519}) {
+		t.Errorf("groups %v", h.SupportedCurves)
+	}
+	if !slices.Equal(h.SignatureSchemes, []tls.SignatureScheme{tls.Ed25519}) {
+		t.Errorf("signature schemes %v", h.SignatureSchemes)
+	}
+	if !slices.Equal(h.SupportedVersions, []uint16{tls.VersionTLS13}) {
+		t.Errorf("versions %x", h.SupportedVersions)
+	}
+	if !slices.Equal(h.SupportedProtos, []string{ALPN}) {
+		t.Errorf("ALPN %q", h.SupportedProtos)
+	}
+	for _, e := range []struct {
+		typ     uint16
+		name    string
+		present bool
+	}{
+		{0, "server_name", false}, {41, "pre_shared_key", false}, {45, "psk_key_exchange_modes", false},
+		{42, "early_data", false}, {35, "session_ticket", false}, {50, "signature_algorithms_cert", false},
+		{19, "client_certificate_type", true}, {20, "server_certificate_type", true},
+		{57, "quic_transport_parameters", true},
+	} {
+		if slices.Contains(h.Extensions, e.typ) != e.present {
+			t.Errorf("extension %s (%d): present=%v, want %v", e.name, e.typ, !e.present, e.present)
+		}
+	}
 }
 
 // TestALPNMismatch: a client offering only another ALPN is refused with
@@ -343,35 +404,36 @@ func (r *recordingCache) Put(_ string, cs *tls.ClientSessionState) {
 	}
 }
 
-// TestNoTicketNo0RTT: the server issues no session ticket (a client with a
-// session cache stores nothing), nothing resumes, 0-RTT is not used. The
-// control run, with tickets allowed on the server, shows the cache would
-// catch a ticket.
+// TestNoTicketNo0RTT: no session ticket reaches a client that would store
+// one (its cache stays empty), nothing resumes, 0-RTT is not used. The
+// second run also turns tickets on in the server's tls.Config: the fork's
+// RPK mode (TLS-005) still issues none, so no ticket depends on our
+// SessionTicketsDisabled alone. (No positive control is possible here: the
+// fork never issues a ticket in RPK mode; its rpk_resumption_test covers the
+// mechanism.)
 func TestNoTicketNo0RTT(t *testing.T) {
-	for _, control := range []bool{false, true} {
+	if !baseTLSConfig().SessionTicketsDisabled || baseTLSConfig().ClientSessionCache != nil {
+		t.Fatal("profile allows tickets or a session cache")
+	}
+	for _, serverTickets := range []bool{false, true} {
 		cache := &recordingCache{}
 		setHooks(t, nil, func(isClient bool, c *tls.Config) {
 			if isClient {
-				// a client that would store a ticket if one came
 				c.ClientSessionCache = cache
 				c.SessionTicketsDisabled = false
-			} else if control {
+			} else if serverTickets {
 				c.SessionTicketsDisabled = false
 			}
 		}, nil)
 		srv := newNode(t, Config{})
 		cli := newNode(t, Config{})
 		c, s := dialAccept(t, cli.tr, srv)
-		// The ticket would travel with HANDSHAKE_DONE, before the echo.
+		// A ticket would travel with HANDSHAKE_DONE, before the echoes.
 		roundTrip(t, c, s)
 		roundTrip(t, c, s)
 		checkProfile(t, c)
-		got := cache.puts.Load()
-		if control && got == 0 {
-			t.Fatal("control: a ticket-issuing server stored nothing; the check is blind")
-		}
-		if !control && got != 0 {
-			t.Fatalf("server issued %d session ticket(s)", got)
+		if got := cache.puts.Load(); got != 0 {
+			t.Fatalf("server (tickets on: %v) issued %d session ticket(s)", serverTickets, got)
 		}
 	}
 }

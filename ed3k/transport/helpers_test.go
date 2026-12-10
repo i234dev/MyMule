@@ -171,9 +171,10 @@ func transportErrorCode(err error) int64 {
 
 // TLS alerts as QUIC CRYPTO_ERROR codes (RFC 9001 §4.8: 0x100 + alert).
 const (
-	cryptoBadCertificate      = 0x100 + 42
-	cryptoCertificateRequired = 0x100 + 116
-	cryptoNoApplicationProto  = 0x100 + 120
+	cryptoBadCertificate         = 0x100 + 42
+	cryptoCertificateRequired    = 0x100 + 116
+	cryptoUnsupportedCertificate = 0x100 + 43
+	cryptoNoApplicationProto     = 0x100 + 120
 )
 
 // expectRejected waits for one OnRejected call and returns its error.

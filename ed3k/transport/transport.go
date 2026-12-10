@@ -182,7 +182,12 @@ func (t *Transport) Dial(ctx context.Context, addr *net.UDPAddr, expected [ident
 	if err := checkDialAddr(addr); err != nil {
 		return nil, err
 	}
-	return t.dialTLS(ctx, addr, ClientTLSConfig(t.key, expected))
+	var wrongPeer atomic.Bool
+	c, err := t.dialTLS(ctx, addr, clientTLSConfig(t.key, expected, &wrongPeer))
+	if err != nil && wrongPeer.Load() {
+		return nil, fmt.Errorf("%w (%v): %v", ErrWrongPeer, addr, err)
+	}
+	return c, err
 }
 
 func checkDialAddr(addr *net.UDPAddr) error {
@@ -198,9 +203,6 @@ func checkDialAddr(addr *net.UDPAddr) error {
 func (t *Transport) dialTLS(ctx context.Context, addr *net.UDPAddr, tlsConf *tls.Config) (*Conn, error) {
 	qc, err := t.qt.Dial(ctx, addr, tlsConfigHook(true, tlsConf), quicConfigFor(true))
 	if err != nil {
-		if errors.Is(err, ErrWrongPeer) {
-			return nil, err
-		}
 		return nil, fmt.Errorf("ed3k transport: dial %v: %w", addr, err)
 	}
 	c, err := newConn(qc)

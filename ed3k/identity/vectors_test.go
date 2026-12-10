@@ -69,7 +69,7 @@ func TestNodeIDVectors(t *testing.T) {
 		if err := ValidateKeyForX25519(pub); err != nil {
 			t.Errorf("%s: ValidateKeyForX25519: %v", c.name, err)
 		}
-		id := NodeID(pub)
+		id := mustNodeID(t, pub)
 		if got := hex.EncodeToString(id[:]); got != c.id {
 			t.Errorf("%s: NodeID = %s, want %s", c.name, got, c.id)
 		}
@@ -84,7 +84,7 @@ func TestNodeIDVectors(t *testing.T) {
 			t.Errorf("%s: NodeKey.NodeID differs from NodeID", c.name)
 		}
 	}
-	id := NodeID(unhex(t, vecPub1))
+	id := mustNodeID(t, unhex(t, vecPub1))
 	obf := ObfID(id)
 	if got := hex.EncodeToString(obf[:]); got != vecObf1 {
 		t.Errorf("ObfID = %s, want %s", got, vecObf1)
@@ -98,7 +98,7 @@ func TestHVectors(t *testing.T) {
 	if got := hex.EncodeToString(netFull[:16]); got != vecNetID {
 		t.Errorf("net_id = %s, want %s", got, vecNetID)
 	}
-	id := NodeID(unhex(t, vecPub1))
+	id := mustNodeID(t, unhex(t, vecPub1))
 	obf := ObfID(id)
 	salt := unhex(t, vecSalt)
 	for _, c := range []struct {

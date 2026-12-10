@@ -71,6 +71,7 @@ func generateNodeKey(r io.Reader) (*NodeKey, error) {
 	for range 16 {
 		var seed [ed25519.SeedSize]byte
 		if _, err := io.ReadFull(r, seed[:]); err != nil {
+			clear(seed[:])
 			return nil, fmt.Errorf("ed3k identity: reading randomness: %w", err)
 		}
 		k, err := NodeKeyFromSeed(seed[:])
@@ -94,7 +95,12 @@ func NodeKeyFromSeed(seed []byte) (*NodeKey, error) {
 		clear(priv)
 		return nil, fmt.Errorf("ed3k identity: derived public key: %w", err)
 	}
-	sec := &nodeKeySecret{priv: priv, pub: pub, id: NodeID(pub)}
+	id, err := NodeID(pub)
+	if err != nil { // unreachable: pub has been validated
+		clear(priv)
+		return nil, err
+	}
+	sec := &nodeKeySecret{priv: priv, pub: pub, id: id}
 	return &NodeKey{ref: &sec}, nil
 }
 
@@ -177,7 +183,9 @@ func parseNodeKeyPEM(data []byte) (*NodeKey, error) {
 		return nil, errors.New("ed3k identity: node key is not an Ed25519 key")
 	}
 	defer clear(priv)
-	return NodeKeyFromSeed(priv.Seed())
+	seed := priv.Seed() // a copy
+	defer clear(seed)
+	return NodeKeyFromSeed(seed)
 }
 
 // saveTempPrefix starts the name of Save's temporary file, in the directory of

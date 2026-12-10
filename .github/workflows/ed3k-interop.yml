@@ -1,0 +1,150 @@
+name: ed3k interop
+
+# Interoperability of the ed3k transport (QUIC v1 / TLS 1.3 with RFC 7250 raw Ed25519 keys,
+# Protocol.md 4.1) against two independent implementations: OpenSSL libssl (TLS over TCP) and
+# quinn + rustls (QUIC). Manual only while ed3k is developed (ed3k/CONTRACT.md, Rule 6): all of
+# these checks must have passed before the branch is integrated. See ed3k/interop/README.md.
+#
+# Actions are pinned to a commit (the version is in the comment), as in ci.yml.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # The Go peer, built exactly like production code: CGO_ENABLED=0. Until the program exists
+  # this job fails on purpose and so does the whole run.
+  go-peer:
+    name: Build ed3k-peer (Go)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: ed3k/go.mod
+
+      - name: Build ed3k-peer
+        working-directory: ed3k
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          if [ ! -d interop/goside/cmd/ed3k-peer ]; then
+            echo "::error::ed3k-peer not built yet: ed3k/interop/goside/cmd/ed3k-peer does not exist"
+            exit 1
+          fi
+          mkdir -p ../bin
+          go build -trimpath -o ../bin/ed3k-peer ./interop/goside/cmd/ed3k-peer
+          go version -m ../bin/ed3k-peer | head -20
+          file ../bin/ed3k-peer || true
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ed3k-peer
+          path: bin/ed3k-peer
+          if-no-files-found: error
+
+  # The two independent peers, in containers pinned by digest (ed3k/interop/VERSIONS.md).
+  images:
+    name: Build ${{ matrix.peer }} peer
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        peer: [openssl, quinn]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Build image
+        run: docker build --pull=false -t ed3k-${{ matrix.peer }} ed3k/interop/${{ matrix.peer }}
+
+      # Rule 8: record what was actually used.
+      - name: Record versions
+        run: |
+          mkdir -p out
+          {
+            echo "peer: ${{ matrix.peer }}"
+            grep -h '^FROM' ed3k/interop/${{ matrix.peer }}/Dockerfile
+            docker image inspect ed3k-${{ matrix.peer }} --format 'image id: {{.Id}}'
+            if [ "${{ matrix.peer }}" = openssl ]; then
+              docker run --rm --entrypoint openssl ed3k-openssl version -a
+            else
+              grep -A1 -E '^name = "(quinn|quinn-proto|rustls|rustls-webpki|aws-lc-rs|aws-lc-sys|ed25519-dalek|blake3|tokio)"$' ed3k/interop/quinn/Cargo.lock
+            fi
+          } | tee out/versions-${{ matrix.peer }}.txt
+
+      - name: Save image
+        run: docker save ed3k-${{ matrix.peer }} | gzip > out/image-${{ matrix.peer }}.tar.gz
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: image-${{ matrix.peer }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 3
+
+  interop:
+    name: ${{ matrix.case }}
+    needs: [go-peer, images]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        case:
+          # positive: the handshake finishes AND negotiated types, identities, ALPN, group check out
+          - go-openssl
+          - openssl-go
+          - go-quinn
+          - quinn-go
+          # negative: the Go side (or the peer) must reject; see ed3k/interop/README.md
+          - go-openssl-wrongkey
+          - go-openssl-x509
+          - go-openssl-nokey
+          - go-quinn-wrongkey
+          - go-quinn-x509
+          - go-quinn-nokey
+          - openssl-go-wrongkey
+          - openssl-go-x509
+          - quinn-go-wrongkey
+          # observed only (open question, not asserted)
+          - go-openssl-extrasigalgs
+          - go-quinn-extrasigalgs
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ed3k-peer
+          path: bin
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: image-*
+          path: images
+          merge-multiple: true
+
+      - name: Load images
+        run: |
+          chmod +x bin/ed3k-peer
+          for f in images/image-*.tar.gz; do gunzip -c "$f" | docker load; done
+          docker images
+
+      - name: Run case
+        env:
+          GO_PEER: ${{ github.workspace }}/bin/ed3k-peer
+          W: ${{ github.workspace }}/interop-out/${{ matrix.case }}
+        run: ed3k/interop/run-case.sh "${{ matrix.case }}"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: report-${{ matrix.case }}
+          path: |
+            interop-out/${{ matrix.case }}/*.json
+            interop-out/${{ matrix.case }}/*.log
+          if-no-files-found: warn

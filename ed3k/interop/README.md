@@ -8,7 +8,7 @@ containers, never linked into Go code. Versions and image digests: `VERSIONS.md`
 |---|---|---|---|
 | OpenSSL | `openssl/rpkpeer.c` | libssl >= 3.5, TLS 1.3 over TCP | `tls-server`, `tls-client` |
 | quinn | `quinn/` | quinn 0.11 + rustls 0.23 (aws-lc-rs), QUIC v1 | `quic-server`, `quic-client` |
-| Go | `goside/cmd/ed3k-peer` (written by another agent, not in this directory yet) | the transport under test | all four |
+| Go | `goside/cmd/ed3k-peer` | `mymule/ed3k/transport` and its TLS profile (crypto/tls fork) | all four |
 
 Profile every peer applies: TLS 1.3 only; ALPN `ed3k/1`; no SNI; key exchange X25519 only;
 signature algorithm Ed25519 only (no `signature_algorithms_cert`); RFC 7250 raw public keys in

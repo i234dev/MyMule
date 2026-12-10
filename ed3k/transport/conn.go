@@ -1,0 +1,79 @@
+package transport
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"errors"
+	"net"
+
+	"mymule/ed3k/identity"
+	quic "mymule/ed3k/third_party/gen/quic"
+	tls "mymule/ed3k/third_party/gen/tls"
+)
+
+// Stream is an exchange (§4.1, T4): one bidirectional QUIC stream.
+type Stream = quic.Stream
+
+// Conn is an ed3k connection whose handshake completed: the peer's key and
+// node ID are authenticated (its CertificateVerify and Finished verified).
+type Conn struct {
+	qc  *quic.Conn
+	pub ed25519.PublicKey
+	id  [identity.NodeIDSize]byte
+}
+
+// newConn wraps a QUIC connection once its handshake completed; only then is
+// the peer key read (rule 9).
+func newConn(qc *quic.Conn) (*Conn, error) {
+	select {
+	case <-qc.HandshakeComplete():
+	default:
+		return nil, errHandshakeIncomplete
+	}
+	pub, id, err := PeerIdentity(qc.ConnectionState().TLS)
+	if err != nil {
+		return nil, err
+	}
+	return &Conn{qc: qc, pub: pub, id: id}, nil
+}
+
+var errHandshakeIncomplete = errors.New("ed3k transport: handshake not complete")
+
+// PeerKey returns a copy of the peer's authenticated Ed25519 public key.
+func (c *Conn) PeerKey() ed25519.PublicKey { return bytes.Clone(c.pub) }
+
+// PeerNodeID returns the peer's authenticated node ID (§6.1).
+func (c *Conn) PeerNodeID() [identity.NodeIDSize]byte { return c.id }
+
+// OpenStream opens an exchange, waiting while the peer's limit of open
+// exchanges is reached.
+func (c *Conn) OpenStream(ctx context.Context) (*Stream, error) {
+	return c.qc.OpenStreamSync(ctx)
+}
+
+// AcceptStream waits for the next exchange the peer opens.
+func (c *Conn) AcceptStream(ctx context.Context) (*Stream, error) {
+	return c.qc.AcceptStream(ctx)
+}
+
+// Close closes the connection with one of the §4.1 close codes.
+func (c *Conn) Close(code CloseCode, reason string) error {
+	return c.qc.CloseWithError(code, reason)
+}
+
+// Context is done when the connection is closed; context.Cause tells why
+// (a *quic.ApplicationError carries the peer's close code).
+func (c *Conn) Context() context.Context { return c.qc.Context() }
+
+// LocalAddr is our address on the connection.
+func (c *Conn) LocalAddr() net.Addr { return c.qc.LocalAddr() }
+
+// RemoteAddr is the peer's address.
+func (c *Conn) RemoteAddr() net.Addr { return c.qc.RemoteAddr() }
+
+// TLSState returns the TLS state of the completed handshake.
+func (c *Conn) TLSState() tls.ConnectionState { return c.qc.ConnectionState().TLS }
+
+// QUICVersion returns the negotiated QUIC version.
+func (c *Conn) QUICVersion() quic.Version { return c.qc.ConnectionState().Version }

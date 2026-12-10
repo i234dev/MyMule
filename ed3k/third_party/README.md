@@ -61,12 +61,33 @@ silently left behind.
 
 ## Non-generated dependencies
 
-`golang.org/x/crypto` (cryptobyte, chacha20poly1305) is required at
-`v0.52.1-0.20260526024921-9beb694f9766`, the version vendored by Go 1.27.5
-(`src/vendor/modules.txt`), so the copy uses the same code as the standard
-library. `golang.org/x/sys v0.45.0` (also Go 1.27.5's vendored version) backs
-`shim/cpu`. If later work (quic-go) raises these versions through MVS, record
-it here.
+Until the quic-go work, `golang.org/x/crypto` (cryptobyte, chacha20poly1305)
+was required at `v0.52.1-0.20260526024921-9beb694f9766` and
+`golang.org/x/sys` (backs `shim/cpu`) at `v0.45.0`, the versions vendored by
+Go 1.27.5 (`src/vendor/modules.txt`).
+
+Building and testing `gen/quic` needs the requirements of quic-go v0.66.0's
+go.mod, and MVS raises the x modules to the versions it asks for:
+`golang.org/x/crypto v0.54.0`, `golang.org/x/sys v0.47.0`, and adds
+`golang.org/x/net v0.56.0` (ipv4/ipv6, used by gen/quic). Accepted because
+the x/crypto packages gen/tls uses (cryptobyte, chacha20poly1305, and their
+internal chacha20, internal/poly1305, internal/alias) are byte-identical in
+v0.52.1-...9beb694f9766 and v0.54.0, x/sys/cpu differs only in `parse.go`
+(kernel release parsing), and the full gen/tls test suite passes on the new
+versions. The exact versions and h1 sums are in `UPSTREAM.lock` ("x").
+`golang.org/x/sync v0.22.0` (also in quic-go's go.mod) is not required:
+quic-go only uses it in `http3` and `integrationtests`, which are excluded,
+so `go mod tidy` drops it. `tools/upstream-watch` reads the x versions from
+`go.mod`.
+
+Test-only requirements of gen/quic, at quic-go v0.66.0's versions:
+`github.com/stretchr/testify v1.12.1`, `go.uber.org/mock v0.5.2`,
+`github.com/quic-go/go-ossfuzz-seeds v0.1.0` (fuzz seed corpora), and
+indirectly `go.yaml.in/yaml/v3 v3.0.5` (testify). They are not linked into
+non-test builds. testify's `assert` imports `net/http`, so quic-go test
+binaries (only those) also link the standard library's `crypto/tls`; the
+non-test build of `gen/quic` does not (`go list -deps`).
+`github.com/quic-go/qpack` is not required (used only by `http3`).
 
 ## Regenerating
 
@@ -104,4 +125,10 @@ GNU `patch`.
    `tools/upstream-sync/copy.go` for whole files) and in `EXCLUSIONS.md`.
 
 Current tls series: `0001-std-aead` (TLS-001), `0006-quic-exports` (TLS-006),
-`0090-test-exclusions`, `0091-test-certificates-gofmt`.
+`0007-quic-test-exports` (TLS-007, `QUICNextTrafficSecret` for quic-go's
+TestHKDF only), `0090-test-exclusions`, `0091-test-certificates-gofmt`.
+
+Current quic series: `0001-use-tls-exports` (QUIC-001),
+`0090-test-hkdf-tls-exports` (QUIC-090, test only),
+`0091-test-handshake-godebug` (QUIC-091, test only). Test-only quic patches
+are numbered `009x` and recorded in EXCLUSIONS.md.

@@ -1,0 +1,34 @@
+ed3k QUIC-091 (test only): internal/handshake tests run with GODEBUG
+tlsdemote256ecc=0, the default upstream's tests get.
+
+Upstream files: none changed; adds internal/handshake/godebug_ed3k_test.go
+(new test file with a //go:debug directive, honoured for the test binary).
+
+Why: GODEBUG defaults follow the main module's go line. Upstream quic-go
+v0.66.0 declares go 1.26.0, so its tests run with tlsdemote256ecc=0 (Go 1.26
+behaviour: X25519MLKEM768 and X25519 key shares). The ed3k module declares
+go 1.27.5, whose default (tlsdemote256ecc unset) makes a client with empty
+CurvePreferences send X25519MLKEM768 and P-384 shares instead
+(handshake_client.go, clientKeyShares). TestHelloRetryRequest
+(crypto_setup_test.go) configures a P-384-only server and expects a
+HelloRetryRequest, which then never happens, so the test fails although the
+fork behaves exactly like Go 1.27.5's crypto/tls (verified: the package
+passes with GODEBUG=tlsdemote256ecc=0 and without this file). The directive
+restores upstream's test environment for this package only.
+
+Behaviour impact: test only; production code is unchanged and keeps Go
+1.27.5's defaults.
+
+diff -ruN a/quic/internal/handshake/godebug_ed3k_test.go b/quic/internal/handshake/godebug_ed3k_test.go
+--- a/quic/internal/handshake/godebug_ed3k_test.go
++++ b/quic/internal/handshake/godebug_ed3k_test.go
+@@ -0,0 +1,9 @@
++// ed3k QUIC-091 (test only, not upstream): run this package's tests with the
++// GODEBUG default that upstream quic-go v0.66.0 gets from its go.mod
++// ("go 1.26.0"). ed3k's go.mod says go 1.27.5, whose default client key
++// shares (X25519MLKEM768 and P-384) make TestHelloRetryRequest's server
++// (P-384 only) accept without a HelloRetryRequest.
++
++//go:debug tlsdemote256ecc=0
++
++package handshake

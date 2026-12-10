@@ -3,17 +3,15 @@ package qtls
 import (
 	"fmt"
 	tls "mymule/ed3k/third_party/gen/tls"
-	"unsafe"
 )
 
-//go:linkname cipherSuitesTLS13 crypto/tls.cipherSuitesTLS13
-var cipherSuitesTLS13 []unsafe.Pointer
-
-//go:linkname defaultCipherSuitesTLS13 crypto/tls.defaultCipherSuitesTLS13
-var defaultCipherSuitesTLS13 []uint16
-
-//go:linkname defaultCipherSuitesTLS13NoAES crypto/tls.defaultCipherSuitesTLS13NoAES
-var defaultCipherSuitesTLS13NoAES []uint16
+// ed3k QUIC-001: pointers to the tls fork's tables (TLS-006) instead of
+// go:linkname to crypto/tls.
+var (
+	cipherSuitesTLS13             = tls.QUICCipherSuitesTLS13()
+	defaultCipherSuitesTLS13      = tls.QUICDefaultCipherSuitesTLS13()
+	defaultCipherSuitesTLS13NoAES = tls.QUICDefaultCipherSuitesTLS13NoAES()
+)
 
 var cipherSuitesModified bool
 
@@ -26,27 +24,27 @@ func SetCipherSuite(id uint16) (reset func()) {
 	}
 	cipherSuitesModified = true
 
-	origCipherSuitesTLS13 := append([]unsafe.Pointer{}, cipherSuitesTLS13...)
-	origDefaultCipherSuitesTLS13 := append([]uint16{}, defaultCipherSuitesTLS13...)
-	origDefaultCipherSuitesTLS13NoAES := append([]uint16{}, defaultCipherSuitesTLS13NoAES...)
+	origCipherSuitesTLS13 := append((*cipherSuitesTLS13)[:0:0], *cipherSuitesTLS13...)
+	origDefaultCipherSuitesTLS13 := append([]uint16{}, *defaultCipherSuitesTLS13...)
+	origDefaultCipherSuitesTLS13NoAES := append([]uint16{}, *defaultCipherSuitesTLS13NoAES...)
 	// The order is given by the order of the slice elements in cipherSuitesTLS13 in qtls.
 	switch id {
 	case tls.TLS_AES_128_GCM_SHA256:
-		cipherSuitesTLS13 = cipherSuitesTLS13[:1]
+		*cipherSuitesTLS13 = (*cipherSuitesTLS13)[:1]
 	case tls.TLS_CHACHA20_POLY1305_SHA256:
-		cipherSuitesTLS13 = cipherSuitesTLS13[1:2]
+		*cipherSuitesTLS13 = (*cipherSuitesTLS13)[1:2]
 	case tls.TLS_AES_256_GCM_SHA384:
-		cipherSuitesTLS13 = cipherSuitesTLS13[2:]
+		*cipherSuitesTLS13 = (*cipherSuitesTLS13)[2:]
 	default:
 		panic(fmt.Sprintf("unexpected cipher suite: %d", id))
 	}
-	defaultCipherSuitesTLS13 = []uint16{id}
-	defaultCipherSuitesTLS13NoAES = []uint16{id}
+	*defaultCipherSuitesTLS13 = []uint16{id}
+	*defaultCipherSuitesTLS13NoAES = []uint16{id}
 
 	return func() {
-		cipherSuitesTLS13 = origCipherSuitesTLS13
-		defaultCipherSuitesTLS13 = origDefaultCipherSuitesTLS13
-		defaultCipherSuitesTLS13NoAES = origDefaultCipherSuitesTLS13NoAES
+		*cipherSuitesTLS13 = origCipherSuitesTLS13
+		*defaultCipherSuitesTLS13 = origDefaultCipherSuitesTLS13
+		*defaultCipherSuitesTLS13NoAES = origDefaultCipherSuitesTLS13NoAES
 		cipherSuitesModified = false
 	}
 }

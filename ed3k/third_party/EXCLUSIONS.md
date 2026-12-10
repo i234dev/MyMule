@@ -36,6 +36,26 @@ crypto/tls tests (key schedule, PRF, recorded handshakes in `testdata/`).
 
 ## gen/quic
 
-Excluded directories come from `UPSTREAM.lock` (`excluded_dirs`); test
-exclusions for quic-go, if any, are added by the quic-go work (QUIC-001 and
-later) and must be recorded here.
+Excluded directories come from `UPSTREAM.lock` (`excluded_dirs`): `http3`,
+`interop`, `example`, `integrationtests`, `metrics` (not part of the QUIC
+transport ed3k uses; their tests go with them), plus `.github`,
+`.clusterfuzzlite`, `assets` (no Go packages). No test file of a copied
+package depends on an excluded directory, and no individual test of a copied
+package is excluded: every test of every copied package is compiled and run.
+
+### Test patches (`patches/quic/009x-*.patch`)
+
+| Patch | Test | Reason |
+|-------|------|--------|
+| `0090-test-hkdf-tls-exports.patch` | `TestHKDF`, `BenchmarkHKDFExpandLabel*` (internal/handshake/hkdf_test.go) | Not excluded, adapted: the test reaches crypto/tls's `cipherSuitesTLS13` and `(*cipherSuiteTLS13).nextTrafficSecret` with go:linkname, which would target the standard library rather than the fork (and does not link). It now calls the fork's `QUICCipherSuitesTLS13` (TLS-006) and `QUICNextTrafficSecret` (TLS-007); the rest of the test is upstream's. |
+| `0091-test-handshake-godebug.patch` | all of internal/handshake, in practice `TestHelloRetryRequest` (crypto_setup_test.go) | Not excluded, adapted: adds a test file with `//go:debug tlsdemote256ecc=0`, the GODEBUG default upstream's tests get from quic-go's `go 1.26.0` line. Under ed3k's `go 1.27.5` default, a client with empty CurvePreferences sends X25519MLKEM768 and P-384 key shares, so the P-384-only server of the test never sends the HelloRetryRequest it asserts. The package passes with `GODEBUG=tlsdemote256ecc=0` and without the patch, i.e. the fork matches Go 1.27.5; production code keeps Go 1.27.5's defaults. |
+
+### Not run here, by upstream's own conditions
+
+| Test / mode | Reason |
+|-------------|--------|
+| `TestForcingReceiveBufferSize`, `TestForcingSendBufferSize` (internal/udp/conn_linux_test.go) | Upstream skips them unless run as root (SO_RCVBUFFORCE/SO_SNDBUFFORCE need CAP_NET_ADMIN). Reported as SKIP locally; they run where the tests run as root. |
+| `internal/handshake/tls_config_go126_test.go` | Build tag `!go1.27`: upstream code for Go < 1.27, not compiled with the Go 1.27.5 toolchain (same as upstream on Go 1.27). |
+| Linux-only, Darwin-only, FreeBSD-only tests (`send_conn_linux_test.go`, `internal/udp/conn_linux_test.go`, `conn_darwin_test.go`, ...) | Upstream build tags. Locally only the linux/amd64 set runs; the other GOOS/GOARCH targets (windows, darwin, freebsd × amd64, arm64) are cross-compiled and vetted (`go vet` type-checks their test files) but not executed. To run in CI on those platforms. |
+| `-race` | No C compiler locally (race needs cgo). To run in CI (`go test -race ./third_party/gen/quic/...`). |
+| `mockgen.go` files (build tags `gomock \|\| generate`) | Upstream code generation directives (`go generate` with mockgen), not tests. The generated `mock_*_test.go` files are copied and used as upstream ships them. |

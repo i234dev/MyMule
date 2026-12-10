@@ -20,12 +20,11 @@ type cipherSuiteTLS13 struct {
 	Hash   crypto.Hash
 }
 
-//go:linkname cipherSuitesTLS13 crypto/tls.cipherSuitesTLS13
-var cipherSuitesTLS13 []unsafe.Pointer
-
+// ed3k QUIC-090: the tls fork's table (TLS-006) instead of go:linkname to
+// crypto/tls.cipherSuitesTLS13.
 func cipherSuiteTLS13ByID(id uint16) *cipherSuiteTLS13 {
-	for _, v := range cipherSuitesTLS13 {
-		cs := (*cipherSuiteTLS13)(v)
+	for _, v := range *tls.QUICCipherSuitesTLS13() {
+		cs := (*cipherSuiteTLS13)(unsafe.Pointer(v))
 		if cs.ID == id {
 			return cs
 		}
@@ -33,8 +32,11 @@ func cipherSuiteTLS13ByID(id uint16) *cipherSuiteTLS13 {
 	return nil
 }
 
-//go:linkname nextTrafficSecret crypto/tls.(*cipherSuiteTLS13).nextTrafficSecret
-func nextTrafficSecret(cs *cipherSuiteTLS13, trafficSecret []byte) []byte
+// ed3k QUIC-090: the tls fork's export (TLS-007) instead of go:linkname to
+// crypto/tls.(*cipherSuiteTLS13).nextTrafficSecret.
+func nextTrafficSecret(cs *cipherSuiteTLS13, trafficSecret []byte) []byte {
+	return tls.QUICNextTrafficSecret(cs.ID, trafficSecret)
+}
 
 func TestHKDF(t *testing.T) {
 	for _, id := range tls13CipherSuites {

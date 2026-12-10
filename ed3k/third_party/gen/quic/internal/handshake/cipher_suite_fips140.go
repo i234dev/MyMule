@@ -2,7 +2,7 @@ package handshake
 
 import (
 	"crypto/cipher"
-	_ "unsafe" // for go:linkname
+	tls "mymule/ed3k/third_party/gen/tls"
 )
 
 // Reaching into crypto/tls is a bit of a hack, but it's the only way to get the FIPS 140
@@ -13,8 +13,11 @@ import (
 // Once the standard library exposes the necessary constructors, we can use a shared code path
 // for both FIPS 140 and non-FIPS 140 modes.
 //
-//go:linkname cryptoTLSAEAD_AESGCMTLS13 crypto/tls.aeadAESGCMTLS13
-func cryptoTLSAEAD_AESGCMTLS13(key, nonceMask []byte) cipher.AEAD
+// ed3k QUIC-001: the tls fork's export (TLS-006) instead of go:linkname to
+// crypto/tls.aeadAESGCMTLS13.
+func cryptoTLSAEAD_AESGCMTLS13(key, nonceMask []byte) cipher.AEAD {
+	return tls.QUICAEADAESGCMTLS13(key, nonceMask)
+}
 
 func aeadAESGCMTLS13FIPS140(key, nonceMask []byte) cipher.AEAD {
 	return &tls13AESGCMAEADFIPS140{aead: cryptoTLSAEAD_AESGCMTLS13(key, nonceMask)}

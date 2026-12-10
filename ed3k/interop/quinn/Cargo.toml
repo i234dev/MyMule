@@ -1,0 +1,21 @@
+[package]
+name = "ed3k-quinn-peer"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Independent ed3k QUIC+RPK interoperability peer (quinn + rustls). Test tool, not part of MyMule."
+
+[[bin]]
+name = "quinnpeer"
+path = "src/main.rs"
+
+[dependencies]
+# rustls with raw public key (RFC 7250) support; aws-lc-rs provider (needs a C compiler: container only).
+rustls = { version = "=0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "time", "net"] }
+blake3 = { version = "1", default-features = false, features = ["pure"] }
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+
+[profile.release]
+opt-level = 2

@@ -1,0 +1,118 @@
+ed3k QUIC-001: use the tls fork's exports (TLS-006) instead of go:linkname.
+
+Upstream files: internal/qtls/cipher_suite.go,
+internal/handshake/cipher_suite_fips140.go (quic-go v0.66.0).
+
+Why: upstream quic-go reaches into crypto/tls with go:linkname
+(cipherSuitesTLS13, defaultCipherSuitesTLS13, defaultCipherSuitesTLS13NoAES,
+aeadAESGCMTLS13). In gen/quic those linknames would still bind to the
+standard library's crypto/tls, not to the fork in gen/tls that this copy
+uses: the binary would link both, and SetCipherSuite would restrict the
+wrong tables. This patch replaces them with the ordinary exports of TLS-006.
+
+Changes:
+- qtls: the three package variables become pointers to the fork's slices
+  (tls.QUICCipherSuitesTLS13, QUICDefaultCipherSuitesTLS13,
+  QUICDefaultCipherSuitesTLS13NoAES); SetCipherSuite reads and assigns
+  through them. Mutate/restore semantics unchanged: copy the three slices,
+  restrict them to the chosen suite, the reset function assigns the copies
+  back. The suite table is typed (*[]*cipherSuiteTLS13) instead of
+  []unsafe.Pointer, so "unsafe" is no longer imported.
+- handshake: cryptoTLSAEAD_AESGCMTLS13 becomes a function calling
+  tls.QUICAEADAESGCMTLS13 (only used when crypto/fips140.Enabled()).
+
+Behaviour impact: none beyond binding to the fork. No other quic-go change.
+
+diff -ruN a/quic/internal/handshake/cipher_suite_fips140.go b/quic/internal/handshake/cipher_suite_fips140.go
+--- a/quic/internal/handshake/cipher_suite_fips140.go
++++ b/quic/internal/handshake/cipher_suite_fips140.go
+@@ -2,7 +2,7 @@
+ 
+ import (
+ 	"crypto/cipher"
+-	_ "unsafe" // for go:linkname
++	tls "mymule/ed3k/third_party/gen/tls"
+ )
+ 
+ // Reaching into crypto/tls is a bit of a hack, but it's the only way to get the FIPS 140
+@@ -13,8 +13,11 @@
+ // Once the standard library exposes the necessary constructors, we can use a shared code path
+ // for both FIPS 140 and non-FIPS 140 modes.
+ //
+-//go:linkname cryptoTLSAEAD_AESGCMTLS13 crypto/tls.aeadAESGCMTLS13
+-func cryptoTLSAEAD_AESGCMTLS13(key, nonceMask []byte) cipher.AEAD
++// ed3k QUIC-001: the tls fork's export (TLS-006) instead of go:linkname to
++// crypto/tls.aeadAESGCMTLS13.
++func cryptoTLSAEAD_AESGCMTLS13(key, nonceMask []byte) cipher.AEAD {
++	return tls.QUICAEADAESGCMTLS13(key, nonceMask)
++}
+ 
+ func aeadAESGCMTLS13FIPS140(key, nonceMask []byte) cipher.AEAD {
+ 	return &tls13AESGCMAEADFIPS140{aead: cryptoTLSAEAD_AESGCMTLS13(key, nonceMask)}
+diff -ruN a/quic/internal/qtls/cipher_suite.go b/quic/internal/qtls/cipher_suite.go
+--- a/quic/internal/qtls/cipher_suite.go
++++ b/quic/internal/qtls/cipher_suite.go
+@@ -3,17 +3,15 @@
+ import (
+ 	"fmt"
+ 	tls "mymule/ed3k/third_party/gen/tls"
+-	"unsafe"
+ )
+ 
+-//go:linkname cipherSuitesTLS13 crypto/tls.cipherSuitesTLS13
+-var cipherSuitesTLS13 []unsafe.Pointer
+-
+-//go:linkname defaultCipherSuitesTLS13 crypto/tls.defaultCipherSuitesTLS13
+-var defaultCipherSuitesTLS13 []uint16
+-
+-//go:linkname defaultCipherSuitesTLS13NoAES crypto/tls.defaultCipherSuitesTLS13NoAES
+-var defaultCipherSuitesTLS13NoAES []uint16
++// ed3k QUIC-001: pointers to the tls fork's tables (TLS-006) instead of
++// go:linkname to crypto/tls.
++var (
++	cipherSuitesTLS13             = tls.QUICCipherSuitesTLS13()
++	defaultCipherSuitesTLS13      = tls.QUICDefaultCipherSuitesTLS13()
++	defaultCipherSuitesTLS13NoAES = tls.QUICDefaultCipherSuitesTLS13NoAES()
++)
+ 
+ var cipherSuitesModified bool
+ 
+@@ -26,27 +24,27 @@
+ 	}
+ 	cipherSuitesModified = true
+ 
+-	origCipherSuitesTLS13 := append([]unsafe.Pointer{}, cipherSuitesTLS13...)
+-	origDefaultCipherSuitesTLS13 := append([]uint16{}, defaultCipherSuitesTLS13...)
+-	origDefaultCipherSuitesTLS13NoAES := append([]uint16{}, defaultCipherSuitesTLS13NoAES...)
++	origCipherSuitesTLS13 := append((*cipherSuitesTLS13)[:0:0], *cipherSuitesTLS13...)
++	origDefaultCipherSuitesTLS13 := append([]uint16{}, *defaultCipherSuitesTLS13...)
++	origDefaultCipherSuitesTLS13NoAES := append([]uint16{}, *defaultCipherSuitesTLS13NoAES...)
+ 	// The order is given by the order of the slice elements in cipherSuitesTLS13 in qtls.
+ 	switch id {
+ 	case tls.TLS_AES_128_GCM_SHA256:
+-		cipherSuitesTLS13 = cipherSuitesTLS13[:1]
++		*cipherSuitesTLS13 = (*cipherSuitesTLS13)[:1]
+ 	case tls.TLS_CHACHA20_POLY1305_SHA256:
+-		cipherSuitesTLS13 = cipherSuitesTLS13[1:2]
++		*cipherSuitesTLS13 = (*cipherSuitesTLS13)[1:2]
+ 	case tls.TLS_AES_256_GCM_SHA384:
+-		cipherSuitesTLS13 = cipherSuitesTLS13[2:]
++		*cipherSuitesTLS13 = (*cipherSuitesTLS13)[2:]
+ 	default:
+ 		panic(fmt.Sprintf("unexpected cipher suite: %d", id))
+ 	}
+-	defaultCipherSuitesTLS13 = []uint16{id}
+-	defaultCipherSuitesTLS13NoAES = []uint16{id}
++	*defaultCipherSuitesTLS13 = []uint16{id}
++	*defaultCipherSuitesTLS13NoAES = []uint16{id}
+ 
+ 	return func() {
+-		cipherSuitesTLS13 = origCipherSuitesTLS13
+-		defaultCipherSuitesTLS13 = origDefaultCipherSuitesTLS13
+-		defaultCipherSuitesTLS13NoAES = origDefaultCipherSuitesTLS13NoAES
++		*cipherSuitesTLS13 = origCipherSuitesTLS13
++		*defaultCipherSuitesTLS13 = origDefaultCipherSuitesTLS13
++		*defaultCipherSuitesTLS13NoAES = origDefaultCipherSuitesTLS13NoAES
+ 		cipherSuitesModified = false
+ 	}
+ }

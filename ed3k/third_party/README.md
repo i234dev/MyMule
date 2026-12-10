@@ -127,3 +127,5 @@ GNU `patch`.
 Current tls series: `0001-std-aead` (TLS-001), `0006-quic-exports` (TLS-006),
 `0007-quic-test-exports` (TLS-007, `QUICNextTrafficSecret` for quic-go's
 TestHKDF only), `0090-test-exclusions`, `0091-test-certificates-gofmt`.
+
+Current quic series: `0001-use-tls-exports` (QUIC-001).

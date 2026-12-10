@@ -321,6 +321,12 @@ type ConnectionState struct {
 	// client side.
 	ECHAccepted bool
 
+	// PeerRawPublicKey is the peer's raw Ed25519 public key when
+	// Config.RawPublicKeys is set. It is set only after the peer's
+	// CertificateVerify and Finished messages have both been verified.
+	// (ed3k TLS-003: not part of upstream crypto/tls.)
+	PeerRawPublicKey ed25519.PublicKey
+
 	// HelloRetryRequest indicates whether we sent a HelloRetryRequest if we
 	// are a server, or if we received a HelloRetryRequest if we are a client.
 	HelloRetryRequest bool
@@ -915,6 +921,11 @@ type Config struct {
 	// clients, see the EncryptedClientHelloConfigList field.
 	EncryptedClientHelloKeys []EncryptedClientHelloKey
 
+	// RawPublicKeys, if not nil, switches client and server connections to
+	// ed3k's RFC 7250 raw public key profile. See RawPublicKeyConfig.
+	// (ed3k TLS-003: not part of upstream crypto/tls.)
+	RawPublicKeys *RawPublicKeyConfig
+
 	// mutex protects sessionTicketKeys and autoSessionTicketKeys.
 	mutex sync.RWMutex
 	// sessionTicketKeys contains zero or more ticket keys. If set, it means
@@ -1052,6 +1063,7 @@ func (c *Config) Clone() *Config {
 		EncryptedClientHelloConfigList:      c.EncryptedClientHelloConfigList,
 		EncryptedClientHelloRejectionVerify: c.EncryptedClientHelloRejectionVerify,
 		EncryptedClientHelloKeys:            c.EncryptedClientHelloKeys,
+		RawPublicKeys:                       c.RawPublicKeys.clone(), // ed3k TLS-003
 		sessionTicketKeys:                   c.sessionTicketKeys,
 		autoSessionTicketKeys:               c.autoSessionTicketKeys,
 	}
@@ -1301,6 +1313,9 @@ func (c *Config) supportsCurve(version uint16, x CurveID) bool {
 
 // curveEnabled checks the configured curves without applying tlskex.
 func (c *Config) curveEnabled(version uint16, x CurveID) bool {
+	if c != nil && c.RawPublicKeys != nil {
+		return x == X25519 // ed3k TLS-003: X25519 only (Protocol.md §4.1)
+	}
 	if c != nil && len(c.CurvePreferences) != 0 {
 		if !slices.Contains(c.CurvePreferences, x) {
 			return false

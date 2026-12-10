@@ -1,0 +1,590 @@
+ed3k TLS-002: RFC 7250 certificate type extensions (19, 20) in the messages.
+
+Upstream files: src/crypto/tls/handshake_messages.go,
+src/crypto/tls/handshake_client_tls13.go; adds src/crypto/tls/rpk_messages.go
+and src/crypto/tls/rpk_messages_test.go (new files).
+
+Why: ed3k (Protocol.md §4.1) authenticates both sides with RFC 7250 raw
+public keys. This patch only adds the wire format: client_certificate_type
+and server_certificate_type as a list in the ClientHello and as one selected
+type in EncryptedExtensions (marshal, unmarshal, clone). Malformed bodies,
+empty lists, a type listed twice and duplicate extensions are rejected. The
+two extensions are rejected in every other TLS 1.3 message (RFC 8446,
+Section 4.2): ServerHello/HelloRetryRequest, CertificateRequest,
+NewSessionTicket and Certificate entries; unmarshal fails, so the alert is
+decode_error. A client rejects a selection in EncryptedExtensions it did not
+offer (unsupported_extension) or a type it did not list (illegal_parameter).
+
+Behaviour impact: none for configurations that do not use raw public keys,
+except that a peer sending these extensions where TLS 1.3 forbids them (or
+unsolicited in EncryptedExtensions) is now rejected; upstream ignored them.
+Nothing offers or selects them until TLS-003.
+
+diff -ruN a/tls/handshake_client_tls13.go b/tls/handshake_client_tls13.go
+--- a/tls/handshake_client_tls13.go
++++ b/tls/handshake_client_tls13.go
+@@ -555,6 +555,11 @@
+ 		}
+ 	}
+ 
++	// ed3k TLS-002: RFC 7250 selections must have been offered.
++	if err := c.checkEncryptedExtensionsCertTypes(hs.hello, encryptedExtensions); err != nil {
++		return err
++	}
++
+ 	if !hs.hello.earlyData && encryptedExtensions.earlyData {
+ 		c.sendAlert(alertUnsupportedExtension)
+ 		return errors.New("tls: server sent an unexpected early_data extension")
+diff -ruN a/tls/handshake_messages.go b/tls/handshake_messages.go
+--- a/tls/handshake_messages.go
++++ b/tls/handshake_messages.go
+@@ -98,6 +98,9 @@
+ 	pskBinders                       [][]byte
+ 	quicTransportParameters          []byte
+ 	encryptedClientHello             []byte
++	// ed3k TLS-002: RFC 7250 offers, nil when the extension is absent.
++	clientCertTypes []uint8
++	serverCertTypes []uint8
+ 	// extensions are only populated on the server-side of a handshake
+ 	extensions []uint16
+ }
+@@ -249,6 +252,9 @@
+ 			})
+ 		}
+ 	}
++	// ed3k TLS-002: RFC 7250, Section 4.1.
++	marshalCertTypeList(&exts, extensionClientCertificateType, m.clientCertTypes)
++	marshalCertTypeList(&exts, extensionServerCertificateType, m.serverCertTypes)
+ 	if len(m.supportedVersions) > 0 {
+ 		// RFC 8446, Section 4.2.1
+ 		if echInner {
+@@ -668,6 +674,17 @@
+ 			if !extData.ReadBytes(&m.encryptedClientHello, len(extData)) {
+ 				return false
+ 			}
++		case extensionClientCertificateType, extensionServerCertificateType:
++			// ed3k TLS-002: RFC 7250, Section 4.1.
++			types, ok := unmarshalCertTypeList(&extData)
++			if !ok {
++				return false
++			}
++			if extension == extensionClientCertificateType {
++				m.clientCertTypes = types
++			} else {
++				m.serverCertTypes = types
++			}
+ 		default:
+ 			// Ignore unknown extensions.
+ 			continue
+@@ -715,6 +732,8 @@
+ 		pskBinders:                       slices.Clone(m.pskBinders),
+ 		quicTransportParameters:          slices.Clone(m.quicTransportParameters),
+ 		encryptedClientHello:             slices.Clone(m.encryptedClientHello),
++		clientCertTypes:                  slices.Clone(m.clientCertTypes), // ed3k TLS-002
++		serverCertTypes:                  slices.Clone(m.serverCertTypes), // ed3k TLS-002
+ 	}
+ }
+ 
+@@ -985,6 +1004,8 @@
+ 				return false
+ 			}
+ 			m.serverNameAck = true
++		case extensionClientCertificateType, extensionServerCertificateType:
++			return false // ed3k TLS-002: TLS 1.3 forbids them here; never offered for TLS 1.2
+ 		default:
+ 			// Ignore unknown extensions.
+ 			continue
+@@ -1008,6 +1029,11 @@
+ 	earlyData               bool
+ 	echRetryConfigs         []byte
+ 	serverNameAck           bool
++	// ed3k TLS-002: RFC 7250 selected types, valid when has* is set.
++	hasClientCertType bool
++	clientCertType    uint8
++	hasServerCertType bool
++	serverCertType    uint8
+ }
+ 
+ func (m *encryptedExtensionsMsg) marshal() ([]byte, error) {
+@@ -1047,6 +1073,17 @@
+ 				b.AddUint16(extensionServerName)
+ 				b.AddUint16(0) // empty extension_data
+ 			}
++			// ed3k TLS-002: RFC 7250, Section 4.2.
++			if m.hasClientCertType {
++				b.AddUint16(extensionClientCertificateType)
++				b.AddUint16(1)
++				b.AddUint8(m.clientCertType)
++			}
++			if m.hasServerCertType {
++				b.AddUint16(extensionServerCertificateType)
++				b.AddUint16(1)
++				b.AddUint8(m.serverCertType)
++			}
+ 		})
+ 	})
+ 
+@@ -1107,6 +1144,17 @@
+ 				return false
+ 			}
+ 			m.serverNameAck = true
++		case extensionClientCertificateType:
++			// ed3k TLS-002: RFC 7250, Section 4.2.
++			if !extData.ReadUint8(&m.clientCertType) {
++				return false
++			}
++			m.hasClientCertType = true
++		case extensionServerCertificateType:
++			if !extData.ReadUint8(&m.serverCertType) {
++				return false
++			}
++			m.hasServerCertType = true
+ 		default:
+ 			// Ignore unknown extensions.
+ 			continue
+@@ -1231,6 +1279,8 @@
+ 			if !extData.ReadUint32(&m.maxEarlyData) {
+ 				return false
+ 			}
++		case extensionClientCertificateType, extensionServerCertificateType:
++			return false // ed3k TLS-002: not allowed here (RFC 8446, Section 4.2)
+ 		default:
+ 			// Ignore unknown extensions.
+ 			continue
+@@ -1375,6 +1425,8 @@
+ 				}
+ 				m.certificateAuthorities = append(m.certificateAuthorities, ca)
+ 			}
++		case extensionClientCertificateType, extensionServerCertificateType:
++			return false // ed3k TLS-002: not allowed here (RFC 8446, Section 4.2)
+ 		default:
+ 			// Ignore unknown extensions.
+ 			continue
+@@ -1558,6 +1610,9 @@
+ 				!extensions.ReadUint16LengthPrefixed(&extData) {
+ 				return false
+ 			}
++			if extension == extensionClientCertificateType || extension == extensionServerCertificateType {
++				return false // ed3k TLS-002: not allowed here (RFC 8446, Section 4.2)
++			}
+ 			if len(certificate.Certificate) > 1 {
+ 				// This library only supports OCSP and SCT for leaf certificates.
+ 				continue
+diff -ruN a/tls/rpk_messages.go b/tls/rpk_messages.go
+--- a/tls/rpk_messages.go
++++ b/tls/rpk_messages.go
+@@ -0,0 +1,93 @@
++// Added by the ed3k fork (not upstream Go); distributed under the same
++// license as the rest of this package, found in the LICENSE file.
++
++// ed3k TLS-002: the RFC 7250 certificate type extensions,
++// client_certificate_type (19) and server_certificate_type (20).
++//
++// In TLS 1.3 they may appear only in the ClientHello (a list of offered
++// types) and in EncryptedExtensions (the one selected type); RFC 8446,
++// Section 4.2. Every other message that carries extensions rejects them (see
++// the unmarshal functions in handshake_messages.go). A client that receives a
++// selection it did not solicit aborts (checkEncryptedExtensionsCertTypes).
++// Using the extensions (the raw public key profile) is TLS-003.
++
++package tls
++
++import (
++	"errors"
++	"slices"
++
++	"golang.org/x/crypto/cryptobyte"
++)
++
++// RFC 7250 extension code points (IANA TLS ExtensionType Values).
++const (
++	extensionClientCertificateType uint16 = 19
++	extensionServerCertificateType uint16 = 20
++)
++
++// Certificate types (IANA TLS Certificate Types registry).
++const (
++	certificateTypeX509         uint8 = 0
++	certificateTypeRawPublicKey uint8 = 2
++)
++
++// marshalCertTypeList writes a ClientHello certificate type extension
++// (RFC 7250, Section 4.1: a uint8-length-prefixed list of uint8 types). A nil
++// or empty list writes nothing: the extension is absent.
++func marshalCertTypeList(b *cryptobyte.Builder, extension uint16, types []uint8) {
++	if len(types) == 0 {
++		return
++	}
++	b.AddUint16(extension)
++	b.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) {
++		b.AddUint8LengthPrefixed(func(b *cryptobyte.Builder) {
++			b.AddBytes(types)
++		})
++	})
++}
++
++// unmarshalCertTypeList reads the list of a ClientHello certificate type
++// extension. An empty list or a type listed twice is malformed. The caller
++// checks that nothing follows the list.
++func unmarshalCertTypeList(s *cryptobyte.String) ([]uint8, bool) {
++	var list []uint8
++	if !readUint8LengthPrefixed(s, &list) || len(list) == 0 {
++		return nil, false
++	}
++	for i, t := range list {
++		if slices.Contains(list[:i], t) {
++			return nil, false
++		}
++	}
++	return slices.Clone(list), true
++}
++
++// checkEncryptedExtensionsCertTypes rejects a certificate type selection in
++// the server's EncryptedExtensions that the client did not solicit: the
++// extension without the matching ClientHello offer (unsupported_extension,
++// RFC 8446, Section 4.2), or a selected type that was not offered
++// (illegal_parameter).
++func (c *Conn) checkEncryptedExtensionsCertTypes(hello *clientHelloMsg, ee *encryptedExtensionsMsg) error {
++	for _, x := range []struct {
++		present  bool
++		selected uint8
++		offered  []uint8
++	}{
++		{ee.hasClientCertType, ee.clientCertType, hello.clientCertTypes},
++		{ee.hasServerCertType, ee.serverCertType, hello.serverCertTypes},
++	} {
++		if !x.present {
++			continue
++		}
++		if len(x.offered) == 0 {
++			c.sendAlert(alertUnsupportedExtension)
++			return errors.New("tls: server sent an unsolicited certificate type extension")
++		}
++		if !slices.Contains(x.offered, x.selected) {
++			c.sendAlert(alertIllegalParameter)
++			return errors.New("tls: server selected a certificate type that was not offered")
++		}
++	}
++	return nil
++}
+diff -ruN a/tls/rpk_messages_test.go b/tls/rpk_messages_test.go
+--- a/tls/rpk_messages_test.go
++++ b/tls/rpk_messages_test.go
+@@ -0,0 +1,317 @@
++// Added by the ed3k fork (not upstream Go); distributed under the same
++// license as the rest of this package, found in the LICENSE file.
++
++// ed3k TLS-002 tests: parsing of the RFC 7250 certificate type extensions.
++
++package tls
++
++import (
++	"bytes"
++	"net"
++	"reflect"
++	"slices"
++	"strings"
++	"testing"
++)
++
++// rpkDiscardConn is a net.Conn that discards writes, for calling Conn
++// methods that may send an alert.
++type rpkDiscardConn struct{ net.Conn }
++
++func (rpkDiscardConn) Write(b []byte) (int, error) { return len(b), nil }
++func (rpkDiscardConn) Close() error                { return nil }
++
++// rpkExt encodes one extension: type, uint16 length, body.
++func rpkExt(typ uint16, body []byte) []byte {
++	return append([]byte{byte(typ >> 8), byte(typ), byte(len(body) >> 8), byte(len(body))}, body...)
++}
++
++// rpkHandshakeMsg wraps a handshake body in its type and uint24 length.
++func rpkHandshakeMsg(typ uint8, body []byte) []byte {
++	n := len(body)
++	return append([]byte{typ, byte(n >> 16), byte(n >> 8), byte(n)}, body...)
++}
++
++// rpkExtBlock prefixes concatenated extensions with their uint16 length.
++func rpkExtBlock(exts ...[]byte) []byte {
++	all := bytes.Join(exts, nil)
++	return append([]byte{byte(len(all) >> 8), byte(len(all))}, all...)
++}
++
++// rpkCraftClientHello builds a minimal ClientHello carrying exts.
++func rpkCraftClientHello(exts ...[]byte) []byte {
++	var b []byte
++	b = append(b, 0x03, 0x03)              // legacy_version
++	b = append(b, make([]byte, 32)...)     // random
++	b = append(b, 0)                       // legacy_session_id
++	b = append(b, 0, 2, 0x13, 0x01)        // cipher_suites
++	b = append(b, 1, 0)                    // legacy_compression_methods
++	b = append(b, rpkExtBlock(exts...)...) // extensions
++	return rpkHandshakeMsg(typeClientHello, b)
++}
++
++// rpkCraftEncryptedExtensions builds an EncryptedExtensions carrying exts.
++func rpkCraftEncryptedExtensions(exts ...[]byte) []byte {
++	return rpkHandshakeMsg(typeEncryptedExtensions, rpkExtBlock(exts...))
++}
++
++func TestRPKClientHelloCertTypeParsing(t *testing.T) {
++	for _, tc := range []struct {
++		name       string
++		exts       [][]byte
++		ok         bool
++		client     []uint8
++		server     []uint8
++		wantAbsent bool
++	}{
++		{"absent", nil, true, nil, nil, true},
++		{"client rpk", [][]byte{rpkExt(19, []byte{1, 2})}, true, []uint8{2}, nil, false},
++		{"server x509 and rpk", [][]byte{rpkExt(20, []byte{2, 0, 2})}, true, nil, []uint8{0, 2}, false},
++		{"both", [][]byte{rpkExt(19, []byte{1, 2}), rpkExt(20, []byte{1, 2})}, true, []uint8{2}, []uint8{2}, false},
++		{"empty list", [][]byte{rpkExt(19, []byte{0})}, false, nil, nil, false},
++		{"empty body", [][]byte{rpkExt(20, nil)}, false, nil, nil, false},
++		{"list longer than body", [][]byte{rpkExt(19, []byte{2, 2})}, false, nil, nil, false},
++		{"trailing byte", [][]byte{rpkExt(20, []byte{1, 2, 0})}, false, nil, nil, false},
++		{"type listed twice", [][]byte{rpkExt(19, []byte{2, 2, 2})}, false, nil, nil, false},
++		{"duplicate extension", [][]byte{rpkExt(19, []byte{1, 2}), rpkExt(19, []byte{1, 2})}, false, nil, nil, false},
++		{"duplicate server extension", [][]byte{rpkExt(20, []byte{1, 2}), rpkExt(20, []byte{1, 0})}, false, nil, nil, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			var m clientHelloMsg
++			ok := m.unmarshal(rpkCraftClientHello(tc.exts...))
++			if ok != tc.ok {
++				t.Fatalf("unmarshal = %v, want %v", ok, tc.ok)
++			}
++			if !ok {
++				return
++			}
++			if !slices.Equal(m.clientCertTypes, tc.client) || !slices.Equal(m.serverCertTypes, tc.server) {
++				t.Fatalf("got client %v server %v, want %v %v", m.clientCertTypes, m.serverCertTypes, tc.client, tc.server)
++			}
++			if tc.wantAbsent && (m.clientCertTypes != nil || m.serverCertTypes != nil) {
++				t.Fatal("absent extensions parsed as present")
++			}
++			// Round trip through marshal.
++			b, err := m.marshal()
++			if err != nil {
++				t.Fatal(err)
++			}
++			var m2 clientHelloMsg
++			if !m2.unmarshal(b) || !slices.Equal(m2.clientCertTypes, tc.client) || !slices.Equal(m2.serverCertTypes, tc.server) {
++				t.Fatalf("round trip lost the certificate types: %v %v", m2.clientCertTypes, m2.serverCertTypes)
++			}
++			if c := m.clone(); !slices.Equal(c.clientCertTypes, tc.client) || !slices.Equal(c.serverCertTypes, tc.server) {
++				t.Fatal("clone lost the certificate types")
++			}
++		})
++	}
++}
++
++func TestRPKEncryptedExtensionsCertTypeParsing(t *testing.T) {
++	for _, tc := range []struct {
++		name           string
++		exts           [][]byte
++		ok             bool
++		hasC, hasS     bool
++		client, server uint8
++	}{
++		{"absent", nil, true, false, false, 0, 0},
++		{"client rpk", [][]byte{rpkExt(19, []byte{2})}, true, true, false, 2, 0},
++		{"server x509", [][]byte{rpkExt(20, []byte{0})}, true, false, true, 0, 0},
++		{"both", [][]byte{rpkExt(19, []byte{2}), rpkExt(20, []byte{2})}, true, true, true, 2, 2},
++		{"empty body", [][]byte{rpkExt(19, nil)}, false, false, false, 0, 0},
++		{"list form", [][]byte{rpkExt(20, []byte{1, 2})}, false, false, false, 0, 0},
++		{"duplicate extension", [][]byte{rpkExt(20, []byte{2}), rpkExt(20, []byte{2})}, false, false, false, 0, 0},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			var m encryptedExtensionsMsg
++			ok := m.unmarshal(rpkCraftEncryptedExtensions(tc.exts...))
++			if ok != tc.ok {
++				t.Fatalf("unmarshal = %v, want %v", ok, tc.ok)
++			}
++			if !ok {
++				return
++			}
++			if m.hasClientCertType != tc.hasC || m.hasServerCertType != tc.hasS ||
++				m.clientCertType != tc.client || m.serverCertType != tc.server {
++				t.Fatalf("got %+v", m)
++			}
++			b, err := m.marshal()
++			if err != nil {
++				t.Fatal(err)
++			}
++			var m2 encryptedExtensionsMsg
++			if !m2.unmarshal(b) || !reflect.DeepEqual(m2, m) {
++				t.Fatalf("round trip: got %+v, want %+v", m2, m)
++			}
++		})
++	}
++}
++
++// TestRPKCertTypeExtensionsElsewhere checks that 19 and 20 are rejected in
++// every other message that carries extensions (RFC 8446, Section 4.2), in
++// particular client_certificate_type in a CertificateRequest.
++func TestRPKCertTypeExtensionsElsewhere(t *testing.T) {
++	for _, ext := range []uint16{19, 20} {
++		body := rpkExt(ext, []byte{2})
++		sigAlgs := rpkExt(extensionSignatureAlgorithms, []byte{0, 2, 0x08, 0x07})
++		for _, tc := range []struct {
++			name   string
++			msg    []byte
++			parsed handshakeMessage
++		}{
++			{"CertificateRequest", rpkHandshakeMsg(typeCertificateRequest,
++				append([]byte{0}, rpkExtBlock(sigAlgs, body)...)), new(certificateRequestMsgTLS13)},
++			{"NewSessionTicket", rpkHandshakeMsg(typeNewSessionTicket,
++				append([]byte{0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 'x'}, rpkExtBlock(body)...)), new(newSessionTicketMsgTLS13)},
++			{"Certificate entry", rpkHandshakeMsg(typeCertificate, rpkCertificateBody([]byte{1, 2, 3}, rpkExtBlock(body))),
++				new(certificateMsgTLS13)},
++			{"ServerHello", rpkHandshakeMsg(typeServerHello, append(append([]byte{0x03, 0x03}, make([]byte, 32)...),
++				append([]byte{0, 0x13, 0x01, 0}, rpkExtBlock(rpkExt(extensionSupportedVersions, []byte{3, 4}), body)...)...)),
++				new(serverHelloMsg)},
++		} {
++			t.Run(tc.name, func(t *testing.T) {
++				if tc.parsed.unmarshal(tc.msg) {
++					t.Fatalf("extension %d accepted in %s", ext, tc.name)
++				}
++				// Sanity: the same message without the extension parses.
++				clean := bytes.Replace(tc.msg, body, nil, 1)
++				clean = rpkFixLengths(t, tc.name, clean, len(body))
++				if !tc.parsed.unmarshal(clean) {
++					t.Fatalf("%s without the extension does not parse", tc.name)
++				}
++			})
++		}
++	}
++}
++
++// rpkCertificateBody builds a TLS 1.3 Certificate body: empty context, one
++// entry with the given cert_data and extension block.
++func rpkCertificateBody(cert, extBlock []byte) []byte {
++	entry := append([]byte{byte(len(cert) >> 16), byte(len(cert) >> 8), byte(len(cert))}, cert...)
++	entry = append(entry, extBlock...)
++	return append([]byte{0, byte(len(entry) >> 16), byte(len(entry) >> 8), byte(len(entry))}, entry...)
++}
++
++// rpkFixLengths rebuilds the crafted messages of
++// TestRPKCertTypeExtensionsElsewhere after removing removed bytes of one
++// extension, by fixing every length field that covered it.
++func rpkFixLengths(t *testing.T, name string, msg []byte, removed int) []byte {
++	t.Helper()
++	fix16 := func(off int) {
++		n := int(msg[off])<<8 | int(msg[off+1])
++		n -= removed
++		msg[off], msg[off+1] = byte(n>>8), byte(n)
++	}
++	fix24 := func(off int) {
++		n := int(msg[off])<<16 | int(msg[off+1])<<8 | int(msg[off+2])
++		n -= removed
++		msg[off], msg[off+1], msg[off+2] = byte(n>>16), byte(n>>8), byte(n)
++	}
++	fix24(1) // handshake length
++	switch name {
++	case "CertificateRequest":
++		fix16(5)
++	case "NewSessionTicket":
++		fix16(16)
++	case "Certificate entry":
++		fix24(5)            // certificate_list
++		fix16(len(msg) - 2) // entry extensions (now empty, last field)
++	case "ServerHello":
++		fix16(4 + 2 + 32 + 1 + 2 + 1)
++	}
++	return msg
++}
++
++func TestRPKCertTypeNotOffered(t *testing.T) {
++	c := &Conn{conn: rpkDiscardConn{}, config: testConfigClient}
++	hello := &clientHelloMsg{serverCertTypes: []uint8{2}}
++	ee := &encryptedExtensionsMsg{hasServerCertType: true, serverCertType: 0}
++	err := c.checkEncryptedExtensionsCertTypes(hello, ee)
++	if err == nil || !strings.Contains(err.Error(), "not offered") {
++		t.Fatalf("error = %v, want not offered", err)
++	}
++	ee.serverCertType = 2
++	c = &Conn{conn: rpkDiscardConn{}, config: testConfigClient}
++	if err := c.checkEncryptedExtensionsCertTypes(hello, ee); err != nil {
++		t.Fatalf("offered type rejected: %v", err)
++	}
++}
++
++// rpkValidCertTypeList is the test's own oracle for a ClientHello
++// certificate type extension body.
++func rpkValidCertTypeList(b []byte) bool {
++	if len(b) < 2 || int(b[0]) != len(b)-1 {
++		return false
++	}
++	list := b[1:]
++	for i := range list {
++		if slices.Contains(list[:i], list[i]) {
++			return false
++		}
++	}
++	return true
++}
++
++func FuzzRPKClientHelloCertTypes(f *testing.F) {
++	f.Add([]byte{1, 2}, []byte{1, 2})
++	f.Add([]byte{2, 0, 2}, []byte{0})
++	f.Add([]byte{}, []byte{2, 2, 2})
++	f.Add([]byte{3, 0, 1, 2}, []byte{1, 2, 9})
++	f.Fuzz(func(t *testing.T, c, s []byte) {
++		if len(c) > 300 || len(s) > 300 {
++			return
++		}
++		msg := rpkCraftClientHello(rpkExt(19, c), rpkExt(20, s))
++		var m clientHelloMsg
++		ok := m.unmarshal(msg)
++		want := rpkValidCertTypeList(c) && rpkValidCertTypeList(s)
++		if ok != want {
++			t.Fatalf("unmarshal(%x, %x) = %v, oracle %v", c, s, ok, want)
++		}
++		if !ok {
++			return
++		}
++		if !bytes.Equal(m.clientCertTypes, c[1:]) || !bytes.Equal(m.serverCertTypes, s[1:]) {
++			t.Fatalf("parsed %v %v from %x %x", m.clientCertTypes, m.serverCertTypes, c, s)
++		}
++		b, err := m.marshal()
++		if err != nil {
++			t.Fatal(err)
++		}
++		var m2 clientHelloMsg
++		if !m2.unmarshal(b) || !bytes.Equal(m2.clientCertTypes, m.clientCertTypes) || !bytes.Equal(m2.serverCertTypes, m.serverCertTypes) {
++			t.Fatal("round trip changed the certificate types")
++		}
++	})
++}
++
++func FuzzRPKEncryptedExtensionsCertTypes(f *testing.F) {
++	f.Add([]byte{2}, []byte{2})
++	f.Add([]byte{}, []byte{0})
++	f.Add([]byte{1, 2}, []byte{2, 2})
++	f.Fuzz(func(t *testing.T, c, s []byte) {
++		if len(c) > 300 || len(s) > 300 {
++			return
++		}
++		var m encryptedExtensionsMsg
++		ok := m.unmarshal(rpkCraftEncryptedExtensions(rpkExt(19, c), rpkExt(20, s)))
++		if want := len(c) == 1 && len(s) == 1; ok != want {
++			t.Fatalf("unmarshal(%x, %x) = %v, oracle %v", c, s, ok, want)
++		}
++		if !ok {
++			return
++		}
++		if !m.hasClientCertType || !m.hasServerCertType || m.clientCertType != c[0] || m.serverCertType != s[0] {
++			t.Fatalf("parsed %+v from %x %x", m, c, s)
++		}
++		b, err := m.marshal()
++		if err != nil {
++			t.Fatal(err)
++		}
++		var m2 encryptedExtensionsMsg
++		if !m2.unmarshal(b) || !reflect.DeepEqual(m2, m) {
++			t.Fatal("round trip changed the message")
++		}
++	})
++}

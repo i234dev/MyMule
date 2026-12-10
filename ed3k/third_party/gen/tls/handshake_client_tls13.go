@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"crypto"
+	"crypto/ed25519"
 	"crypto/hkdf"
 	"crypto/hmac"
 	"crypto/rsa"
@@ -39,6 +40,8 @@ type clientHandshakeStateTLS13 struct {
 	trafficSecret []byte // client_application_traffic_secret_0
 
 	echContext *echClientContext
+
+	rpkPeerKey ed25519.PublicKey // ed3k TLS-003: verified, not yet exposed
 }
 
 // handshake requires hs.c, hs.hello, hs.serverHello, hs.keyShareKeys, and,
@@ -555,6 +558,16 @@ func (hs *clientHandshakeStateTLS13) readServerParameters() error {
 		}
 	}
 
+	// ed3k TLS-002: RFC 7250 selections must have been offered.
+	if err := c.checkEncryptedExtensionsCertTypes(hs.hello, encryptedExtensions); err != nil {
+		return err
+	}
+	if c.config.RawPublicKeys != nil {
+		if err := c.rpkCheckEncryptedExtensions(encryptedExtensions); err != nil {
+			return err // ed3k TLS-003
+		}
+	}
+
 	if !hs.hello.earlyData && encryptedExtensions.earlyData {
 		c.sendAlert(alertUnsupportedExtension)
 		return errors.New("tls: server sent an unexpected early_data extension")
@@ -586,6 +599,10 @@ func (hs *clientHandshakeStateTLS13) readServerParameters() error {
 
 func (hs *clientHandshakeStateTLS13) readServerCertificate() error {
 	c := hs.c
+
+	if c.config.RawPublicKeys != nil {
+		return hs.rpkReadServerCertificate() // ed3k TLS-003
+	}
 
 	// Either a PSK or a certificate is always used, but not both.
 	// See RFC 8446, Section 4.1.1.
@@ -700,6 +717,8 @@ func (hs *clientHandshakeStateTLS13) readServerFinished() error {
 		c.sendAlert(alertDecryptError)
 		return errors.New("tls: invalid server finished hash")
 	}
+	// ed3k TLS-003: the server's CertificateVerify and Finished are verified.
+	c.peerRawPublicKey = hs.rpkPeerKey
 
 	if err := transcriptMsg(finished, hs.transcript); err != nil {
 		return err
@@ -731,6 +750,10 @@ func (hs *clientHandshakeStateTLS13) readServerFinished() error {
 
 func (hs *clientHandshakeStateTLS13) sendClientCertificate() error {
 	c := hs.c
+
+	if c.config.RawPublicKeys != nil {
+		return hs.rpkSendClientCertificate() // ed3k TLS-003
+	}
 
 	if hs.certReq == nil {
 		return nil
@@ -820,7 +843,7 @@ func (hs *clientHandshakeStateTLS13) sendClientFinished() error {
 
 	c.setWriteTrafficSecret(hs.suite, QUICEncryptionLevelApplication, hs.trafficSecret)
 
-	if !c.config.SessionTicketsDisabled && c.config.ClientSessionCache != nil {
+	if !c.config.SessionTicketsDisabled && c.config.ClientSessionCache != nil && c.config.RawPublicKeys == nil {
 		c.resumptionSecret = hs.masterSecret.ResumptionMasterSecret(hs.transcript)
 	}
 
@@ -837,7 +860,8 @@ func (c *Conn) handleNewSessionTicket(msg *newSessionTicketMsgTLS13) error {
 		return errors.New("tls: received new session ticket from a client")
 	}
 
-	if c.config.SessionTicketsDisabled || c.config.ClientSessionCache == nil {
+	// ed3k TLS-005: tickets are ignored, never stored, with raw public keys.
+	if c.config.SessionTicketsDisabled || c.config.ClientSessionCache == nil || c.config.RawPublicKeys != nil {
 		return nil
 	}
 

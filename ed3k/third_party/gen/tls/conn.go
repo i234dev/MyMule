@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/cipher"
+	"crypto/ed25519"
 	"crypto/subtle"
 	"crypto/x509"
 	"errors"
@@ -54,6 +55,9 @@ type Conn struct {
 	ocspResponse     []byte   // stapled OCSP response
 	scts             [][]byte // signed certificate timestamps from server
 	peerCertificates []*x509.Certificate
+	// peerRawPublicKey is the peer's raw public key, set only once its
+	// CertificateVerify and Finished have been verified (ed3k TLS-003).
+	peerRawPublicKey ed25519.PublicKey
 	localCertificate [][]byte
 	// verifiedChains contains the certificate chains that we built, as
 	// opposed to the ones presented by the server.
@@ -1648,6 +1652,7 @@ func (c *Conn) connectionStateLocked() ConnectionState {
 		state.ekm = c.ekm
 	}
 	state.ECHAccepted = c.echAccepted
+	state.PeerRawPublicKey = c.peerRawPublicKey // ed3k TLS-003
 	return state
 }
 

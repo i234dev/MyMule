@@ -555,6 +555,11 @@ func (hs *clientHandshakeStateTLS13) readServerParameters() error {
 		}
 	}
 
+	// ed3k TLS-002: RFC 7250 selections must have been offered.
+	if err := c.checkEncryptedExtensionsCertTypes(hs.hello, encryptedExtensions); err != nil {
+		return err
+	}
+
 	if !hs.hello.earlyData && encryptedExtensions.earlyData {
 		c.sendAlert(alertUnsupportedExtension)
 		return errors.New("tls: server sent an unexpected early_data extension")

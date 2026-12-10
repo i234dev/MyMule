@@ -106,6 +106,13 @@ Phase 0 (fork functionally identical to upstream):
   `internal/qtls/cipher_suite.go` and `internal/handshake/cipher_suite_fips140.go` with the
   TLS-006 exports. No other quic-go change in phase 0.
 
+Added during phase 0 (accepted 2026-12-11):
+- TLS-007 `patches/tls/0007-quic-test-exports.patch`: `QUICNextTrafficSecret`, needed only by
+  quic-go's TestHKDF (it used a go:linkname too).
+- Test-only patches are numbered 009x in each series (e.g. TLS 0090/0091, QUIC 0090/0091): they
+  adapt upstream tests to the fork and never change non-test code. Each is listed in
+  `third_party/EXCLUSIONS.md` with its reason.
+
 Phase 1 (TLS-002..005, see the plan): RFC 7250 messages; RPK profile with mandatory mutual
 authentication and mandatory Verify; strict Ed25519 (keys and CertificateVerify); no
 resumption/0-RTT. Never add `client_certificate_type` to CertificateRequest.

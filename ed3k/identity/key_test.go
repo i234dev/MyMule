@@ -67,6 +67,34 @@ func TestNodeKeySaveLoad(t *testing.T) {
 	}
 }
 
+// TestLoadRefusesSymlink: the node key file must be the file itself, not a
+// symbolic link to it (policy documented on LoadNodeKey), and a directory is
+// refused too.
+func TestLoadRefusesSymlink(t *testing.T) {
+	dir := t.TempDir()
+	k, err := NodeKeyFromSeed(unhex(t, vecSeed1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	real := filepath.Join(dir, "real")
+	if err := k.Save(real); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadNodeKey(real); err != nil {
+		t.Fatalf("the real file: %v", err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	if _, err := LoadNodeKey(link); err == nil {
+		t.Errorf("LoadNodeKey followed a symbolic link")
+	}
+	if _, err := LoadNodeKey(dir); err == nil {
+		t.Errorf("LoadNodeKey accepted a directory")
+	}
+}
+
 // TestLoadOpenSSLFormat loads the sample seed written in the PKCS#8 PEM form
 // `openssl genpkey -algorithm ed25519` produces (RFC 8410 prefix + seed).
 func TestLoadOpenSSLFormat(t *testing.T) {

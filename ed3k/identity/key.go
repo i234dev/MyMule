@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"runtime"
 )
@@ -91,8 +92,26 @@ func NodeKeyFromSeed(seed []byte) (*NodeKey, error) {
 }
 
 // LoadNodeKey reads a node key saved by Save (see NodeKey for the format).
+//
+// path must name a regular file itself: a symbolic link (even to a valid key
+// file), a directory, a FIFO, a device or a socket is refused, without
+// blocking. The file is checked with Lstat before it is opened and again,
+// with fstat, on the opened descriptor, and both must be the same file. On
+// Unix-like systems the open uses O_NOFOLLOW and O_NONBLOCK, so a file swapped
+// between the two checks cannot make it follow a link or block. Directories
+// on the way to path may be symbolic links.
 func LoadNodeKey(path string) (*NodeKey, error) {
-	f, err := os.Open(path)
+	lfi, err := os.Lstat(path)
+	if err != nil {
+		return nil, fmt.Errorf("ed3k identity: %w", err)
+	}
+	if lfi.Mode()&fs.ModeSymlink != 0 {
+		return nil, fmt.Errorf("ed3k identity: %s is a symbolic link; a node key file must be a regular file", path)
+	}
+	if !lfi.Mode().IsRegular() {
+		return nil, fmt.Errorf("ed3k identity: %s is not a regular file", path)
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|openKeyFlags, 0)
 	if err != nil {
 		return nil, fmt.Errorf("ed3k identity: %w", err)
 	}
@@ -101,8 +120,8 @@ func LoadNodeKey(path string) (*NodeKey, error) {
 	if err != nil {
 		return nil, fmt.Errorf("ed3k identity: %w", err)
 	}
-	if !fi.Mode().IsRegular() {
-		return nil, fmt.Errorf("ed3k identity: %s is not a regular file", path)
+	if !fi.Mode().IsRegular() || !os.SameFile(lfi, fi) {
+		return nil, fmt.Errorf("ed3k identity: %s is not a regular file, or changed while being opened", path)
 	}
 	if runtime.GOOS != "windows" && fi.Mode().Perm()&0o077 != 0 {
 		return nil, fmt.Errorf("ed3k identity: %s has mode %v; a node key file must not be accessible to group or others (use 0600)", path, fi.Mode().Perm())

@@ -2,7 +2,7 @@ package identity
 
 import (
 	"bytes"
-	"crypto/ed25519"
+	"crypto"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -278,7 +278,10 @@ func TestHonestSignaturesVerify(t *testing.T) {
 			t.Fatal(err)
 		}
 		msg := []byte{byte(i), byte(i >> 8), 'm'}
-		sig := ed25519.Sign(k.PrivateKey(), msg)
+		sig, err := k.Signer().Sign(nil, msg, crypto.Hash(0))
+		if err != nil {
+			t.Fatal(err)
+		}
 		if err := VerifyStrict(k.Public(), msg, sig); err != nil {
 			t.Fatalf("key %v: honest signature rejected: %v", k, err)
 		}

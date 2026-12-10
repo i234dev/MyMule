@@ -2,6 +2,7 @@ package identity
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
@@ -31,8 +32,21 @@ const maxKeyFileSize = 4096
 // writable by group or others.
 //
 // A NodeKey never prints its private part: String, GoString and every fmt
-// verb show only the node ID.
+// verb show only the node ID. Where fmt cannot call those methods (a NodeKey
+// value in an unexported struct field, printed by reflection) it prints only
+// an address: see ref. The private key is never handed out: Signer signs with
+// it without exposing it.
 type NodeKey struct {
+	// ref is a pointer to a pointer on purpose. When fmt prints by
+	// reflection it follows a pointer to a struct (even in its bad-verb
+	// fallback, e.g. %s of a pointer field), but it prints a pointer to a
+	// pointer as an address. So the key material is never printed.
+	ref **nodeKeySecret
+}
+
+// nodeKeySecret is the key material of a NodeKey. It is only ever reached
+// through a pointer.
+type nodeKeySecret struct {
 	priv ed25519.PrivateKey
 	pub  ed25519.PublicKey
 	id   [NodeIDSize]byte
@@ -72,7 +86,8 @@ func NodeKeyFromSeed(seed []byte) (*NodeKey, error) {
 		clear(priv)
 		return nil, fmt.Errorf("ed3k identity: derived public key: %w", err)
 	}
-	return &NodeKey{priv: priv, pub: pub, id: NodeID(pub)}, nil
+	sec := &nodeKeySecret{priv: priv, pub: pub, id: NodeID(pub)}
+	return &NodeKey{ref: &sec}, nil
 }
 
 // LoadNodeKey reads a node key saved by Save (see NodeKey for the format).
@@ -130,7 +145,7 @@ func parseNodeKeyPEM(data []byte) (*NodeKey, error) {
 // Save writes the key to path in the format described on NodeKey, with mode
 // 0600. It never overwrites: if path exists, Save fails and leaves it alone.
 func (k *NodeKey) Save(path string) error {
-	der, err := x509.MarshalPKCS8PrivateKey(k.priv)
+	der, err := x509.MarshalPKCS8PrivateKey(k.secret().priv)
 	if err != nil {
 		return fmt.Errorf("ed3k identity: encoding node key: %w", err)
 	}
@@ -155,28 +170,93 @@ func (k *NodeKey) Save(path string) error {
 	return nil
 }
 
-// Public returns a copy of the 32-byte Ed25519 public key.
+// secret returns the key material, or nil for the zero NodeKey.
+func (k *NodeKey) secret() *nodeKeySecret {
+	if k == nil || k.ref == nil {
+		return nil
+	}
+	return *k.ref
+}
+
+// Public returns a copy of the 32-byte Ed25519 public key, or nil for the
+// zero NodeKey.
 func (k *NodeKey) Public() ed25519.PublicKey {
-	return bytes.Clone(k.pub)
+	if sec := k.secret(); sec != nil {
+		return bytes.Clone(sec.pub)
+	}
+	return nil
 }
 
-// NodeID returns the node ID of the key (§6.1).
+// NodeID returns the node ID of the key (§6.1); all zeros for the zero
+// NodeKey.
 func (k *NodeKey) NodeID() [NodeIDSize]byte {
-	return k.id
+	if sec := k.secret(); sec != nil {
+		return sec.id
+	}
+	return [NodeIDSize]byte{}
 }
 
-// PrivateKey returns the Ed25519 private key, for use as the crypto.Signer of
-// the TLS raw-public-key handshake and for signing records. Never log, print
-// or persist the returned value outside Save.
-func (k *NodeKey) PrivateKey() ed25519.PrivateKey {
-	return k.priv
+// errNoKey is returned when a zero NodeKey is used.
+var errNoKey = errors.New("ed3k identity: zero NodeKey (use GenerateNodeKey, NodeKeyFromSeed or LoadNodeKey)")
+
+// Signer returns a crypto.Signer for the key, for the TLS raw-public-key
+// handshake and for signing records. Its Public returns a copy of the
+// ed25519.PublicKey; its Sign makes a pure Ed25519 signature (RFC 8032) of the
+// whole message and requires opts.HashFunc() == crypto.Hash(0) (an
+// *ed25519.Options must also have an empty Context): Ed25519ph and Ed25519ctx
+// are refused. The signer never exposes the private key, and nothing done
+// with the signer or its results can change it. For the zero NodeKey, Sign
+// returns an error.
+func (k *NodeKey) Signer() crypto.Signer {
+	if k == nil {
+		return nodeSigner{}
+	}
+	return nodeSigner{*k}
 }
+
+// nodeSigner is the crypto.Signer of a NodeKey. It prints like the NodeKey.
+type nodeSigner struct {
+	k NodeKey
+}
+
+func (ns nodeSigner) Public() crypto.PublicKey {
+	if sec := ns.k.secret(); sec != nil {
+		return ed25519.PublicKey(bytes.Clone(sec.pub))
+	}
+	return nil
+}
+
+func (ns nodeSigner) Sign(_ io.Reader, message []byte, opts crypto.SignerOpts) ([]byte, error) {
+	sec := ns.k.secret()
+	if sec == nil {
+		return nil, errNoKey
+	}
+	if opts == nil || opts.HashFunc() != crypto.Hash(0) {
+		return nil, errors.New("ed3k identity: node key signs only pure Ed25519 (opts must be crypto.Hash(0))")
+	}
+	if o, ok := opts.(*ed25519.Options); ok && o.Context != "" {
+		return nil, errors.New("ed3k identity: node key does not sign Ed25519ctx")
+	}
+	return ed25519.Sign(sec.priv, message), nil
+}
+
+func (ns nodeSigner) String() string { return ns.k.String() + " (signer)" }
+
+// GoString is String, so %#v cannot reveal the private key.
+func (ns nodeSigner) GoString() string { return ns.String() }
+
+// Format makes every fmt verb print String.
+func (ns nodeSigner) Format(f fmt.State, _ rune) { io.WriteString(f, ns.String()) }
 
 // String returns "ed3k node key <node ID in hex>"; never the private key.
 // It has a value receiver so that a NodeKey value, not only a pointer, is
 // printed this way.
 func (k NodeKey) String() string {
-	return "ed3k node key " + hex.EncodeToString(k.id[:])
+	sec := k.secret()
+	if sec == nil {
+		return "ed3k node key (none)"
+	}
+	return "ed3k node key " + hex.EncodeToString(sec.id[:])
 }
 
 // GoString is String, so %#v cannot reveal the private key.

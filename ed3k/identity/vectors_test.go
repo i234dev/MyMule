@@ -2,6 +2,7 @@ package identity
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/ed25519"
 	"crypto/sha512"
 	"encoding/hex"
@@ -172,7 +173,7 @@ func TestSignedRecordVector(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := ed25519.Sign(k.PrivateKey(), signed); !bytes.Equal(got, sig) {
+	if got, err := k.Signer().Sign(nil, signed, crypto.Hash(0)); err != nil || !bytes.Equal(got, sig) {
 		t.Errorf("signing with the sample seed gives %x, want %s", got, vecSig)
 	}
 	// Any change to the signed bytes or the signature fails the equation.

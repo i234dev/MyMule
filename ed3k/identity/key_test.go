@@ -2,6 +2,8 @@ package identity
 
 import (
 	"bytes"
+	"crypto"
+	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -39,8 +41,10 @@ func TestNodeKeySaveLoad(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	ls, _ := l.Signer().Sign(nil, []byte("m"), crypto.Hash(0))
+	ks, _ := k.Signer().Sign(nil, []byte("m"), crypto.Hash(0))
 	if !bytes.Equal(l.Public(), k.Public()) || l.NodeID() != k.NodeID() ||
-		!bytes.Equal(l.PrivateKey(), k.PrivateKey()) {
+		len(ls) != 64 || !bytes.Equal(ls, ks) {
 		t.Errorf("loaded key differs from saved key")
 	}
 
@@ -118,29 +122,96 @@ func TestLoadRejectsMalformed(t *testing.T) {
 	}
 }
 
+// leaksKey reports whether out shows the seed or private key of vecSeed1 in
+// any of the forms fmt can produce for a byte slice (hex, decimal, Go syntax,
+// raw bytes).
+func leaksKey(t *testing.T, out string) bool {
+	priv := ed25519.NewKeyFromSeed(unhex(t, vecSeed1))
+	low := strings.ToLower(out)
+	return strings.Contains(low, vecSeed1) ||
+		strings.Contains(low, hex.EncodeToString(priv)) ||
+		strings.Contains(out, string(priv[:8])) ||
+		strings.Contains(out, "157 97 177") || // %v of the bytes 9d 61 b1
+		strings.Contains(low, "0x9d, 0x61") || // %#v
+		strings.Contains(low, "9d61b1") // %x / %X of a fragment
+}
+
+// TestNodeKeyNeverPrintsPrivate prints a NodeKey with every relevant verb as
+// a pointer, a value, and inside exported and unexported struct fields (where
+// fmt cannot call Format/String and falls back to reflection).
 func TestNodeKeyNeverPrintsPrivate(t *testing.T) {
 	k, err := NodeKeyFromSeed(unhex(t, vecSeed1))
 	if err != nil {
 		t.Fatal(err)
 	}
-	seedHex := vecSeed1
-	privHex := hex.EncodeToString(k.PrivateKey())
-	for _, f := range []string{"%v", "%+v", "%#v", "%s", "%x", "%X", "%q", "%d"} {
-		for _, v := range []any{k, *k} {
-			out := fmt.Sprintf(f, v)
-			low := strings.ToLower(out)
-			if strings.Contains(low, seedHex) || strings.Contains(low, privHex) ||
-				strings.Contains(out, string(k.PrivateKey()[:8])) || strings.Contains(out, "157 97") {
-				t.Errorf("%s of %T reveals key material: %s", f, v, out)
+	type unexpVal struct{ k NodeKey }
+	type unexpPtr struct{ k *NodeKey }
+	type expVal struct{ K NodeKey }
+	type expPtr struct{ K *NodeKey }
+	cases := []struct {
+		name   string
+		v      any
+		wantID bool // fmt can call String/Format, so the node ID is shown
+	}{
+		{"pointer", k, true},
+		{"value", *k, true},
+		{"value in unexported field", unexpVal{*k}, false},
+		{"pointer in unexported field", unexpPtr{k}, false},
+		{"value in exported field", expVal{*k}, true},
+		{"pointer in exported field", expPtr{k}, true},
+		{"slice of values", []NodeKey{*k}, true},
+		{"signer", k.Signer(), true},
+		{"signer in unexported field", struct{ s crypto.Signer }{k.Signer()}, false},
+	}
+	for _, c := range cases {
+		for _, f := range []string{"%v", "%+v", "%#v", "%s", "%x", "%X", "%q", "%d", "%t", "%p", "%o", "%b", "%c", "%U", "%e"} {
+			out := fmt.Sprintf(f, c.v)
+			if leaksKey(t, out) {
+				t.Errorf("%s, %s reveals key material: %s", c.name, f, out)
 			}
-			if !strings.Contains(out, vecID1) {
-				t.Errorf("%s of %T = %q, want the node ID", f, v, out)
+			if c.wantID && f != "%p" && !strings.Contains(out, vecID1) {
+				t.Errorf("%s, %s = %q, want the node ID", c.name, f, out)
 			}
 		}
 	}
-	// Inside a struct as well.
-	out := fmt.Sprintf("%+v", struct{ K *NodeKey }{k})
-	if !strings.Contains(out, vecID1) || strings.Contains(out, seedHex) {
-		t.Errorf("embedded: %s", out)
+}
+
+func TestSigner(t *testing.T) {
+	k, err := NodeKeyFromSeed(unhex(t, vecSeed1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := k.Signer()
+	if _, ok := s.(ed25519.PrivateKey); ok {
+		t.Fatal("Signer returns the raw ed25519.PrivateKey")
+	}
+	pub, ok := s.Public().(ed25519.PublicKey)
+	if !ok || !bytes.Equal(pub, unhex(t, vecPub1)) {
+		t.Fatalf("Public() = %x, want %s", pub, vecPub1)
+	}
+	clear(pub) // the caller's copy; must not affect the key
+	signed := vecSigned(t)
+	for _, opts := range []crypto.SignerOpts{crypto.Hash(0), &ed25519.Options{}} {
+		sig, err := s.Sign(nil, signed, opts)
+		if err != nil || hex.EncodeToString(sig) != vecSig {
+			t.Errorf("Sign(%#v) = %x, %v; want %s", opts, sig, err, vecSig)
+		}
+		clear(sig)
+	}
+	if !bytes.Equal(k.Public(), unhex(t, vecPub1)) || !bytes.Equal(s.Public().(ed25519.PublicKey), unhex(t, vecPub1)) {
+		t.Errorf("clearing returned values changed the key")
+	}
+	for _, opts := range []crypto.SignerOpts{nil, crypto.SHA512, crypto.SHA256,
+		&ed25519.Options{Hash: crypto.SHA512}, &ed25519.Options{Context: "ctx"}} {
+		if sig, err := s.Sign(nil, signed, opts); err == nil {
+			t.Errorf("Sign with opts %#v accepted: %x", opts, sig)
+		}
+	}
+	sig, err := s.Sign(nil, []byte("m"), crypto.Hash(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyStrict(k.Public(), []byte("m"), sig); err != nil {
+		t.Errorf("signature does not verify after the earlier clears: %v", err)
 	}
 }

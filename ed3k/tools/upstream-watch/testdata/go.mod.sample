@@ -1,0 +1,10 @@
+module mymule/ed3k
+
+go 1.27.5
+
+require (
+	golang.org/x/net v0.20.0 // indirect
+	golang.org/x/sys v0.30.0
+)
+
+require golang.org/x/crypto v0.31.0

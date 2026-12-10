@@ -1,0 +1,17 @@
+{
+  "status": "ahead",
+  "ahead_by": 4,
+  "total_commits": 4,
+  "files": [
+    {"filename": "src/net/http/server.go", "status": "modified"},
+    {"filename": "src/crypto/tls/handshake_server_tls13.go", "status": "modified"},
+    {"filename": "src/crypto/tls/testdata/Client-TLSv13-HelloRetryRequest", "status": "modified"},
+    {"filename": "src/crypto/tls/newfile_test.go", "status": "added"},
+    {"filename": "src/crypto/tlsfoo/x.go", "status": "modified"},
+    {"filename": "src/crypto/internal/fips140/tls13/tls13.go", "status": "modified"},
+    {"filename": "src/crypto/internal/fips140/tls13/tls13_test.go", "status": "modified"},
+    {"filename": "src/crypto/internal/fips140/tls12/other.go", "status": "added"},
+    {"filename": "src/internal/byteorder/byteorder.go", "status": "renamed", "previous_filename": "src/internal/byteorder/old.go"},
+    {"filename": "VERSION", "status": "modified"}
+  ]
+}

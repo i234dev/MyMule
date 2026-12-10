@@ -1,0 +1,56 @@
+name: ed3k upstream watch
+
+# Upstream update and vulnerability watch for the ed3k module (ed3k/UPSTREAM.lock):
+# newer Go patch releases and whether they touch the copied crypto/tls tree,
+# newer quic-go releases, and OSV advisories for everything copied, shimmed or
+# depended upon. govulncheck cannot see copied code, hence this explicit check.
+#
+# The tool only reads and reports; the job fails (exit status 1) when something
+# needs attention. It never updates anything: taking an update is a manual
+# regeneration with tools/upstream-sync.
+#
+# Manual only while ed3k is a development branch (workflow_dispatch). When ed3k
+# reaches master, enable a daily schedule here, for example:
+#   schedule:
+#     - cron: "17 5 * * *"
+#
+# Actions are pinned to a commit (the version is in the comment), as in ci.yml.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  watch:
+    name: Upstream watch
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: ed3k/go.mod
+
+      - name: Test the watch tool
+        working-directory: ed3k
+        run: go test -count=1 ./tools/upstream-watch
+
+      - name: Upstream watch
+        working-directory: ed3k
+        env:
+          # Only sent to api.github.com (higher rate limit for the compare/releases calls).
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          go run ./tools/upstream-watch | tee "$RUNNER_TEMP/upstream-watch.txt"
+          status=${PIPESTATUS[0]}
+          {
+            echo '## ed3k upstream watch'
+            echo '```'
+            cat "$RUNNER_TEMP/upstream-watch.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"

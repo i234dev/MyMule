@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -71,7 +72,16 @@ func buildTargets(lock *Lock, gomod string) []Target {
 		}
 		t = append(t, x)
 	}
-	for _, m := range []string{"filippo.io/edwards25519", "lukechampine.com/blake3"} {
+	// Every dependency of the lock, and always the two the identity package
+	// needs, so dropping one from the lock is reported rather than ignored.
+	deps := []string{"filippo.io/edwards25519", "lukechampine.com/blake3"}
+	for m := range lock.Dependencies {
+		if !slices.Contains(deps, m) {
+			deps = append(deps, m)
+		}
+	}
+	slices.Sort(deps)
+	for _, m := range deps {
 		x := Target{Name: m, Label: m}
 		if d, ok := lock.Dependencies[m]; ok && d.Version != "" {
 			x.Version, x.Source = d.Version, "UPSTREAM.lock dependencies"

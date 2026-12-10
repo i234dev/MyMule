@@ -7,7 +7,13 @@
     "module_version": "v0.0.1-go1.27.5.linux-amd64",
     "h1": "h1:sPYjVmg/vHAi/rEghTfQ5CSKqd8QbAv6L5gH4KGPkms=",
     "license": "BSD-3-Clause (Go Authors), third_party/gen/tls/LICENSE",
-    "copied": ["src/crypto/tls", "src/crypto/internal/fips140/tls13/tls13.go", "src/crypto/internal/fips140/tls12/tls12.go", "src/internal/byteorder/byteorder.go", "src/crypto/internal/fips140deps/byteorder/byteorder.go"]
+    "copied": [
+      "src/crypto/tls",
+      "src/crypto/internal/fips140/tls13/tls13.go",
+      "src/crypto/internal/fips140/tls12/tls12.go",
+      "src/internal/byteorder/byteorder.go",
+      "src/crypto/internal/fips140deps/byteorder/byteorder.go"
+    ]
   },
   "quic-go": {
     "module": "github.com/quic-go/quic-go",
@@ -16,15 +22,55 @@
     "h1": "h1:NCsBBGZrI2HZC6aKt4I89T5i4Crt39EYNqkh0w2Wgmg=",
     "gomod_h1": "h1:RAro2j2yN9a9EiPACLHT9IB2NXCvGQmmo/alT0yYI0w=",
     "license": "MIT (the quic-go authors & Google, Inc.), third_party/gen/quic/LICENSE",
-    "excluded_dirs": ["http3", "interop", "example", "integrationtests", "metrics", ".github", ".clusterfuzzlite", "assets"]
+    "excluded_dirs": [
+      "http3",
+      "interop",
+      "example",
+      "integrationtests",
+      "metrics",
+      ".github",
+      ".clusterfuzzlite",
+      "assets"
+    ]
   },
   "dependencies": {
-    "filippo.io/edwards25519": {"version": "v1.2.0", "h1": "h1:crnVqOiS4jqYleHd9vaKZ+HKtHfllngJIiOpNpoJsjo=", "license": "BSD-3-Clause", "use": "strict Ed25519 point checks (canonical, on curve, small order)"},
-    "lukechampine.com/blake3": {"version": "v1.5.3", "h1": "h1:q4Ru9Zisjt/knP3KQYuk63VDPnREbSOA6cuL6UwrDlI=", "license": "MIT", "use": "H(ctx, data) = BLAKE3 derive_key, keyed XOF"}
+    "filippo.io/edwards25519": {
+      "version": "v1.2.0",
+      "h1": "h1:crnVqOiS4jqYleHd9vaKZ+HKtHfllngJIiOpNpoJsjo=",
+      "license": "BSD-3-Clause",
+      "use": "strict Ed25519 point checks (canonical, on curve, small order)"
+    },
+    "lukechampine.com/blake3": {
+      "version": "v1.5.3",
+      "h1": "h1:q4Ru9Zisjt/knP3KQYuk63VDPnREbSOA6cuL6UwrDlI=",
+      "license": "MIT",
+      "use": "H(ctx, data) = BLAKE3 derive_key, keyed XOF"
+    },
+    "github.com/klauspost/cpuid/v2": {
+      "version": "v2.0.9",
+      "h1": "h1:lgaqFMSdTdQYdZ04uHyN2d/eKdOMyi2YLSvlQIBFYa4=",
+      "license": "MIT",
+      "use": "indirect, required by lukechampine.com/blake3 for CPU feature detection"
+    }
   },
   "references": {
-    "quic-go-ton": {"repo": "https://github.com/xssnick/quic-go-ton", "commit": "f2ad8f940a32710ceb590a1a3005834f244bcfe1", "license": "MIT", "use": "design of the RFC 7250 patch (tls/rpk.go and // RPK hooks)"},
-    "go-iroh": {"repo": "https://github.com/tmc/go-iroh", "commit": "a49b25e4cbb533e14bc7449d6f958c5add5c86b7", "license": "MIT", "use": "shim approach for GOROOT-private packages; future resumption design"}
+    "quic-go-ton": {
+      "repo": "https://github.com/xssnick/quic-go-ton",
+      "commit": "f2ad8f940a32710ceb590a1a3005834f244bcfe1",
+      "license": "MIT",
+      "use": "design of the RFC 7250 patch (tls/rpk.go and // RPK hooks)"
+    },
+    "go-iroh": {
+      "repo": "https://github.com/tmc/go-iroh",
+      "commit": "a49b25e4cbb533e14bc7449d6f958c5add5c86b7",
+      "license": "MIT",
+      "use": "shim approach for GOROOT-private packages; future resumption design"
+    }
   },
-  "ed3k_spec": {"repo": "https://github.com/ed3k-protocol/ed3k-spec", "commit": "6609a35e2637ce11ed8d4b198c8901e4479510a8", "version": "draft 0.2, wire version 1", "license": "public domain"}
+  "ed3k_spec": {
+    "repo": "https://github.com/ed3k-protocol/ed3k-spec",
+    "commit": "6609a35e2637ce11ed8d4b198c8901e4479510a8",
+    "version": "draft 0.2, wire version 1",
+    "license": "public domain"
+  }
 }

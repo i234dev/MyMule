@@ -162,3 +162,4 @@ are numbered `009x` and recorded in EXCLUSIONS.md.
 | QUIC-002 (datagram binding) | Injects a writer per connection, passes validated destination state, rejects address-family changes and runs admission before Accept. Stateless packets still use the wrapped socket. |
 | QUIC-003 (connection liveness) | Exposes a QUIC PING, processed packet count and open bidirectional stream state for duplicate connection handling. |
 | QUIC-004 (path probe budget) | Fits path probes to unvalidated wire credit and follows a short probe with an expanded one before accepting the new path. The client pads its active-path response so the server can send the expanded follow-up. |
+| QUIC-005 (route credit) | Checks decoded direction against QUIC perspective, grants wire credit only on routes needing validation, and keeps token-based validation separate from the UDP writer. |

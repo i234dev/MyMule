@@ -31,20 +31,24 @@ type Socket struct {
 
 	// Read a whole UDP payload before enforcing the format limit. This also
 	// avoids short-buffer errors on platforms that report UDP truncation.
-	readBuffer [1 << 16]byte
-	incoming   assembly
-	mu         sync.Mutex
-	outbound   map[netip.AddrPort]map[[identity.ObfIDSize]byte]int
-	credit     map[netip.AddrPort]*list.Element
-	credits    list.List
-	ids        map[datagramID]struct{}
-	idExpiry   list.List
+	readBuffer    [1 << 16]byte
+	lastDirection byte
+	lastWireSize  int
+	incoming      assembly
+	mu            sync.Mutex
+	outbound      map[netip.AddrPort]map[[identity.ObfIDSize]byte]int
+	credit        map[netip.AddrPort]*list.Element
+	credits       list.List
+	activeCredit  list.List
+	ids           map[datagramID]*list.Element
+	idExpiry      list.List
 }
 
 type addressCredit struct {
 	addr    netip.AddrPort
 	bytes   int
 	expires time.Time
+	active  bool
 }
 
 type datagramID struct {
@@ -67,7 +71,7 @@ func Wrap(pc net.PacketConn, node [identity.NodeIDSize]byte, name string) (*Sock
 		PacketConn: pc, codec: c, local: identity.ObfID(node),
 		outbound: make(map[netip.AddrPort]map[[identity.ObfIDSize]byte]int),
 		credit:   make(map[netip.AddrPort]*list.Element),
-		ids:      make(map[datagramID]struct{}),
+		ids:      make(map[datagramID]*list.Element),
 	}, nil
 }
 
@@ -124,10 +128,21 @@ func (s *Socket) ReadFrom(dst []byte) (int, net.Addr, error) {
 		if len(body) == 0 || len(body) > len(dst) {
 			continue
 		}
-		if direction == toAcceptor {
-			s.addCredit(source, wireBytes, now)
-		}
+		s.lastDirection, s.lastWireSize = direction, wireBytes
 		return copy(dst, body), addr, nil
+	}
+}
+
+// LastDatagram is read by QUIC on the same goroutine as ReadFrom.
+func (s *Socket) LastDatagram() (bool, int) {
+	return s.lastDirection == toAcceptor, s.lastWireSize
+}
+
+// CreditDatagram is called only when QUIC routes server-side bytes to a
+// path that has not been validated.
+func (s *Socket) CreditDatagram(addr net.Addr, n int) {
+	if key, ok := udpAddr(addr); ok && n > 0 {
+		s.addCredit(key, n, time.Now())
 	}
 }
 
@@ -168,10 +183,8 @@ func (s *Socket) addCredit(addr netip.AddrPort, n int, now time.Time) {
 	defer s.mu.Unlock()
 	e := s.credit[addr]
 	if e == nil {
-		if s.credits.Len() >= maxCreditAddresses {
-			old := s.credits.Front()
-			delete(s.credit, old.Value.(*addressCredit).addr)
-			s.credits.Remove(old)
+		if len(s.credit) >= maxCreditAddresses && !s.evictCredit(now) {
+			return
 		}
 		e = s.credits.PushBack(&addressCredit{addr: addr})
 		s.credit[addr] = e
@@ -179,13 +192,40 @@ func (s *Socket) addCredit(addr netip.AddrPort, n int, now time.Time) {
 	c := e.Value.(*addressCredit)
 	if !now.Before(c.expires) {
 		c.bytes = 0
+		if c.active {
+			s.activeCredit.Remove(e)
+			c.active = false
+			e = s.credits.PushBack(c)
+			s.credit[addr] = e
+		}
 	}
 	c.bytes = min(maxCredit, c.bytes+3*n)
 	c.expires = now.Add(creditLifetime)
-	s.credits.MoveToBack(e)
+	if c.active {
+		s.activeCredit.MoveToBack(e)
+	} else {
+		s.credits.MoveToBack(e)
+	}
 }
 
-func (s *Socket) reserve(addr netip.AddrPort, n int, now time.Time) bool {
+// Prefer expired entries, then speculative entries. New sources never
+// displace an unexpired route that has already served a connection.
+func (s *Socket) evictCredit(now time.Time) bool {
+	queue := &s.credits
+	old := queue.Front()
+	active := s.activeCredit.Front()
+	if active != nil && !now.Before(active.Value.(*addressCredit).expires) {
+		queue, old = &s.activeCredit, active
+	}
+	if old == nil {
+		return false
+	}
+	delete(s.credit, old.Value.(*addressCredit).addr)
+	queue.Remove(old)
+	return true
+}
+
+func (s *Socket) reserve(addr netip.AddrPort, n int, now time.Time, live bool) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e := s.credit[addr]
@@ -197,6 +237,13 @@ func (s *Socket) reserve(addr netip.AddrPort, n int, now time.Time) bool {
 		return false
 	}
 	c.bytes -= n
+	if live && !c.active {
+		s.credits.Remove(e)
+		c.active = true
+		// Insertion must maintain expiration order in the protected queue.
+		c.expires = now.Add(creditLifetime)
+		s.credit[addr] = s.activeCredit.PushBack(c)
+	}
 	return true
 }
 
@@ -232,11 +279,11 @@ func (s *Socket) SetWriteBuffer(size int) error {
 	return errors.New("ed3k: UDP socket does not expose a send buffer")
 }
 
-func (s *Socket) fragmentID(addr netip.AddrPort, now time.Time) (byte, bool) {
+func (s *Socket) fragmentID(addr netip.AddrPort, now time.Time) *idLease {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for first := s.idExpiry.Front(); first != nil; first = s.idExpiry.Front() {
-		lease := first.Value.(idLease)
+		lease := first.Value.(*idLease)
 		if now.Before(lease.expires) {
 			break
 		}
@@ -244,24 +291,24 @@ func (s *Socket) fragmentID(addr netip.AddrPort, now time.Time) (byte, bool) {
 		s.idExpiry.Remove(first)
 	}
 	if len(s.ids) >= maxFragmentIDs {
-		return 0, false
+		return nil
 	}
 	start := byte(mathrand.IntN(256))
 	for i := range 256 {
 		key := datagramID{addr, start + byte(i)}
 		if _, used := s.ids[key]; !used {
-			s.ids[key] = struct{}{}
-			s.idExpiry.PushBack(idLease{key, now.Add(fragmentLifetime)})
-			return key.id, true
+			lease := &idLease{key, now.Add(fragmentLifetime)}
+			s.ids[key] = s.idExpiry.PushBack(lease)
+			return lease
 		}
 	}
-	return 0, false
+	return nil
 }
 
 // Writer is a per-connection sender. Server writes are charged to the
 // destination until QUIC validates that path.
 func (s *Socket) Writer(isClient bool, peer [identity.NodeIDSize]byte) func([]byte, net.Addr, bool) error {
-	w := sender{socket: s, id: s.local, direction: fromAcceptor}
+	w := sender{socket: s, id: s.local, direction: fromAcceptor, live: true}
 	if isClient {
 		w.id = identity.ObfID(peer)
 		w.direction = toAcceptor
@@ -281,6 +328,7 @@ type sender struct {
 	socket    *Socket
 	id        [identity.ObfIDSize]byte
 	direction byte
+	live      bool
 
 	mu       sync.Mutex
 	attempts [4]uint8
@@ -294,15 +342,19 @@ func (w *sender) write(p []byte, addr net.Addr, validated bool) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	now := time.Now()
-	onWire := w.shape(p, destination, now)
+	onWire, lease := w.shape(p, destination, now)
 	size := 0
 	for _, piece := range onWire {
 		size += len(piece)
 	}
-	if w.direction == fromAcceptor && !validated && !w.socket.reserve(destination, size, now) {
+	if w.direction == fromAcceptor && !validated && !w.socket.reserve(destination, size, now, w.live) {
 		// An unfragmented, unpadded datagram can still fit the budget.
 		// If even it exceeds the budget, QUIC will treat it as lost.
-		if !w.socket.reserve(destination, len(p)+overhead, now) {
+		if lease != nil {
+			w.socket.releaseFragmentID(lease)
+			lease = nil
+		}
+		if !w.socket.reserve(destination, len(p)+overhead, now, w.live) {
 			return nil
 		}
 		k := data
@@ -311,8 +363,15 @@ func (w *sender) write(p []byte, addr net.Addr, validated bool) error {
 		}
 		onWire = [][]byte{w.socket.codec.seal(nil, w.id, w.direction, randomSalt(), k, nil, p)}
 	}
-	for _, piece := range onWire {
+	for i, piece := range onWire {
 		n, err := w.socket.PacketConn.WriteTo(piece, addr)
+		if i == 0 && lease != nil {
+			if n > 0 {
+				w.attempts[(p[0]>>4)&3]++
+			} else {
+				w.socket.releaseFragmentID(lease)
+			}
+		}
 		if err != nil {
 			return err
 		}
@@ -323,15 +382,23 @@ func (w *sender) write(p []byte, addr net.Addr, validated bool) error {
 	return nil
 }
 
-func (w *sender) shape(p []byte, addr netip.AddrPort, now time.Time) [][]byte {
+func (s *Socket) releaseFragmentID(lease *idLease) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.ids[lease.key]; e != nil && e.Value == lease {
+		s.idExpiry.Remove(e)
+		delete(s.ids, lease.key)
+	}
+}
+
+func (w *sender) shape(p []byte, addr netip.AddrPort, now time.Time) ([][]byte, *idLease) {
 	if p[0]&0x80 == 0 {
-		return [][]byte{w.packet(data, p)}
+		return [][]byte{w.packet(data, p)}, nil
 	}
 	packetType := (p[0] >> 4) & 3 // QUIC v1 long header (RFC 9000 §17.2).
-	if len(p) >= 4 && w.attempts[packetType] < 2 {
-		w.attempts[packetType]++
-		id, ok := w.socket.fragmentID(addr, now)
-		if ok {
+	if len(p) >= 4 && len(p) <= InitialWireLimit-overhead-2 && w.attempts[packetType] < 2 {
+		lease := w.socket.fragmentID(addr, now)
+		if lease != nil {
 			total := 2 + mathrand.IntN(min(4, len(p))-1)
 			pieces := make([][]byte, 0, total)
 			for i := range total {
@@ -340,15 +407,15 @@ func (w *sender) shape(p []byte, addr netip.AddrPort, now time.Time) [][]byte {
 					size = 1 + mathrand.IntN(len(p)-left)
 				}
 				body := make([]byte, 2+size)
-				body[0], body[1] = id, byte(i<<4|total)
+				body[0], body[1] = lease.key.id, byte(i<<4|total)
 				copy(body[2:], p[:size])
 				pieces = append(pieces, w.packet(fragment, body))
 				p = p[size:]
 			}
-			return pieces
+			return pieces, lease
 		}
 	}
-	return [][]byte{w.packet(handshake, p)}
+	return [][]byte{w.packet(handshake, p)}, nil
 }
 
 func (w *sender) packet(k kind, p []byte) []byte {

@@ -836,7 +836,7 @@ func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error
 	conn = s.newConn(
 		ctx,
 		cancel,
-		newSendConn(s.conn, p.remoteAddr, p.info, s.logger).configureDatagramWriter(config, clientAddrVerified),
+		newSendConn(s.conn, p.remoteAddr, p.info, s.logger).configureDatagramWriter(config),
 		s.tr,
 		origDestConnID,
 		retrySrcConnID,

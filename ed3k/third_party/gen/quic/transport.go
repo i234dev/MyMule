@@ -269,7 +269,7 @@ func (t *Transport) dial(ctx context.Context, addr net.Addr, host string, tlsCon
 	tlsConf = tlsConf.Clone()
 	setTLSConfigServerName(tlsConf, addr, host)
 	return t.doDial(ctx,
-		newSendConn(t.conn, addr, udp.PacketInfo{}, utils.DefaultLogger).configureDatagramWriter(conf, false),
+		newSendConn(t.conn, addr, udp.PacketInfo{}, utils.DefaultLogger).configureDatagramWriter(conf),
 		tlsConf,
 		conf,
 		0,
@@ -529,7 +529,15 @@ func (t *Transport) close(e error) {
 	}
 }
 
+// datagramBinding passes the metadata of the last decoded datagram on the
+// transport's single read loop. QUIC decides whether that datagram adds credit.
+type datagramBinding interface {
+	LastDatagram() (toServer bool, wireBytes int)
+	CreditDatagram(net.Addr, int)
+}
+
 func (t *Transport) listen(conn udp.Conn) {
+	binding, bound := t.Conn.(datagramBinding)
 	for {
 		p, err := conn.ReadPacket()
 		//nolint:staticcheck // SA1019 ignore this!
@@ -554,14 +562,19 @@ func (t *Transport) listen(conn udp.Conn) {
 			t.close(err)
 			return
 		}
-		t.handlePacket(receivedPacket{
+		packet := receivedPacket{
 			buffer:     p.Buffer,
 			remoteAddr: p.RemoteAddr,
 			rcvTime:    p.RcvTime,
 			data:       p.Data,
 			ecn:        p.ECN,
 			info:       p.Info,
-		})
+		}
+		if bound {
+			packet.wireToServer, packet.wireSize = binding.LastDatagram()
+			packet.wireCredit = binding.CreditDatagram
+		}
+		t.handlePacket(packet)
 	}
 }
 
@@ -649,6 +662,17 @@ func (t *Transport) handleLongHeaderPacket(p receivedPacket) {
 		}
 		p.buffer.MaybeRelease()
 		return
+	}
+	if p.wireCredit != nil {
+		if !p.wireToServer {
+			p.buffer.MaybeRelease()
+			return
+		}
+		// Unknown long headers can receive Retry or version negotiation.
+		// Grant their credit once, before the server either replies or
+		// assigns the datagram to a connection.
+		p.wireCredit(p.remoteAddr, p.wireSize)
+		p.wireSize = 0
 	}
 	t.server.handlePacket(p)
 }

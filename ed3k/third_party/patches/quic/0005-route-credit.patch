@@ -1,0 +1,208 @@
+ed3k QUIC-005: account for wire traffic by role and validation state.
+
+Upstream files: connection.go, send_conn.go, server.go, transport.go.
+
+Use binding metadata to restrict receive credit to server traffic needing
+path validation. Address tokens do not exempt a route from the UDP
+budget. The standalone QUIC profile retains its upstream token handling.
+
+--- a/quic/connection.go
++++ b/quic/connection.go
+@@ -55,6 +55,10 @@
+ 
+ 	ecn protocol.ECN
+ 
++	wireCredit   func(net.Addr, int)
++	wireSize     int
++	wireToServer bool
++
+ 	info udp.PacketInfo // only valid if the contained IP address is valid
+ }
+ 
+@@ -1004,11 +1008,13 @@
+ 			c.queueControlFrame(cf)
+ 		}
+ 	}
+-	token, err := c.tokenGenerator.NewToken(c.conn.RemoteAddr(), c.rttStats.SmoothedRTT(), c.version)
+-	if err != nil {
+-		return err
++	if c.config.NewDatagramWriter == nil {
++		token, err := c.tokenGenerator.NewToken(c.conn.RemoteAddr(), c.rttStats.SmoothedRTT(), c.version)
++		if err != nil {
++			return err
++		}
++		c.queueControlFrame(&wire.NewTokenFrame{Token: token})
+ 	}
+-	c.queueControlFrame(&wire.NewTokenFrame{Token: token})
+ 	c.queueControlFrame(&wire.HandshakeDoneFrame{})
+ 	return nil
+ }
+@@ -1078,6 +1084,9 @@
+ 	datagramPayloadChecksum qlog.DatagramPayloadChecksum, // only for logging
+ 	path pathID, // only for logging
+ ) (wasProcessed bool, _ error) {
++	if rp.wireCredit != nil && rp.wireToServer != (c.perspective == protocol.PerspectiveServer) {
++		return false, nil
++	}
+ 	if c.config.NewDatagramWriter != nil {
+ 		from, okFrom := rp.remoteAddr.(*net.UDPAddr)
+ 		active, okActive := c.conn.RemoteAddr().(*net.UDPAddr)
+@@ -1088,6 +1097,10 @@
+ 			return false, nil
+ 		}
+ 	}
++	if rp.wireSize > 0 && wire.IsLongHeaderPacket(rp.data[0]) {
++		c.creditIncomingDatagram(rp)
++		rp.wireSize = 0
++	}
+ 	c.sentPacketHandler.ReceivedBytes(rp.Size(), rp.rcvTime)
+ 
+ 	if wire.IsVersionNegotiationPacket(rp.data) {
+@@ -1318,6 +1331,7 @@
+ 			})
+ 		}
+ 	}
++	c.creditIncomingDatagram(p)
+ 	isNonProbing, pathChallenge, err := c.handleUnpackedShortHeaderPacket(destConnID, pn, data, p.ecn, p.rcvTime, log)
+ 	if err != nil {
+ 		return false, err
+@@ -1350,13 +1364,14 @@
+ 	}
+ 	c.pathManager.SwitchToPath(p.remoteAddr)
+ 	c.connIDManager.SwitchToPath(path)
+-	// After validating a new client address, the server should send a new token.
+-	// It uses the RTT measured before the RTT stats are reset for the new path.
+-	token, err := c.tokenGenerator.NewToken(p.remoteAddr, c.rttStats.SmoothedRTT(), c.version)
+-	if err != nil {
+-		return true, err
++	if c.config.NewDatagramWriter == nil {
++		// Measure RTT before resetting it for the new path.
++		token, err := c.tokenGenerator.NewToken(p.remoteAddr, c.rttStats.SmoothedRTT(), c.version)
++		if err != nil {
++			return true, err
++		}
++		c.queueControlFrame(&wire.NewTokenFrame{Token: token})
+ 	}
+-	c.queueControlFrame(&wire.NewTokenFrame{Token: token})
+ 	initialPacketSize := protocol.ByteCount(cmp.Or(c.config.InitialPacketSize, protocol.MinInitialPacketSize))
+ 	c.sentPacketHandler.MigratedPath(p.rcvTime, initialPacketSize)
+ 	c.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(initialPacketSize)))
+@@ -1372,6 +1387,21 @@
+ 	return true, nil
+ }
+ 
++// creditIncomingDatagram only counts bytes on a server path that still
++// needs validation. Traffic on an established path cannot fund another flight.
++func (c *Conn) creditIncomingDatagram(p receivedPacket) {
++	if p.wireSize == 0 || p.wireCredit == nil || !p.wireToServer {
++		return
++	}
++	if sc, ok := c.conn.(*sconn); ok {
++		active := sc.remoteAddrInfo.Load()
++		if active.validated && addrsEqual(active.addr, p.remoteAddr) {
++			return
++		}
++	}
++	p.wireCredit(p.remoteAddr, p.wireSize)
++}
++
+ func (c *Conn) packIncomingPathProbe(connID protocol.ConnectionID, frames []ackhandler.Frame, addr net.Addr) (shortHeaderPacket, *udp.PacketBuffer, error) {
+ 	if limit := c.config.UnvalidatedDatagramSize; limit != nil && limit(addr) < int(protocol.MinInitialPacketSize) {
+ 		if packer, ok := c.packer.(*packetPacker); ok {
+--- a/quic/send_conn.go
++++ b/quic/send_conn.go
+@@ -72,13 +72,11 @@
+ 	return sc
+ }
+ 
+-// configureDatagramWriter is called before the send queue starts.
+-func (c *sconn) configureDatagramWriter(config *Config, validated bool) *sconn {
++// configureDatagramWriter is called before the send queue starts. A
++// token used by QUIC does not validate the UDP binding's route.
++func (c *sconn) configureDatagramWriter(config *Config) *sconn {
+ 	if config.NewDatagramWriter != nil {
+ 		c.dgramWriter = config.NewDatagramWriter()
+-		if validated {
+-			c.validateRemoteAddr()
+-		}
+ 	}
+ 	return c
+ }
+--- a/quic/server.go
++++ b/quic/server.go
+@@ -836,7 +836,7 @@
+ 	conn = s.newConn(
+ 		ctx,
+ 		cancel,
+-		newSendConn(s.conn, p.remoteAddr, p.info, s.logger).configureDatagramWriter(config, clientAddrVerified),
++		newSendConn(s.conn, p.remoteAddr, p.info, s.logger).configureDatagramWriter(config),
+ 		s.tr,
+ 		origDestConnID,
+ 		retrySrcConnID,
+--- a/quic/transport.go
++++ b/quic/transport.go
+@@ -269,7 +269,7 @@
+ 	tlsConf = tlsConf.Clone()
+ 	setTLSConfigServerName(tlsConf, addr, host)
+ 	return t.doDial(ctx,
+-		newSendConn(t.conn, addr, udp.PacketInfo{}, utils.DefaultLogger).configureDatagramWriter(conf, false),
++		newSendConn(t.conn, addr, udp.PacketInfo{}, utils.DefaultLogger).configureDatagramWriter(conf),
+ 		tlsConf,
+ 		conf,
+ 		0,
+@@ -529,7 +529,15 @@
+ 	}
+ }
+ 
++// datagramBinding passes the metadata of the last decoded datagram on the
++// transport's single read loop. QUIC decides whether that datagram adds credit.
++type datagramBinding interface {
++	LastDatagram() (toServer bool, wireBytes int)
++	CreditDatagram(net.Addr, int)
++}
++
+ func (t *Transport) listen(conn udp.Conn) {
++	binding, bound := t.Conn.(datagramBinding)
+ 	for {
+ 		p, err := conn.ReadPacket()
+ 		//nolint:staticcheck // SA1019 ignore this!
+@@ -554,14 +562,19 @@
+ 			t.close(err)
+ 			return
+ 		}
+-		t.handlePacket(receivedPacket{
++		packet := receivedPacket{
+ 			buffer:     p.Buffer,
+ 			remoteAddr: p.RemoteAddr,
+ 			rcvTime:    p.RcvTime,
+ 			data:       p.Data,
+ 			ecn:        p.ECN,
+ 			info:       p.Info,
+-		})
++		}
++		if bound {
++			packet.wireToServer, packet.wireSize = binding.LastDatagram()
++			packet.wireCredit = binding.CreditDatagram
++		}
++		t.handlePacket(packet)
+ 	}
+ }
+ 
+@@ -650,6 +663,17 @@
+ 		p.buffer.MaybeRelease()
+ 		return
+ 	}
++	if p.wireCredit != nil {
++		if !p.wireToServer {
++			p.buffer.MaybeRelease()
++			return
++		}
++		// Unknown long headers can receive Retry or version negotiation.
++		// Grant their credit once, before the server either replies or
++		// assigns the datagram to a connection.
++		p.wireCredit(p.remoteAddr, p.wireSize)
++		p.wireSize = 0
++	}
+ 	t.server.handlePacket(p)
+ }
+ 

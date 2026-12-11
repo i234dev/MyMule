@@ -225,32 +225,83 @@ func TestWireAmplificationAcrossRoutes(t *testing.T) {
 }
 
 func TestFragmentFallback(t *testing.T) {
-	s, _ := Wrap(&recordedSocket{}, [identity.NodeIDSize]byte{}, "")
+	pc := &recordedSocket{}
+	s, _ := Wrap(pc, [identity.NodeIDSize]byte{}, "")
 	w := sender{socket: s}
-	addr := netip.MustParseAddrPort("192.0.2.1:4662")
+	addr := net.UDPAddrFromAddrPort(netip.MustParseAddrPort("192.0.2.1:4662"))
 	p := append([]byte{0xc3}, make([]byte, 1199)...)
-	now := time.Now()
 	ids := make(map[byte]bool)
 	for attempt := range 3 {
-		out := w.shape(p, addr, now)
+		pc.out = nil
+		if err := w.write(p, addr, true); err != nil {
+			t.Fatal(err)
+		}
 		if attempt == 2 {
-			if len(out) != 1 {
-				t.Fatal("third flight did not fall back to whole handshake")
+			if len(pc.out) != 1 {
+				t.Fatal("third transmission did not fall back to whole handshake")
 			}
-			k, body, ok := s.codec.open(out[0], w.id, w.direction)
+			k, body, ok := s.codec.open(pc.out[0], w.id, w.direction)
 			if !ok || k != handshake || !bytes.Equal(body, p) {
 				t.Fatal("whole handshake changed the packet")
 			}
 			continue
 		}
-		if len(out) < 2 || len(out) > 4 {
-			t.Fatalf("%d pieces in attempt %d", len(out), attempt)
+		if len(pc.out) < 2 || len(pc.out) > 4 {
+			t.Fatalf("%d pieces in attempt %d", len(pc.out), attempt)
 		}
-		k, body, ok := s.codec.open(out[0], w.id, w.direction)
+		k, body, ok := s.codec.open(pc.out[0], w.id, w.direction)
 		if !ok || k != fragment || ids[body[0]] {
 			t.Fatal("fragment ID reused within three seconds")
 		}
 		ids[body[0]] = true
+	}
+}
+
+func TestUnsentFragmentsLeaveRetryAndIDAvailable(t *testing.T) {
+	s, _ := Wrap(&recordedSocket{}, [identity.NodeIDSize]byte{}, "")
+	w := sender{socket: s, direction: fromAcceptor}
+	addr := net.UDPAddrFromAddrPort(netip.MustParseAddrPort("192.0.2.1:4662"))
+	p := append([]byte{0xc3}, make([]byte, 1199)...)
+	if err := w.write(p, addr, false); err != nil {
+		t.Fatal(err)
+	}
+	if w.attempts[0] != 0 || len(s.ids) != 0 {
+		t.Fatal("a flight blocked by the wire budget consumed an attempt or a fragment ID")
+	}
+}
+
+func TestMaximumDatagramStaysWithinWireLimit(t *testing.T) {
+	pc := &recordedSocket{}
+	s, _ := Wrap(pc, [identity.NodeIDSize]byte{}, "")
+	w := sender{socket: s}
+	addr := net.UDPAddrFromAddrPort(netip.MustParseAddrPort("192.0.2.1:4662"))
+	p := append([]byte{0xc3}, make([]byte, InitialWireLimit-overhead-1)...)
+	if err := w.write(p, addr, true); err != nil {
+		t.Fatal(err)
+	}
+	if len(pc.out) != 1 || len(pc.out[0]) > InitialWireLimit {
+		t.Fatalf("near-limit handshake produced %d datagrams", len(pc.out))
+	}
+}
+
+func TestCreditEvictionProtectsLiveRoute(t *testing.T) {
+	s, _ := Wrap(&recordedSocket{}, [identity.NodeIDSize]byte{}, "")
+	now := time.Now()
+	path := netip.MustParseAddrPort("192.0.2.1:4662")
+	s.addCredit(path, 500, now)
+	if !s.reserve(path, 100, now, true) {
+		t.Fatal("live route did not get its wire credit")
+	}
+	for i := range maxCreditAddresses {
+		addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{198, 51, byte(i >> 8), byte(i)}), 4662)
+		s.addCredit(addr, 100, now)
+	}
+	if !s.reserve(path, 100, now, true) {
+		t.Fatal("a fresh source evicted a live route")
+	}
+	s.addCredit(netip.MustParseAddrPort("203.0.113.1:4662"), 100, now.Add(creditLifetime))
+	if _, found := s.credit[path]; found {
+		t.Fatal("expired live route was not reclaimed")
 	}
 }
 

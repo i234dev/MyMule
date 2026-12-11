@@ -123,8 +123,9 @@ Phase 2: keep the datagram codec, reassembly and admission policy in handwritten
 QUIC-002 introduces the per-connection datagram writer, address validation and migration hooks
 used by the binding. QUIC-003 exposes liveness and stream state for duplicate connections.
 QUIC-004 keeps path probes within the unvalidated wire budget. Keep plain QUIC available
-explicitly for the independent §4.1 interop
-harness. Account for UDP bytes on each unvalidated peer address, including fragment overhead
+in builds tagged `ed3k_interop` for the independent §4.1 interop harness.
+QUIC-005 routes receive credit using direction and actual wire size, and
+lifts the binding limit only after QUIC validates the path. Account for UDP bytes on each unvalidated peer address, including fragment overhead
 and padding. Only completed authenticated handshakes enter the connection budget.
 
 ## Rules (from the approval of 2026-12-11)

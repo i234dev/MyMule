@@ -55,6 +55,10 @@ type receivedPacket struct {
 
 	ecn protocol.ECN
 
+	wireCredit   func(net.Addr, int)
+	wireSize     int
+	wireToServer bool
+
 	info udp.PacketInfo // only valid if the contained IP address is valid
 }
 
@@ -1004,11 +1008,13 @@ func (c *Conn) handleHandshakeComplete(now monotime.Time) error {
 			c.queueControlFrame(cf)
 		}
 	}
-	token, err := c.tokenGenerator.NewToken(c.conn.RemoteAddr(), c.rttStats.SmoothedRTT(), c.version)
-	if err != nil {
-		return err
+	if c.config.NewDatagramWriter == nil {
+		token, err := c.tokenGenerator.NewToken(c.conn.RemoteAddr(), c.rttStats.SmoothedRTT(), c.version)
+		if err != nil {
+			return err
+		}
+		c.queueControlFrame(&wire.NewTokenFrame{Token: token})
 	}
-	c.queueControlFrame(&wire.NewTokenFrame{Token: token})
 	c.queueControlFrame(&wire.HandshakeDoneFrame{})
 	return nil
 }
@@ -1078,6 +1084,9 @@ func (c *Conn) handleOnePacket(
 	datagramPayloadChecksum qlog.DatagramPayloadChecksum, // only for logging
 	path pathID, // only for logging
 ) (wasProcessed bool, _ error) {
+	if rp.wireCredit != nil && rp.wireToServer != (c.perspective == protocol.PerspectiveServer) {
+		return false, nil
+	}
 	if c.config.NewDatagramWriter != nil {
 		from, okFrom := rp.remoteAddr.(*net.UDPAddr)
 		active, okActive := c.conn.RemoteAddr().(*net.UDPAddr)
@@ -1087,6 +1096,10 @@ func (c *Conn) handleOnePacket(
 		if !c.handshakeComplete && !addrsEqual(rp.remoteAddr, c.conn.RemoteAddr()) {
 			return false, nil
 		}
+	}
+	if rp.wireSize > 0 && wire.IsLongHeaderPacket(rp.data[0]) {
+		c.creditIncomingDatagram(rp)
+		rp.wireSize = 0
 	}
 	c.sentPacketHandler.ReceivedBytes(rp.Size(), rp.rcvTime)
 
@@ -1318,6 +1331,7 @@ func (c *Conn) handleShortHeaderPacket(
 			})
 		}
 	}
+	c.creditIncomingDatagram(p)
 	isNonProbing, pathChallenge, err := c.handleUnpackedShortHeaderPacket(destConnID, pn, data, p.ecn, p.rcvTime, log)
 	if err != nil {
 		return false, err
@@ -1350,13 +1364,14 @@ func (c *Conn) handleShortHeaderPacket(
 	}
 	c.pathManager.SwitchToPath(p.remoteAddr)
 	c.connIDManager.SwitchToPath(path)
-	// After validating a new client address, the server should send a new token.
-	// It uses the RTT measured before the RTT stats are reset for the new path.
-	token, err := c.tokenGenerator.NewToken(p.remoteAddr, c.rttStats.SmoothedRTT(), c.version)
-	if err != nil {
-		return true, err
+	if c.config.NewDatagramWriter == nil {
+		// Measure RTT before resetting it for the new path.
+		token, err := c.tokenGenerator.NewToken(p.remoteAddr, c.rttStats.SmoothedRTT(), c.version)
+		if err != nil {
+			return true, err
+		}
+		c.queueControlFrame(&wire.NewTokenFrame{Token: token})
 	}
-	c.queueControlFrame(&wire.NewTokenFrame{Token: token})
 	initialPacketSize := protocol.ByteCount(cmp.Or(c.config.InitialPacketSize, protocol.MinInitialPacketSize))
 	c.sentPacketHandler.MigratedPath(p.rcvTime, initialPacketSize)
 	c.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(initialPacketSize)))
@@ -1370,6 +1385,21 @@ func (c *Conn) handleShortHeaderPacket(
 		c.qlogger.RecordEvent(tupleAssignedEvent("", c.conn.LocalAddr(), p.remoteAddr))
 	}
 	return true, nil
+}
+
+// creditIncomingDatagram only counts bytes on a server path that still
+// needs validation. Traffic on an established path cannot fund another flight.
+func (c *Conn) creditIncomingDatagram(p receivedPacket) {
+	if p.wireSize == 0 || p.wireCredit == nil || !p.wireToServer {
+		return
+	}
+	if sc, ok := c.conn.(*sconn); ok {
+		active := sc.remoteAddrInfo.Load()
+		if active.validated && addrsEqual(active.addr, p.remoteAddr) {
+			return
+		}
+	}
+	p.wireCredit(p.remoteAddr, p.wireSize)
 }
 
 func (c *Conn) packIncomingPathProbe(connID protocol.ConnectionID, frames []ackhandler.Frame, addr net.Addr) (shortHeaderPacket, *udp.PacketBuffer, error) {

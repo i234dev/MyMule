@@ -72,13 +72,11 @@ func newSendConn(c udp.Conn, remote net.Addr, info udp.PacketInfo, logger utils.
 	return sc
 }
 
-// configureDatagramWriter is called before the send queue starts.
-func (c *sconn) configureDatagramWriter(config *Config, validated bool) *sconn {
+// configureDatagramWriter is called before the send queue starts. A
+// token used by QUIC does not validate the UDP binding's route.
+func (c *sconn) configureDatagramWriter(config *Config) *sconn {
 	if config.NewDatagramWriter != nil {
 		c.dgramWriter = config.NewDatagramWriter()
-		if validated {
-			c.validateRemoteAddr()
-		}
 	}
 	return c
 }

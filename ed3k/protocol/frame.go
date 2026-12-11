@@ -1,0 +1,171 @@
+// Package protocol implements ed3k/1 message framing and exchanges (§5).
+package protocol
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
+)
+
+// MaxBodySize is the size limit both on the wire and after decompression.
+const MaxBodySize = 1 << 20
+
+var (
+	// ErrHeader indicates an unparseable header. The connection must close with PROTOCOL.
+	ErrHeader = errors.New("ed3k: invalid frame header")
+	// ErrMalformed indicates a complete header followed by an invalid or short body.
+	ErrMalformed = errors.New("ed3k: malformed frame body")
+	// ErrUnsupported indicates an unsupported message type or zstd dictionary.
+	ErrUnsupported = errors.New("ed3k: unsupported message")
+)
+
+// Frame is one complete frame. Decode verifies and unmarshals its body on
+// demand so an unsupported type can be discarded without decompressing it.
+type Frame struct {
+	Type       Type
+	compressed bool
+	body       []byte
+}
+
+// ReadFrame consumes exactly one frame. It preserves any following raw bytes
+// and returns io.EOF at a clean frame boundary. On a body error it still
+// returns the type read from the header.
+func ReadFrame(r io.Reader) (Frame, error) {
+	tag, err := readVarint(r)
+	if err != nil {
+		return Frame{}, err
+	}
+	length, err := readVarint(r)
+	if err == io.EOF {
+		return Frame{}, ErrHeader
+	}
+	if err != nil {
+		return Frame{}, err
+	}
+	if length > MaxBodySize {
+		return Frame{}, ErrHeader
+	}
+	f := Frame{Type: Type(tag >> 1), compressed: tag&1 != 0}
+	if stream, ok := r.(interface{ ReceiveFINRemaining() (int64, bool) }); ok {
+		if remaining, known := stream.ReceiveFINRemaining(); known && int64(length) > remaining {
+			return f, ErrMalformed
+		}
+	}
+	f.body = make([]byte, int(length))
+	if _, err := io.ReadFull(r, f.body); err != nil {
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
+			return f, ErrMalformed
+		}
+		return f, err
+	}
+	return f, nil
+}
+
+func readVarint(r io.Reader) (value uint64, err error) {
+	var b [1]byte
+	for n := 0; n < binary.MaxVarintLen64; n++ {
+		if _, err := io.ReadFull(r, b[:]); err != nil {
+			if err == io.EOF && n != 0 {
+				err = ErrHeader
+			}
+			return 0, err
+		}
+		if n == binary.MaxVarintLen64-1 && b[0] > 1 {
+			return 0, ErrHeader
+		}
+		value |= uint64(b[0]&0x7f) << (7 * n)
+		if b[0] < 0x80 {
+			return value, nil
+		}
+	}
+	return 0, ErrHeader
+}
+
+// Decode verifies the frame body and decodes it as the supplied message type.
+func (f Frame) Decode(m proto.Message) error {
+	if t := TypeOf(m); t == 0 || f.Type != t {
+		return fmt.Errorf("%w: frame type %d", ErrUnsupported, f.Type)
+	}
+	body := f.body
+	if f.compressed {
+		var err error
+		body, err = decompressBody(body)
+		if err != nil {
+			return err
+		}
+	}
+	if err := (proto.UnmarshalOptions{RecursionLimit: 100}).Unmarshal(body, m); err != nil {
+		return fmt.Errorf("%w: %v", ErrMalformed, err)
+	}
+	// The Go protobuf decoder truncates uint32 varints. Check the original
+	// encoded values in the common messages before they enter the session.
+	if f.Type == TypeHello || f.Type == TypeError {
+		if err := checkCommonUint32(f.Type, body); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkCommonUint32(t Type, body []byte) error {
+	for len(body) != 0 {
+		num, typ, n := protowire.ConsumeTag(body)
+		if n < 0 {
+			return ErrMalformed
+		}
+		body = body[n:]
+		if typ == protowire.VarintType && (t == TypeHello && (num == 6 || num == 10) || t == TypeError && num == 2) {
+			value, _ := protowire.ConsumeVarint(body)
+			if value > math.MaxUint32 {
+				return ErrMalformed
+			}
+		}
+		n = protowire.ConsumeFieldValue(num, typ, body)
+		if n < 0 {
+			return ErrMalformed
+		}
+		body = body[n:]
+	}
+	return nil
+}
+
+// WriteFrame writes a message and its prefix. Set allowCompression to false
+// for messages that carry secrets alongside third-party content.
+func WriteFrame(w io.Writer, m proto.Message, allowCompression bool) error {
+	t := TypeOf(m)
+	if t == 0 {
+		return ErrUnsupported
+	}
+	if proto.Size(m) > MaxBodySize {
+		return ErrMalformed
+	}
+	body, err := proto.Marshal(m)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrMalformed, err)
+	}
+	tag := uint64(t) << 1
+	if allowCompression && len(body) >= 64 {
+		compressed, err := compressBody(body)
+		if err != nil {
+			return err
+		}
+		if len(compressed) < len(body) {
+			body, tag = compressed, tag|1
+		}
+	}
+	var prefix [2 * binary.MaxVarintLen64]byte
+	header := binary.AppendUvarint(prefix[:0], tag)
+	header = binary.AppendUvarint(header, uint64(len(body)))
+	// One write keeps a small message and its header together on the stream.
+	frame := append(header, body...)
+	n, err := w.Write(frame)
+	if err == nil && n != len(frame) {
+		return io.ErrShortWrite
+	}
+	return err
+}

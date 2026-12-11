@@ -128,6 +128,13 @@ QUIC-005 routes receive credit using direction and actual wire size, and
 lifts the binding limit only after QUIC validates the path. Account for UDP bytes on each unvalidated peer address, including fragment overhead
 and padding. Only completed authenticated handshakes enter the connection budget.
 
+Phase 3: keep framing, compression and Hello in the handwritten `protocol/` package.
+`proto/ed3k.proto` is the unmodified schema at the commit in UPSTREAM.lock.
+Regenerate `proto/ed3k.pb.go` with `proto/generate.sh` and the pinned tools. QUIC-006
+exposes stream opening time and unread length after FIN, confirms delivery of
+the Error sent for a malformed Hello, and lets the binding send PROTOCOL if
+the connection idles while Hello is pending.
+
 ## Rules (from the approval of 2026-12-11)
 
 1. TLS-006 belongs to phase 0 (QUIC-001 needs it). Phase 0 ends with a fork that behaves like

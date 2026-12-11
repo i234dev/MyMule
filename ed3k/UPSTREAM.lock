@@ -51,6 +51,18 @@
       "h1": "h1:lgaqFMSdTdQYdZ04uHyN2d/eKdOMyi2YLSvlQIBFYa4=",
       "license": "MIT",
       "use": "indirect, required by lukechampine.com/blake3 for CPU feature detection"
+    },
+    "github.com/klauspost/compress": {
+      "version": "v1.20.5",
+      "license": "BSD-3-Clause",
+      "use": "pure Go zstd encoding and bounded streaming decoding (§5.3)",
+      "h1": "h1:rJj5VjH4xQxbnLphg6eqUcDxRFCw1jpMdDY9qXlrwSs="
+    },
+    "google.golang.org/protobuf": {
+      "version": "v1.36.12",
+      "license": "BSD-3-Clause",
+      "use": "ed3k wire messages and matching protoc-gen-go code generation",
+      "h1": "h1:pJOKDDOyeXErUroCihFAd5LQuwXBSpVnKGrj5o/fwxc="
     }
   },
   "x": {
@@ -92,6 +104,12 @@
     "repo": "https://github.com/ed3k-protocol/ed3k-spec",
     "commit": "6609a35e2637ce11ed8d4b198c8901e4479510a8",
     "version": "draft 0.2, wire version 1",
-    "license": "public domain"
+    "license": "public domain",
+    "protobuf": {
+      "source": "proto/ed3k.proto",
+      "sha256": "62b83dd1edd509d22cb46301e60328fa80f871bbe49198c84fd152254678fb3e",
+      "protoc": "37.0",
+      "protoc-gen-go": "v1.36.12"
+    }
   }
 }

@@ -1,4 +1,4 @@
-# ed3k module: working contract (phases 0 and 1)
+# ed3k module: working contract (phases 0–2)
 
 Read this whole file before touching anything in `ed3k/`. It is the agreement every contributor
 (human or agent) follows. The approved plan is http://192.168.1.110/apks/ed3k-propuesta-v3.txt;
@@ -8,8 +8,9 @@ its corrections, approved on 2026-12-11, are summarised in "Rules" below.
 
 ed3k (spec: https://github.com/ed3k-protocol/ed3k-spec, commit in `UPSTREAM.lock`) is being added
 to MyMule. Phases 0 and 1 build only the transport foundation: QUIC v1 + TLS 1.3 with RFC 7250
-raw Ed25519 public keys, conforming to Protocol.md §4.1 (no quic-obfs yet: that is phase 2, do
-NOT start it).
+raw Ed25519 public keys, conforming to Protocol.md §4.1. The repository owner has approved
+phase 2 as proposed in the phase 0 and 1 closeout report: the datagram binding and connection budget
+of Protocol.md §§4.3–4.6. Later phases require separate approval.
 
 ## Isolation (hard rule)
 
@@ -28,7 +29,7 @@ ed3k/
   go.mod, go.sum          module mymule/ed3k
   UPSTREAM.lock           exact upstream inputs (versions, commits, h1 sums, licenses)
   CONTRACT.md             this file
-  testdata/               spec test vectors (vectors-v1-excerpt.md)
+  testdata/               full specification vectors (vectors-v1.md) and the original excerpt
   tools/upstream-sync/    the generator (Go, stdlib only)
   third_party/
     README.md             provenance, licenses, how to regenerate
@@ -43,7 +44,8 @@ ed3k/
       tlsdeps/fipsbyteorder/  crypto/internal/fips140deps/byteorder
       quic/               quic-go (package quic), minus excluded_dirs
   identity/               phase 1: node key, node ID (§6.1), strict Ed25519 (§4.1/§10.7)
-  transport/              phase 1: Dial/Listen QUIC+RPK per §4.1
+  transport/              QUIC+RPK transport and connection admission
+  internal/obfs/          phase 2: UDP datagram binding per §§4.3–4.5
   interop/                independent peers (OpenSSL libssl harness, quinn/rustls harness)
 ```
 
@@ -116,6 +118,14 @@ Added during phase 0 (accepted 2026-12-11):
 Phase 1 (TLS-002..005, see the plan): RFC 7250 messages; RPK profile with mandatory mutual
 authentication and mandatory Verify; strict Ed25519 (keys and CertificateVerify); no
 resumption/0-RTT. Never add `client_certificate_type` to CertificateRequest.
+
+Phase 2: keep the datagram codec, reassembly and admission policy in handwritten code.
+QUIC-002 introduces the per-connection datagram writer, address validation and migration hooks
+used by the binding. QUIC-003 exposes liveness and stream state for duplicate connections.
+QUIC-004 keeps path probes within the unvalidated wire budget. Keep plain QUIC available
+explicitly for the independent §4.1 interop
+harness. Account for UDP bytes on each unvalidated peer address, including fragment overhead
+and padding. Only completed authenticated handshakes enter the connection budget.
 
 ## Rules (from the approval of 2026-12-11)
 

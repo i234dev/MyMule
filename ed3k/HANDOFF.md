@@ -484,9 +484,11 @@ al ~88 %.
 ## 8. Información útil y trampas conocidas
 
 - **Vectores de prueba:** el fichero completo `tests/vectors-v1.md` NO está en el repositorio
-  público de la especificación; lo envió el autor de eMuleQt. `ed3k/testdata/vectors-v1-excerpt.md`
-  tiene las secciones que usan las fases 1 y 2 (identidad, firmas rechazadas, ofuscación con
-  datagramas completos). Para las fases 3 y siguientes, pide el fichero completo a el usuario.
+  público de la especificación; lo envió el autor de eMuleQt. Está entero en
+  `ed3k/testdata/vectors-v1.md`: 35 secciones, desde la identidad y la ofuscación hasta el
+  árbol BLAKE3, zstd, Kad, sets, salas, etc. Úsalo en todas las fases.
+  `ed3k/testdata/vectors-v1-excerpt.md` es solo el extracto que usaron los tests de las fases
+  1 y 2 (mismos valores).
 - **Referencias de diseño, solo de lectura** (fijadas en el lock):
   - quic-go-ton (https://github.com/xssnick/quic-go-ton, `f2ad8f9`): el diseño RPK base.
     Tiene fallos conocidos: Verify opcional, acepta un servidor sin CertificateRequest, y su

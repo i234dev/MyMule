@@ -1,0 +1,219 @@
+package transport
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"net"
+	"net/netip"
+	"testing"
+	"time"
+
+	"mymule/ed3k/identity"
+)
+
+// One over-budget host mints node-ID bans without limit.
+func TestRevBanGrowthFromBusyHost(t *testing.T) {
+	b := newConnectionBudget([identity.NodeIDSize]byte{}, false)
+	now := time.Unix(100, 0)
+	addr := netip.MustParseAddr("203.0.114.7")
+	const ids = 5000
+	for i := 0; i < ids; i++ {
+		id := [identity.NodeIDSize]byte{byte(i), byte(i >> 8), 9}
+		for j := 0; j <= nodeRate; j++ {
+			b.charge(id, addr, now)
+			now = now.Add(time.Millisecond)
+		}
+	}
+	t.Logf("one IPv4 address, %d handshakes in %v: bans=%d nodes=%d hosts=%d", ids*(nodeRate+1), now.Sub(time.Unix(100, 0)), len(b.bans), len(b.nodes), len(b.hosts))
+	if len(b.bans) != ids {
+		t.Fatalf("bans=%d", len(b.bans))
+	}
+}
+
+// Sustained demand just above the host rate admits nobody at all.
+func TestRevHostStarvation(t *testing.T) {
+	b := newConnectionBudget([identity.NodeIDSize]byte{}, false)
+	now := time.Unix(100, 0)
+	addr := netip.MustParseAddr("2001:4860:1:2::1")
+	admitted := 0
+	for i := 0; i < hostRate+600; i++ { // then one handshake per second for 10 minutes
+		id := [identity.NodeIDSize]byte{byte(i), byte(i >> 8), 7}
+		if i < hostRate {
+			b.charge(id, addr, now) // burst at t=0
+			continue
+		}
+		now = now.Add(time.Second)
+		if code, _ := b.charge(id, addr, now); code == CodeClosed {
+			admitted++
+		}
+	}
+	t.Logf("after the first %d: admitted %d of %d handshakes in 10 minutes at 60/min", hostRate, admitted, 600)
+	if admitted != 0 {
+		t.Fatalf("admitted=%d", admitted)
+	}
+}
+
+func orderedKeys(t *testing.T) (low, high *identity.NodeKey) {
+	a, b := newKey(t), newKey(t)
+	ai, bi := a.NodeID(), b.NodeID()
+	if bytes.Compare(ai[:], bi[:]) > 0 {
+		a, b = b, a
+	}
+	return a, b
+}
+
+func nodeWithKey(t *testing.T, key *identity.NodeKey) (*node, *net.UDPConn) {
+	pc := newUDP(t)
+	n := &node{key: key, rejected: make(chan rejection, 64)}
+	tr, err := NewTransport(pc, key, Config{OnRejected: func(a net.Addr, err error) { n.rejected <- rejection{a, err} }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.tr = tr
+	if n.ln, err = tr.Listen(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { n.ln.Close(); tr.Close() })
+	return n, pc
+}
+
+// A peer for which we hold an outgoing connection (we have the lower ID)
+// can pile up accepted connections that never drain.
+func TestRevLosersAccumulate(t *testing.T) {
+	low, high := orderedKeys(t)
+	srv, _ := nodeWithKey(t, low)
+	srv.tr.budget.wait = 300 * time.Millisecond
+	peer, _ := nodeWithKey(t, high)
+	dialAccept(t, srv.tr, peer) // srv -> peer, the connection both must keep
+	ctx := ctxT(t, 20*time.Second)
+	var clients, servers []*Conn
+	for i := 0; i < 8; i++ {
+		c, s := dialAccept(t, transportWithKey(t, high, Config{}), srv)
+		st, err := c.OpenStream(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.Write([]byte{1}) // never closed
+		clients, servers = append(clients, c), append(servers, s)
+	}
+	time.Sleep(2 * time.Second) // > 6 x settle
+	alive := 0
+	for _, c := range clients {
+		if c.Context().Err() == nil {
+			alive++
+		}
+	}
+	srv.tr.budget.mu.Lock()
+	live := 0
+	for _, l := range srv.tr.budget.live {
+		if l.peer.id == high.NodeID() && l.conn.Context().Err() == nil {
+			live++
+		}
+	}
+	srv.tr.budget.mu.Unlock()
+	t.Logf("peer holds %d extra connections after 2 s (settle 300 ms); srv live links for that node ID: %d", alive, live)
+	// a brand-new exchange long after the loss is still served
+	st, err := clients[0].OpenStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Write([]byte{2})
+	got := 0
+	for {
+		c2, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		_, err := servers[0].AcceptStream(c2)
+		cancel()
+		if err != nil {
+			break
+		}
+		got++
+	}
+	t.Logf("srv accepted %d exchanges on losing connection 0 (1 old + new ones opened after settle)", got)
+	if alive != 8 || got < 2 {
+		t.Fatalf("alive=%d got=%d", alive, got)
+	}
+}
+
+// We hold an outgoing connection to a peer with a higher ID. The peer dies
+// silently and comes back: its new connection is treated as a simultaneous
+// dial, loses to the dead one and is closed.
+func TestRevRestartedPeerLosesToDeadOutgoing(t *testing.T) {
+	low, high := orderedKeys(t)
+	srv, _ := nodeWithKey(t, low)
+	srv.tr.budget.wait = 300 * time.Millisecond
+	peer, pc := nodeWithKey(t, high)
+	old, _ := dialAccept(t, srv.tr, peer)
+	pc.Close() // silent death, no CONNECTION_CLOSE
+	time.Sleep(100 * time.Millisecond)
+	start := time.Now()
+	c, s := dialAccept(t, transportWithKey(t, high, Config{}), srv)
+	if _, err := s.OpenStream(ctxT(t, time.Second)); !errors.Is(err, ErrConnectionDraining) {
+		t.Fatalf("srv could open on the new connection: %v", err)
+	}
+	waitClose(t, c, CodeClosed)
+	t.Logf("restarted peer's new connection closed with CLOSED after %v; dead old outgoing still open at srv: %v", time.Since(start).Round(10*time.Millisecond), old.Context().Err() == nil)
+	if _, err := srv.tr.Dial(ctxT(t, time.Second), c.LocalAddr().(*net.UDPAddr), high.NodeID()); !errors.Is(err, ErrPeerConnected) {
+		t.Fatalf("srv dial: %v", err)
+	}
+}
+
+// Restart with a dead old incoming connection: the old one must be closed.
+func TestRevRestartDeadOld(t *testing.T) {
+	srv := newNode(t, Config{})
+	srv.tr.budget.wait = 400 * time.Millisecond
+	key := newKey(t)
+	pc := newUDP(t)
+	oldTr, err := NewTransport(pc, key, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, oldServer := dialAccept(t, oldTr, srv)
+	pc.Close()
+	newClient, newServer := dialAccept(t, transportWithKey(t, key, Config{}), srv)
+	select {
+	case <-oldServer.Context().Done():
+		t.Logf("old closed: %v", context.Cause(oldServer.Context()))
+	case <-time.After(3 * time.Second):
+		t.Fatal("dead old connection was kept")
+	}
+	roundTrip(t, newClient, newServer)
+	roundTrip(t, newServer, newClient)
+}
+
+// What does the acceptor see when the opener refuses its own duplicate
+// right after its handshake completes (dialTLS -> budget.connect error)?
+func TestRevOpenerCloseCode(t *testing.T) {
+	seen := map[string]int{}
+	for i := 0; i < 30; i++ {
+		srv := newNode(t, Config{})
+		tr := transportWithKey(t, newKey(t), Config{})
+		dialAccept(t, tr, srv)
+		id := srv.key.NodeID()
+		_, err := tr.dialTLS(ctxT(t, 5*time.Second), srv.addr(), id, ClientTLSConfig(tr.key, id))
+		if err == nil {
+			t.Fatal("duplicate outgoing accepted")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
+		c, aerr := srv.ln.Accept(ctx)
+		cancel()
+		if aerr == nil {
+			select {
+			case <-c.Context().Done():
+				seen["accepted, then: "+context.Cause(c.Context()).Error()]++
+			case <-time.After(2 * time.Second):
+				seen["accepted, stays open"]++
+			}
+			continue
+		}
+		select {
+		case r := <-srv.rejected:
+			seen["rejected: "+r.err.Error()]++
+		case <-time.After(2 * time.Second):
+			seen["nothing"]++
+		}
+	}
+	for k, v := range seen {
+		t.Logf("%3d x %s", v, k)
+	}
+}

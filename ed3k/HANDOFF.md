@@ -1,0 +1,378 @@
+# ed3k en MyMule: traspaso de trabajo
+
+Documento para el agente que continúa el trabajo. Explica qué se ha hecho, en qué estado está y
+qué falta, con el detalle suficiente para seguir sin contexto previo. Léelo entero junto con
+`ed3k/CONTRACT.md` (las reglas obligatorias) antes de tocar nada.
+
+Fecha del traspaso: 11/12/2026. Rama: `ed3k` (commit `39286c3`, también en GitHub).
+
+---
+
+## 1. Qué es esto
+
+- **MyMule** es un cliente eD2K/Kad escrito en Go (módulo raíz `mymule`, GPL-3,
+  https://github.com/i234dev/MyMule).
+- **ed3k** es un protocolo P2P nuevo, inspirado en eD2K. Especificación de dominio público en
+  https://github.com/ed3k-protocol/ed3k-spec (`Protocol.md`, `proto/ed3k.proto`, `extensions/`).
+  Está fijada en `UPSTREAM.lock` (commit `6609a35`, borrador 0.2, wire version 1).
+  - Transporte: QUIC v1 + TLS 1.3 con claves Ed25519 crudas (RFC 7250) sobre UDP, con una capa
+    de ofuscación propia (quic-obfs).
+  - Mensajes: protobuf, con compresión zstd.
+  - Identidad: node ID = BLAKE3 de la clave pública.
+  - Archivos: identificados por raíz BLAKE3 con bloques de 256 KiB.
+  - Red: Kad propio, NAT traversal obligatorio.
+- **Implementación de referencia:** eMuleQt (https://github.com/ModderMule/emule-qt, GPL-2.0).
+  Su núcleo ed3k es una librería Rust ("packmule") que NO es pública.
+- **Acuerdo con el autor de eMuleQt:** podemos implementar ed3k, pero quiere revisar nuestro
+  código antes de que publiquemos cualquier binario que lo lleve.
+
+## 2. Reglas que no se pueden saltar
+
+1. **Nunca publicar un binario con ed3k** hasta que el autor de eMuleQt lo revise. MyMule
+   publica binarios automáticamente al subir una etiqueta `v*` (`.github/workflows/ci.yml`).
+   - No crees etiquetas.
+   - No integres ed3k en `master`.
+   - No hagas que el binario `mymule` enlace nada de ed3k.
+2. **ed3k está aislado** en su propio módulo Go, `ed3k/` (`module mymule/ed3k`).
+   - El módulo raíz no debe importarlo, y su `go.mod`/`go.sum` no deben cambiar.
+   - `ed3k/scripts/check-isolation.sh master` lo comprueba: imports con todos los tags,
+     `go mod tidy` y símbolos del binario. Debe dar OK siempre.
+3. **El código generado no se edita a mano.** `ed3k/third_party/gen/` se regenera con
+   `go run ./tools/upstream-sync`. Todo cambio va en un parche de `third_party/patches/` o en
+   una regla del generador. `go run ./tools/upstream-sync -check` debe pasar.
+4. **Cero criptografía propia.** Se usan solo la librería estándar de Go,
+   `filippo.io/edwards25519` y `lukechampine.com/blake3`. Todo en Go puro, sin CGO.
+5. **Seguridad por encima de todo.** Nada de atajos ni de cambios a la especificación (por
+   ejemplo, NO usar X.509 como alternativa). Ninguna identidad se considera autenticada antes
+   de verificar CertificateVerify y Finished.
+6. **Commits:**
+   - Autor y committer `i234dev <352620420+i234dev@users.noreply.github.com>` (ya configurado
+     en el `.git/config` del repo).
+   - Mensajes en inglés, cortos e imperativos.
+   - Commits pequeños y coherentes.
+   - Si subes la rama `ed3k`, el último commit debe llevar `[skip ci]` en el mensaje, porque
+     el CI normal del repo se dispara en cualquier rama.
+7. **CI de ed3k solo manual** (`workflow_dispatch`) durante el desarrollo. Antes de integrar
+   la rama deben haber pasado todas las comprobaciones obligatorias.
+8. **Fases:** no empieces la fase 2 sin la aprobación del usuario (el dueño del repo). Al terminar la
+   fase 1 hay que entregarle un informe (sección 7).
+
+## 3. Entorno y cómo ejecutar las cosas
+
+- Go 1.27.5 (lo marcan `ed3k/go.mod` y el `go.mod` raíz). Todo se ejecuta desde `ed3k/`.
+- La máquina original no tenía compilador C (por eso no había `-race` en local), ni Docker,
+  ni OpenSSL ≥ 3.2. Esas pruebas se hacen en GitHub Actions.
+- El disco es limitado: no acumules cachés de Go. Usa un GOCACHE/GOMODCACHE temporal y
+  bórralo al terminar.
+
+Comandos habituales (desde `ed3k/`):
+
+```sh
+go vet ./...
+go test ./...                                   # todo el módulo ed3k (incluye las baterías upstream)
+go test ./identity/ ./transport/ ./interop/...  # solo lo nuestro
+go run ./tools/upstream-sync                    # regenera third_party/gen
+go run ./tools/upstream-sync -check             # comprueba que gen/ es exactamente lo generado
+go run ./tools/upstream-sync -no-patches -o DIR # árbol sin parches, para escribir parches nuevos
+go run ./tools/upstream-watch                   # versiones nuevas y avisos de seguridad
+../ed3k/scripts/check-isolation.sh master       # desde la raíz del repo
+```
+
+Workflows manuales (ya están en `master` y en la rama; se lanzan contra la rama):
+
+```sh
+gh workflow run ed3k-ci.yml --ref ed3k              # vet/test en ubuntu, windows y macos; -race; fuzz; aislamiento; -check
+gh workflow run ed3k-interop.yml --ref ed3k         # interoperabilidad con OpenSSL 3.5 y quinn/rustls
+gh workflow run ed3k-upstream-watch.yml --ref ed3k  # vigilancia de seguridad upstream
+```
+
+## 4. Estructura de `ed3k/`
+
+```
+ed3k/
+  CONTRACT.md            reglas y diseño acordados (obligatorio leerlo)
+  HANDOFF.md             este documento
+  UPSTREAM.lock          versiones, commits, sumas h1 y licencias de todo lo copiado y de las dependencias
+  go.mod, go.sum
+  testdata/vectors-v1-excerpt.md   vectores oficiales de la especificación (extracto, ver §8)
+  scripts/check-isolation.sh       prueba de aislamiento del MyMule clásico
+  tools/upstream-sync/   generador de third_party/gen (solo librería estándar)
+  tools/upstream-watch/  vigilancia de versiones nuevas y vulnerabilidades (OSV), solo librería estándar
+  third_party/
+    README.md            procedencia, licencias, cómo regenerar y cómo escribir parches
+    EXCLUSIONS.md        cada test excluido o adaptado, con su motivo
+    shim/                sustitutos ESCRITOS A MANO de los paquetes internos de Go (delegan en la stdlib)
+    patches/tls/         parches sobre el crypto/tls copiado
+    patches/quic/        parches sobre quic-go copiado
+    gen/                 GENERADO: tls/ (crypto/tls de Go 1.27.5), tlsdeps/, quic/ (quic-go v0.66.0)
+  identity/              node ID, H() con BLAKE3, Ed25519 estricto, clave del nodo
+  transport/             transporte QUIC ed3k (§4.1, sin ofuscación todavía)
+  interop/               peers independientes (OpenSSL libssl en C, quinn/rustls en Rust), el peer Go y run-case.sh
+```
+
+## 5. Lo que está hecho
+
+### Fase 0: infraestructura (≈95 %)
+
+- **Generador `tools/upstream-sync`:**
+  - Descarga con `go mod download`, verificando las sumas h1 contra el lock y sumdb.
+  - Copia `crypto/tls` de Go 1.27.5 (paquete `golang.org/toolchain@v0.0.1-go1.27.5.linux-amd64`)
+    y quic-go v0.66.0.
+  - Reescribe los imports con go/parser y aplica los parches con GNU `patch` (falla ante
+    cualquier conflicto o fuzz).
+  - Pasa gofmt y escribe `gen/GENERATED` (hash del lock y de la serie de parches).
+  - Opciones `-check`, `-o` y `-no-patches`.
+- **Sustitutos (`third_party/shim`):** boring (desactivado), fips140tls (Required = false),
+  fips140, hkdf (delega en `crypto/hkdf`), hmac, sha256/sha512 (solo tipos), cpu
+  (`golang.org/x/sys/cpu`), godebug (lee la variable GODEBUG), y testenv, cryptotest y rand
+  (solo para tests).
+  - Verificado en el código de Go 1.27.5: las comprobaciones de orden de nonce de la AEAD
+    TLS13/QUIC solo se ejecutan en modo FIPS, así que usar el GCM estándar es equivalente.
+  - La copia no sirve en modo `GODEBUG=fips140=only` (documentado).
+- **Parches de la fase 0:**
+
+  | Parche | Qué hace | Tamaño |
+  |---|---|---|
+  | TLS-001 (`0001-std-aead`) | GCM de la librería estándar en vez de los tipos internos | +4/−4 |
+  | TLS-006 (`0006-quic-exports`) | Exporta lo que quic-go sacaba con `go:linkname` | +33 |
+  | TLS-007 (`0007-quic-test-exports`) | `QUICNextTrafficSecret`, solo para un test de quic-go | +18 |
+  | QUIC-001 (`0001-use-tls-exports`) | Usa esas exportaciones en lugar de `go:linkname` | +24/−23 |
+  | Parches de test 009x | Adaptan tests upstream; todo está en `EXCLUSIONS.md` | — |
+
+- **Baterías upstream sobre las copias (local, linux/amd64):**
+  - crypto/tls: 1.630 pruebas, 4 omitidas (solo FIPS), 0 fallos.
+  - quic-go: 19 paquetes, 1.000 tests de primer nivel, 0 fallos.
+- **Builds y vet:** `CGO_ENABLED=0` y `go vet` pasan para linux, windows, darwin y freebsd en
+  amd64 y arm64.
+- **Dependencias:** las versiones exactas y sus sumas h1 están en `UPSTREAM.lock`. quic-go
+  subió `x/crypto` a v0.54.0 y `x/sys` a v0.47.0. Se comprobó que los paquetes de x/crypto que
+  usa el TLS son idénticos byte a byte en las dos versiones.
+- **`tools/upstream-watch`:**
+  - Avisa de versiones nuevas de Go 1.27.x que cambien rutas copiadas, y de releases de quic-go.
+  - Consulta OSV para la stdlib (filtrando los paquetes relevantes), quic-go, x/crypto, x/net,
+    x/sys y todas las dependencias del lock.
+  - Importante: `govulncheck` no ve el código copiado; por eso existe esta comprobación.
+- **Aislamiento:** `scripts/check-isolation.sh` da OK.
+- **MyMule raíz:** actualizado a Go 1.27.5 en un commit propio en master (`ff5be48`), con todos
+  sus tests en verde.
+
+### Fase 1: handshake QUIC + TLS 1.3 + RFC 7250 (≈85 %)
+
+- **`identity/`:**
+  - Funciones:
+    - `H(ctx, data...)` (BLAKE3 derive_key, §0).
+    - `NodeID` (§6.1), que devuelve error si la clave no tiene 32 bytes.
+    - `ObfID` (§4.3).
+    - `ValidatePublicKey`: 32 bytes, y < p, recodificación idéntica, en la curva y no de orden
+      pequeño.
+    - `ValidateKeyForX25519`: añade y ≠ ±1.
+    - `VerifyStrict` (§10.7): S < L, R y A estrictos, y luego `ed25519.Verify` sin cofactor.
+  - `NodeKey`: fichero PEM PKCS#8 con permisos 0600, guardado a prueba de cortes (temporal +
+    hard link + fsync), rechaza symlinks, FIFOs y basura, nunca se imprime la clave privada, y
+    expone `Signer()`.
+  - Pasa todos los vectores oficiales del extracto. Las 5 firmas prohibidas se rechazan; el
+    `ed25519.Verify` de Go acepta 3 de ellas.
+  - Fuzzing contra un oráculo independiente escrito con math/big.
+  - Tuvo una revisión de seguridad independiente; sus 9 hallazgos están corregidos y fusionados.
+- **Parches RFC 7250 en el TLS:**
+
+  | Parche | Contenido |
+  |---|---|
+  | TLS-002 (`0002-rfc7250-messages`) | Extensiones 19/20 solo en ClientHello y EncryptedExtensions; se rechazan si están mal formadas, duplicadas, no solicitadas o en cualquier otro mensaje. |
+  | TLS-003 (`0003-rpk-profile`) | Perfil RPK (detalle abajo). |
+  | TLS-004 (`0004-strict-ed25519`) | Ed25519 estricto en la clave del otro y en CertificateVerify, en espejo de `identity`, con un test cruzado que compara ambas implementaciones. |
+  | TLS-005 (`0005-rpk-no-resumption`) | Sin tickets, PSK ni 0-RTT en modo RPK, también por la API de QUIC. |
+
+  - Detalle de TLS-003:
+    - `Config.RawPublicKeys *RawPublicKeyConfig{PrivateKey crypto.Signer, Verify func(ed25519.PublicKey) error}`,
+      con Verify obligatorio.
+    - Solo TLS 1.3 y solo X25519.
+    - signature_algorithms = [Ed25519], sin signature_algorithms_cert, y sin SNI aunque haya
+      ServerName.
+    - Autenticación mutua obligatoria: el cliente exige CertificateRequest y RPK en las dos
+      direcciones; el servidor exige la clave del cliente (certificate_required).
+    - Nunca X.509, en ninguna dirección.
+    - `ConnectionState.PeerRawPublicKey` solo se rellena después de verificar el Finished.
+  - Unas 1.500 líneas de tests, con análisis byte a byte del ClientHello real, y 3 fuzzers sin
+    fallos (~3 millones de ejecuciones).
+- **`transport/`:**
+  - `NewTransport(pc net.PacketConn, key, cfg)`: un solo puerto UDP para marcar y escuchar.
+  - `Dial(ctx, *net.UDPAddr, expectedNodeID)`: solo admite direcciones IP.
+  - `Listen` y `Accept`: solo entregan conexiones con el handshake completo.
+  - `Conn` con `PeerNodeID` y `PeerKey`.
+  - Códigos de cierre del §4.1.
+  - Parámetros QUIC del §4.1:
+    - QUIC v1, idle de 30 s, 64 streams bidireccionales y ninguno unidireccional
+      (`MaxIncomingUniStreams = -1`; el 0 de quic-go significa 100).
+    - Sin 0-RTT ni tickets.
+    - Keepalive desactivado (quic-go lo recorta a idle/2, y el §4.1 quiere PING selectivo).
+    - InitialPacketSize 1200 y sin PMTUD, para dejar hueco a la ofuscación.
+  - Un nodo equivocado se rechaza con la alerta TLS bad_certificate antes de enviar nuestra
+    clave.
+  - Todo el acceso a la API RPK está en `transport/rpk.go`.
+  - Tests con UDP real: handshake mutuo, nodo equivocado (el servidor nunca recibe nuestra
+    clave), cliente sin RPK, ALPN, Retry, parámetros de transporte vistos en qlog, límites de
+    streams, sin tickets/0-RTT y ClientHello del perfil.
+- **Interoperabilidad (`interop/`):**
+  - Peer C con libssl de OpenSSL 3.5 (Alpine fijada por digest).
+  - Peer Rust con quinn y rustls (versiones fijadas en `Cargo.lock`).
+  - Peer Go: `interop/goside/cmd/ed3k-peer`.
+  - `run-case.sh` ejecuta cada caso, y `VERSIONS.md` registra versiones y digests.
+  - Las comprobaciones no se limitan a que termine el handshake: tipo de certificado negociado,
+    identidad esperada, versión, ALPN y grupo.
+
+### Primera ejecución en GitHub (10/12/2026, lanzada a mano sobre la rama)
+
+| Workflow | Resultado |
+|---|---|
+| ed3k-interop | **15/15 casos OK** contra OpenSSL 3.5 y quinn/rustls en los dos sentidos, incluidos los negativos (clave equivocada, X.509, sin clave) |
+| ed3k-ci: race detector | OK |
+| ed3k-ci: ubuntu vet+test | OK |
+| ed3k-ci: aislamiento y `-check` | OK |
+| ed3k-ci: **windows** | FALLA: `TestGenerateCertificates` en gen/tls ("certificates_test.go is out of date"). Casi seguro por la conversión CRLF de git (`core.autocrlf`) en el runner. |
+| ed3k-ci: **macos** | FALLA: `TestConnPacketInfoSourceAddress` en `gen/quic/internal/udp` (`conn_oob_test.go:74`). Sin diagnosticar. |
+| ed3k-upstream-watch | Avisos en `golang.org/x/crypto` v0.54.0 (GO-2026-5932 openpgp; GO-2026-6303, 6354 y 6355 ssh) y en `golang.org/x/net` v0.56.0 (GO-2026-5026 idna; GO-2026-6603, 6610, 6611, 6612 y 6617 http2; GO-2026-6860 y 6866 html). Son paquetes que ed3k probablemente no enlaza, pero hay que subir de versión igualmente. |
+
+## 6. Lo que queda pendiente, por orden
+
+### 6.1 Correcciones de la revisión de seguridad de los parches RFC 7250 (prioridad alta)
+
+Una revisión independiente no encontró nada crítico ni grave. Hay que corregir lo siguiente,
+cada cosa con un test de regresión que falle antes y pase después. Los cambios van en los
+parches 0002-0005; nunca a mano en `gen/`.
+
+- **F1 (media): `Verify` se llama antes de la prueba de posesión.**
+  - Hoy `rpkPeerKey` llama a Verify al llegar el Certificate, y CertificateVerify se comprueba
+    después. Un atacante sin la clave privada distingue `decrypt_error` (Verify aceptó) de
+    `bad_certificate` (Verify rechazó): es un oráculo de la política de admisión.
+  - Arreglo en los dos lados: al llegar el Certificate, solo las comprobaciones estructurales y
+    las de clave estricta; después verificar CertificateVerify; después llamar a Verify.
+  - En el cliente, Verify debe seguir ejecutándose antes de escribir ningún byte de nuestro
+    Certificate. Mantén el test que demuestra que ante un nodo equivocado el cliente solo envía
+    ClientHello (+CCS) y una alerta.
+  - Actualiza el comentario de `RawPublicKeyConfig.Verify` y los tests con `rpkGarbageSigner`.
+  - Añade un test: un atacante sin clave privada recibe la misma alerta tanto si presenta una
+    clave aceptada como una rechazada, y Verify nunca se llama.
+- **F2 (baja):** `ConnectionState.PeerRawPublicKey` devuelve el slice interno (`conn.go`, en la
+  línea `state.PeerRawPublicKey = c.peerRawPublicKey`). Hay que devolver una copia.
+- **F3 (baja):** `illegalClientHelloChange` (`handshake_server_tls13.go`) no compara las listas
+  de tipos de certificado entre el ClientHello 1 y el 2 tras un HelloRetryRequest. Añadirlas.
+- **F4 (baja):** si `GetConfigForClient` devuelve una configuración sin `RawPublicKeys` cuando
+  la original sí la tenía, la conexión pasa en silencio a un handshake X.509 normal. Debe
+  abortar.
+- **F5 (baja):** el modo RPK se relee de `c.config.RawPublicKeys` en unos 15 sitios. Hay que
+  capturarlo una vez por conexión (en el ClientHello, y en el servidor tras
+  `GetConfigForClient`) y usar solo esa copia.
+- **F6 (baja):**
+  - En modo RPK el servidor no debe confirmar el server_name; el cliente debe rechazar una
+    confirmación que no pidió.
+  - `QUICConn.StoreSession` debe protegerse en modo RPK.
+  - Documentar que quien llama debe fiarse de que el handshake se completó, no de que
+    PeerRawPublicKey no sea nil.
+
+Después: suites completas de gen/tls, gen/quic, identity, transport e interop; fuzzers RPK
+(≥30 s cada uno); `-check` dos veces; `check-isolation.sh`.
+
+### 6.2 Arreglos de CI (prioridad alta)
+
+1. **Windows:** añadir un `ed3k/.gitattributes` (o uno raíz con alcance acotado) para que los
+   árboles generados, sus entradas y los parches sean idénticos byte a byte en todos los
+   sistemas (por ejemplo `third_party/gen/** -text`, o `eol=lf`). Confirma la causa en el log
+   antes de elegir, y comprueba con `git add --renormalize` que no cambia el contenido.
+2. **macOS:**
+   - Primero averigua si el quic-go original v0.66.0 falla igual en los runners de macOS con
+     Go 1.27.x: su CI, sus issues y si salta ese test en darwin. Nuestra fase 0 solo reescribió
+     imports.
+   - Si es un problema upstream o del runner, crea una exclusión documentada con un parche de
+     test `patches/quic/0092-...` (salto solo en darwin, citando la evidencia) y añádela a
+     `EXCLUSIONS.md`.
+   - Si es un fallo nuestro, arregla la causa.
+3. **Vulnerabilidades de x/:**
+   - Comprueba qué paquetes de `x/crypto` y `x/net` enlaza de verdad el módulo ed3k
+     (`go list -deps`).
+   - Sube ambas a la última versión que corrija todos los avisos y actualiza `go.mod`,
+     `go.sum` y la sección "x" de `UPSTREAM.lock` con el motivo.
+   - Vuelve a pasar todas las baterías.
+   - Mejora `upstream-watch` para que marque si cada aviso afecta a un paquete que ed3k enlaza.
+     Debe seguir dando "needs attention", pero distinguiendo "not linked".
+4. **Volver a ejecutar en GitHub los tres workflows** hasta que todo esté en verde.
+5. Pendiente menor del CI: `ed3k-ci` ejecuta `check-isolation.sh origin/master`; revisa que
+   esa base sea correcta tras los cambios en master.
+
+### 6.3 Huecos conocidos de la fase 1, para documentar o cerrar
+
+- El transporte no tiene un test de "cliente RPK que envía un Certificate vacío" (el hook del
+  fork no está exportado). Ese caso lo cubre `TestRPKClientWithoutKey` dentro del fork.
+- `Dial` vuelve en cuanto el cliente completa el handshake, antes de que el servidor lo
+  confirme; quic-go no expone esa señal. Está documentado en `transport/doc.go`.
+- `OnRejected` puede etiquetar como rechazada una conexión que completó el handshake pero murió
+  antes de `Accept`.
+- Sin clave de stateless reset. Sin keepalive selectivo. Sin el presupuesto de conexiones del
+  §4.6 (es de fases posteriores).
+- qlog informa de la versión de quic-go como "(devel)", porque cambió la ruta del módulo.
+- El peer quinn no puede leer de rustls los tipos de certificado negociados; los indica como
+  "inferred". El peer de OpenSSL sí los lee de libssl.
+- Desviaciones menores de TLS-002, documentadas: el 19/20 mal ubicado da `decode_error` en
+  lugar de `illegal_parameter`, y una lista con un tipo repetido se rechaza (RFC 7250 no lo
+  prohíbe).
+
+### 6.4 Informe final de las fases 0 y 1 (obligatorio antes de la fase 2)
+
+Lo pidió el usuario al aprobar el plan. Debe contener:
+- los commits realizados;
+- las diferencias exactas respecto a upstream (parche a parche);
+- las líneas modificadas a mano, sin contar código generado ni copiado;
+- los resultados de todos los tests;
+- la interoperabilidad independiente;
+- el fuzzing y el race detector;
+- las exclusiones de tests y su justificación;
+- las limitaciones conocidas y los riesgos pendientes;
+- una **propuesta técnica para la fase 2**.
+
+Se envía por correo con el comando `agent-mail`, si existe en la máquina (lee
+`~/MAIL-SENDING.md`). Si no existe, entrégaselo al usuario por el medio que use. Debe ser un
+"html": un correo HTML cuidado, con una versión de texto.
+
+**No empieces la fase 2 hasta que el usuario revise ese informe.**
+
+## 7. Fases siguientes (para planificar; no empezar sin aprobación)
+
+| Fase | Contenido | Peso estimado | ¿Se puede hacer sin terceros? |
+|---|---|---|---|
+| 2 quic-obfs | §4.3-4.6: máscara con BLAKE3 XOF, tipos DATA/HANDSHAKE/FRAGMENT/PROBE, fragmentación de 2 a 4 piezas con relleno, reensamblado con límites, anti-amplificación con bytes reales de cable (también tras una migración), datagramas de 1.200 B como máximo (+13 + relleno), presupuesto de conexiones. Necesita un enganche por conexión en el sendConn de quic-go (parche QUIC-002/003) y descartar migraciones entre familias de IP. | 11 % | Sí, con vectores de datagramas completos |
+| 3 Mensajes | Framing (§5), Hello, protobuf (`proto/ed3k.proto`), zstd (§5.3), gestión de conexiones (§4.6). | 14 % | Se programa solo; para probar contra eMuleQt hace falta un nodo suyo |
+| 4 Red | Kad (§10), registros firmados (§10.7), bootstrap, NAT traversal (§9), IPv6 (§8). | 22 % | Igual que la 3 |
+| 5 Transferencia | Archivos (§7, §12): árbol BLAKE3, bloques de 256 KiB, colas, alias eD2K (§7.4, §14). | 17 % | Sí, hay vectores del árbol |
+| 6 Integración | Ajuste, web, API, descargas híbridas, puertos (§14.1); cero regresiones en eD2K/Kad. | 11 % | Sí |
+| 7 Auditoría | Revisión final, y entrega del código al autor de eMuleQt para su revisión antes de publicar. | 9 % | La revisión del autor no |
+
+Avance total estimado del proyecto: ~14 %. Lo autorizado (fases 0 y 1) pesa el 16 % y va
+al ~88 %.
+
+## 8. Información útil y trampas conocidas
+
+- **Vectores de prueba:** el fichero completo `tests/vectors-v1.md` NO está en el repositorio
+  público de la especificación; lo envió el autor de eMuleQt. `ed3k/testdata/vectors-v1-excerpt.md`
+  tiene las secciones que usan las fases 1 y 2 (identidad, firmas rechazadas, ofuscación con
+  datagramas completos). Para las fases 3 y siguientes, pide el fichero completo a el usuario.
+- **Referencias de diseño, solo de lectura** (fijadas en el lock):
+  - quic-go-ton (https://github.com/xssnick/quic-go-ton, `f2ad8f9`): el diseño RPK base.
+    Tiene fallos conocidos: Verify opcional, acepta un servidor sin CertificateRequest, y su
+    `checkForResumption` no comprueba RPK.
+  - go-iroh (https://github.com/tmc/go-iroh, `a49b25e`): enfoque de shims y futura
+    reanudación. Fallos: `client_certificate_type` en CertificateRequest y vuelta a X.509.
+  - No copiar código de ninguno de los dos sin anotar la procedencia.
+- **Trampas de quic-go:**
+  - `MaxIncomingUniStreams = 0` significa 100; usa -1.
+  - KeepAlivePeriod se recorta a idle/2.
+  - `setTLSConfigServerName` rellena el ServerName si está vacío; el fork RPK nunca envía SNI.
+  - En la versión de Go del módulo, el TLS manda por defecto shares X25519MLKEM768 + P-384;
+    el perfil ed3k fija `CurvePreferences = [X25519]`.
+- **Trampas de tests:** usa TCP o UDP de loopback con deadlines en lugar de `net.Pipe`, que se
+  bloquea cuando falla un handshake.
+- **Trampa del generador:** el árbol de `-no-patches` no compila (le falta TLS-001); solo sirve
+  para escribir parches.
+- **Worktrees de git:** si trabajas con worktrees, comprueba que parten de la rama `ed3k` y no
+  de `master`.
+- **x/sync y qpack** no son dependencias: solo los usan http3 e integrationtests, que no se
+  copian.

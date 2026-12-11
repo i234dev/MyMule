@@ -2,6 +2,6 @@
 # Regenerate from ed3k/: go run ./tools/upstream-sync
 tool-version: 1
 lock-sha256: 28940b990b49649a1ed0321f6a638fd602458fa1de048f6bab76e178cf96bb01
-patches-sha256: 03e8a524045284b911490d0aff5889a585cf9262bec017f02a2cab363a445646
+patches-sha256: 3e9a9a1f0633d05ae73041bc633fea46a715d2191be62f00d1d6b0a3ec310b40
 go: golang.org/toolchain@v0.0.1-go1.27.5.linux-amd64 h1:sPYjVmg/vHAi/rEghTfQ5CSKqd8QbAv6L5gH4KGPkms=
 quic-go: github.com/quic-go/quic-go@v0.66.0 h1:NCsBBGZrI2HZC6aKt4I89T5i4Crt39EYNqkh0w2Wgmg=

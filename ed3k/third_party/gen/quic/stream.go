@@ -57,6 +57,7 @@ var _ streamSender = &uniStreamSender{}
 type Stream struct {
 	receiveStr *ReceiveStream
 	sendStr    *SendStream
+	openedAt   time.Time
 
 	completedMutex         sync.Mutex
 	sender                 streamSender
@@ -78,7 +79,7 @@ func newStream(
 	flowController *streamFlowController,
 	supportsResetStreamAt bool,
 ) *Stream {
-	s := &Stream{sender: sender}
+	s := &Stream{sender: sender, openedAt: time.Now()}
 	senderForSendStream := &uniStreamSender{
 		streamSender: sender,
 		onStreamCompletedImpl: func() {
@@ -174,6 +175,27 @@ func (s *Stream) CancelWrite(errorCode StreamErrorCode) {
 // See [ReceiveStream.CancelRead] for more details.
 func (s *Stream) CancelRead(errorCode StreamErrorCode) {
 	s.receiveStr.CancelRead(errorCode)
+}
+
+// OpenedAt reports when the stream was created locally or first observed.
+func (s *Stream) OpenedAt() time.Time { return s.openedAt }
+
+// ReceiveFINRemaining returns the unread size if a FIN has been received
+// and the peer has not reset the send side.
+func (s *Stream) ReceiveFINRemaining() (int64, bool) {
+	r := s.receiveStr
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	if r.cancelledRemotely || r.finalOffset == protocol.MaxByteCount {
+		return 0, false
+	}
+	return int64(r.finalOffset - r.readPos), true
+}
+
+// WaitSendAcknowledged waits for the peer to acknowledge all send data and
+// the FIN. Call Close first to send the FIN.
+func (s *Stream) WaitSendAcknowledged(ctx context.Context) error {
+	return s.sendStr.waitSendAcknowledged(ctx)
 }
 
 // SetReceiveFinalSizeCallback sets a callback that is called when the receive side's final size is known.

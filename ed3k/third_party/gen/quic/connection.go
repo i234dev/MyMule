@@ -214,8 +214,9 @@ type Conn struct {
 	blocked blockMode
 
 	// the minimum of the max_idle_timeout values advertised by both endpoints
-	idleTimeout  time.Duration
-	creationTime monotime.Time
+	idleTimeout          time.Duration
+	idleApplicationError atomic.Pointer[qerr.ApplicationError]
+	creationTime         monotime.Time
 	// The idle timeout is set based on the max of the time we received the last packet...
 	lastPacketReceivedTime monotime.Time
 	completedPacketCount   atomic.Uint64 // authenticated, processed short-header packets
@@ -702,7 +703,11 @@ runLoop:
 			idleTimeoutStartTime := c.idleTimeoutStartTime()
 			if (!c.handshakeComplete && now.Sub(idleTimeoutStartTime) >= c.config.HandshakeIdleTimeout) ||
 				(c.handshakeComplete && !now.Before(c.nextIdleTimeoutTime())) {
-				c.destroyImpl(qerr.ErrIdleTimeout)
+				if err := c.idleApplicationError.Load(); c.handshakeComplete && err != nil {
+					c.closeLocal(err)
+				} else {
+					c.destroyImpl(qerr.ErrIdleTimeout)
+				}
 				break runLoop
 			}
 		}
@@ -2374,6 +2379,15 @@ func (c *Conn) destroy(e error) {
 
 func (c *Conn) destroyImpl(e error) {
 	c.setCloseError(&closeError{err: e, immediate: true})
+}
+
+// CloseOnIdleTimeout sends an application close when the authenticated
+// connection reaches its idle timeout. The returned function restores the
+// normal idle timeout behavior if this override is still active.
+func (c *Conn) CloseOnIdleTimeout(code ApplicationErrorCode) func() {
+	err := &qerr.ApplicationError{ErrorCode: code}
+	c.idleApplicationError.Store(err)
+	return func() { c.idleApplicationError.CompareAndSwap(err, nil) }
 }
 
 // CloseWithError closes the connection with an error.

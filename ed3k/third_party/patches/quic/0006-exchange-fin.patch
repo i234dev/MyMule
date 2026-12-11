@@ -1,0 +1,171 @@
+ed3k QUIC-006: expose exchange state and allow an idle application close.
+
+Upstream files: connection.go, send_stream.go, stream.go.
+
+Check a known FIN before reading a message body and time out stalled
+requests from when their streams open. Confirm delivery of a malformed
+Hello response. If idle and Hello timeouts coincide, send PROTOCOL while
+Hello is pending without changing the negotiated idle timeout.
+
+--- a/quic/connection.go
++++ b/quic/connection.go
+@@ -215,6 +215,7 @@
+ 
+ 	// the minimum of the max_idle_timeout values advertised by both endpoints
+ 	idleTimeout  time.Duration
++	idleApplicationError atomic.Pointer[qerr.ApplicationError]
+ 	creationTime monotime.Time
+ 	// The idle timeout is set based on the max of the time we received the last packet...
+ 	lastPacketReceivedTime monotime.Time
+@@ -702,7 +703,11 @@
+ 			idleTimeoutStartTime := c.idleTimeoutStartTime()
+ 			if (!c.handshakeComplete && now.Sub(idleTimeoutStartTime) >= c.config.HandshakeIdleTimeout) ||
+ 				(c.handshakeComplete && !now.Before(c.nextIdleTimeoutTime())) {
+-				c.destroyImpl(qerr.ErrIdleTimeout)
++				if err := c.idleApplicationError.Load(); c.handshakeComplete && err != nil {
++					c.closeLocal(err)
++				} else {
++					c.destroyImpl(qerr.ErrIdleTimeout)
++				}
+ 				break runLoop
+ 			}
+ 		}
+@@ -2376,6 +2381,15 @@
+ 	c.setCloseError(&closeError{err: e, immediate: true})
+ }
+ 
++// CloseOnIdleTimeout sends an application close when the authenticated
++// connection reaches its idle timeout. The returned function restores the
++// normal idle timeout behavior if this override is still active.
++func (c *Conn) CloseOnIdleTimeout(code ApplicationErrorCode) func() {
++	err := &qerr.ApplicationError{ErrorCode: code}
++	c.idleApplicationError.Store(err)
++	return func() { c.idleApplicationError.CompareAndSwap(err, nil) }
++}
++
+ // CloseWithError closes the connection with an error.
+ // The error string will be sent to the peer.
+ func (c *Conn) CloseWithError(code ApplicationErrorCode, desc string) error {
+--- a/quic/send_stream.go
++++ b/quic/send_stream.go
+@@ -71,6 +71,9 @@
+ 	// or because Write returned the error (for remote cancellations).
+ 	cancellationFlagged bool
+ 	completed           bool // set when this stream no longer needs to be scheduled
++
++	finAcknowledged bool
++	completionWait  chan struct{}
+ 
+ 	priorityValue atomic.Uint64
+ 
+@@ -601,7 +604,8 @@
+ 	}
+ 	// The stream is completed if we sent the FIN.
+ 	if s.finSent {
+-		s.completed = true
++		s.finAcknowledged = s.resetErr == nil
++		s.completeSend()
+ 		return true
+ 	}
+ 	// The stream is also completed if:
+@@ -610,11 +614,43 @@
+ 	// 		* the application consumed the error via Write, or
+ 	//		* the application called Close
+ 	if s.resetErr != nil && (s.cancellationFlagged || s.finishedWriting) {
+-		s.completed = true
++		s.completeSend()
+ 		s.returnFramesToPool() // drops the data beyond the reliable size
+ 		return true
+ 	}
+ 	return false
++}
++
++// completeSend is called with the mutex held.
++func (s *SendStream) completeSend() {
++	if !s.completed {
++		s.completed = true
++		if s.completionWait != nil {
++			close(s.completionWait)
++		}
++	}
++}
++
++func (s *SendStream) waitSendAcknowledged(ctx context.Context) error {
++	s.mutex.Lock()
++	if !s.completed {
++		if s.completionWait == nil {
++			s.completionWait = make(chan struct{})
++		}
++		done := s.completionWait
++		s.mutex.Unlock()
++		select {
++		case <-ctx.Done():
++			return context.Cause(ctx)
++		case <-done:
++		}
++		s.mutex.Lock()
++	}
++	defer s.mutex.Unlock()
++	if !s.finAcknowledged {
++		return fmt.Errorf("quic: stream closed before its send data was acknowledged")
++	}
++	return nil
+ }
+ 
+ // Close closes the write-direction of the stream.
+@@ -903,7 +939,7 @@
+ // The peer will NOT be informed about this: the stream is closed without sending a FIN or RST.
+ func (s *SendStream) closeForShutdown(err error) {
+ 	s.mutex.Lock()
+-	s.completed = true
++	s.completeSend()
+ 	if s.shutdownErr == nil && !s.finishedWriting {
+ 		s.shutdownErr = err
+ 		s.returnFramesToPool()
+--- a/quic/stream.go
++++ b/quic/stream.go
+@@ -57,6 +57,7 @@
+ type Stream struct {
+ 	receiveStr *ReceiveStream
+ 	sendStr    *SendStream
++	openedAt   time.Time
+ 
+ 	completedMutex         sync.Mutex
+ 	sender                 streamSender
+@@ -78,7 +79,7 @@
+ 	flowController *streamFlowController,
+ 	supportsResetStreamAt bool,
+ ) *Stream {
+-	s := &Stream{sender: sender}
++	s := &Stream{sender: sender, openedAt: time.Now()}
+ 	senderForSendStream := &uniStreamSender{
+ 		streamSender: sender,
+ 		onStreamCompletedImpl: func() {
+@@ -176,6 +177,27 @@
+ 	s.receiveStr.CancelRead(errorCode)
+ }
+ 
++// OpenedAt reports when the stream was created locally or first observed.
++func (s *Stream) OpenedAt() time.Time { return s.openedAt }
++
++// ReceiveFINRemaining returns the unread size if a FIN has been received
++// and the peer has not reset the send side.
++func (s *Stream) ReceiveFINRemaining() (int64, bool) {
++	r := s.receiveStr
++	r.mutex.Lock()
++	defer r.mutex.Unlock()
++	if r.cancelledRemotely || r.finalOffset == protocol.MaxByteCount {
++		return 0, false
++	}
++	return int64(r.finalOffset - r.readPos), true
++}
++
++// WaitSendAcknowledged waits for the peer to acknowledge all send data and
++// the FIN. Call Close first to send the FIN.
++func (s *Stream) WaitSendAcknowledged(ctx context.Context) error {
++	return s.sendStr.waitSendAcknowledged(ctx)
++}
++
+ // SetReceiveFinalSizeCallback sets a callback that is called when the receive side's final size is known.
+ // See [ReceiveStream.SetReceiveFinalSizeCallback] for more details.
+ // Most applications don't need this. It is mainly useful for protocol layers

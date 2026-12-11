@@ -72,6 +72,9 @@ type SendStream struct {
 	cancellationFlagged bool
 	completed           bool // set when this stream no longer needs to be scheduled
 
+	finAcknowledged bool
+	completionWait  chan struct{}
+
 	priorityValue atomic.Uint64
 
 	writeChan chan struct{}
@@ -601,7 +604,8 @@ func (s *SendStream) isNewlyCompleted() bool {
 	}
 	// The stream is completed if we sent the FIN.
 	if s.finSent {
-		s.completed = true
+		s.finAcknowledged = s.resetErr == nil
+		s.completeSend()
 		return true
 	}
 	// The stream is also completed if:
@@ -610,11 +614,43 @@ func (s *SendStream) isNewlyCompleted() bool {
 	// 		* the application consumed the error via Write, or
 	//		* the application called Close
 	if s.resetErr != nil && (s.cancellationFlagged || s.finishedWriting) {
-		s.completed = true
+		s.completeSend()
 		s.returnFramesToPool() // drops the data beyond the reliable size
 		return true
 	}
 	return false
+}
+
+// completeSend is called with the mutex held.
+func (s *SendStream) completeSend() {
+	if !s.completed {
+		s.completed = true
+		if s.completionWait != nil {
+			close(s.completionWait)
+		}
+	}
+}
+
+func (s *SendStream) waitSendAcknowledged(ctx context.Context) error {
+	s.mutex.Lock()
+	if !s.completed {
+		if s.completionWait == nil {
+			s.completionWait = make(chan struct{})
+		}
+		done := s.completionWait
+		s.mutex.Unlock()
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-done:
+		}
+		s.mutex.Lock()
+	}
+	defer s.mutex.Unlock()
+	if !s.finAcknowledged {
+		return fmt.Errorf("quic: stream closed before its send data was acknowledged")
+	}
+	return nil
 }
 
 // Close closes the write-direction of the stream.
@@ -903,7 +939,7 @@ func (s *SendStream) SetWriteDeadline(t time.Time) error {
 // The peer will NOT be informed about this: the stream is closed without sending a FIN or RST.
 func (s *SendStream) closeForShutdown(err error) {
 	s.mutex.Lock()
-	s.completed = true
+	s.completeSend()
 	if s.shutdownErr == nil && !s.finishedWriting {
 		s.shutdownErr = err
 		s.returnFramesToPool()

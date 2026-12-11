@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"net"
+	"time"
 
 	"mymule/ed3k/identity"
 	quic "mymule/ed3k/third_party/gen/quic"
@@ -18,10 +19,11 @@ type Stream = quic.Stream
 // Conn is an ed3k connection whose handshake completed: the peer's key and
 // node ID are authenticated (its CertificateVerify and Finished verified).
 type Conn struct {
-	qc   *quic.Conn
-	pub  ed25519.PublicKey
-	id   [identity.NodeIDSize]byte
-	link *connectionLink
+	qc          *quic.Conn
+	pub         ed25519.PublicKey
+	id          [identity.NodeIDSize]byte
+	link        *connectionLink
+	handshakeAt time.Time
 }
 
 // newConn wraps a QUIC connection once its handshake completed; only then is
@@ -36,7 +38,7 @@ func newConn(qc *quic.Conn) (*Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Conn{qc: qc, pub: pub, id: id}, nil
+	return &Conn{qc: qc, pub: pub, id: id, handshakeAt: time.Now()}, nil
 }
 
 var errHandshakeIncomplete = errors.New("ed3k transport: handshake not complete")
@@ -46,6 +48,13 @@ func (c *Conn) PeerKey() ed25519.PublicKey { return bytes.Clone(c.pub) }
 
 // PeerNodeID returns the peer's authenticated node ID (§6.1).
 func (c *Conn) PeerNodeID() [identity.NodeIDSize]byte { return c.id }
+
+// HandshakeTime returns when the authenticated QUIC handshake completed.
+func (c *Conn) HandshakeTime() time.Time { return c.handshakeAt }
+
+// ExpectHello sends PROTOCOL if the transport idles while Hello is pending.
+// Call the returned function once the peer's Hello has been verified.
+func (c *Conn) ExpectHello() func() { return c.qc.CloseOnIdleTimeout(CodeProtocol) }
 
 // OpenStream opens an exchange, waiting while the peer's limit of open
 // exchanges is reached.

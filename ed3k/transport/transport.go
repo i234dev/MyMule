@@ -7,6 +7,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"mymule/ed3k/identity"
 	"mymule/ed3k/internal/obfs"
@@ -88,7 +89,10 @@ func (t *Transport) LocalAddr() net.Addr { return t.qt.Conn.LocalAddr() }
 
 // attempt tracks one incoming connection between its first Initial and
 // Accept, for Config.OnRejected.
-type attempt struct{ accepted atomic.Bool }
+type attempt struct {
+	accepted    atomic.Bool
+	handshakeAt time.Time // set before QUIC publishes the connection to Accept
+}
 
 type attemptKey struct{}
 
@@ -139,6 +143,9 @@ func (t *Transport) admitIncoming(qc *quic.Conn) error {
 	_, id, err := PeerIdentity(qc.ConnectionState().TLS)
 	if err != nil {
 		return &quic.ApplicationError{ErrorCode: CodeNoKey}
+	}
+	if a, _ := qc.Context().Value(attemptKey{}).(*attempt); a != nil {
+		a.handshakeAt = time.Now()
 	}
 	_, err = t.budget.connect(qc, id, true)
 	return err
@@ -198,6 +205,9 @@ func (l *Listener) Accept(ctx context.Context) (*Conn, error) {
 		}
 		if a != nil {
 			a.accepted.Store(true)
+			if !a.handshakeAt.IsZero() {
+				c.handshakeAt = a.handshakeAt
+			}
 		}
 		return c, nil
 	}

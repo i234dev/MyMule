@@ -85,8 +85,13 @@ func (b *connectionBudget) beginDial(id [identity.NodeIDSize]byte, addr *net.UDP
 	if b.now().Before(b.bans[id]) {
 		return nil, &quic.ApplicationError{ErrorCode: CodeDenied}
 	}
-	if current := b.primary[peer]; (current != nil && current.conn.Context().Err() == nil) || b.dials[peer] {
+	if b.dials[peer] {
 		return nil, ErrPeerConnected
+	}
+	for conn, link := range b.live {
+		if link.peer == peer && conn.Context().Err() == nil {
+			return nil, ErrPeerConnected
+		}
 	}
 	b.dials[peer] = true
 	return func() {
@@ -216,7 +221,7 @@ func (b *connectionBudget) connect(qc *quic.Conn, id [identity.NodeIDSize]byte, 
 	if old != nil && old.conn.Context().Err() != nil {
 		old = nil
 	}
-	if old != nil && old.incoming == incoming && (!incoming || b.restarting[peer]) {
+	if b.restarting[peer] || (old != nil && !incoming && !old.incoming) {
 		return nil, &quic.ApplicationError{ErrorCode: CodeClosed}
 	}
 

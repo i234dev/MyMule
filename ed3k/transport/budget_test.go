@@ -125,7 +125,11 @@ func TestSameFamilyConnectionAlreadyHeld(t *testing.T) {
 
 func TestSimultaneousConnectionsKeepLowerOpener(t *testing.T) {
 	a, b := newNode(t, Config{}), newNode(t, Config{})
-	a.tr.budget.wait, b.tr.budget.wait = 250*time.Millisecond, 250*time.Millisecond
+	for _, local := range []*node{a, b} {
+		local.tr.budget.mu.Lock()
+		local.tr.budget.wait = 600 * time.Millisecond
+		local.tr.budget.mu.Unlock()
+	}
 	// Hold both reservations before starting either handshake, just as
 	// independent locally initiated dials can overlap on the network.
 	for _, pair := range [][2]*node{{a, b}, {b, a}} {
@@ -184,7 +188,9 @@ func TestSimultaneousConnectionsKeepLowerOpener(t *testing.T) {
 
 func TestRestartClosesNewConnectionWhenOldAnswers(t *testing.T) {
 	srv := newNode(t, Config{})
+	srv.tr.budget.mu.Lock()
 	srv.tr.budget.wait = 600 * time.Millisecond
+	srv.tr.budget.mu.Unlock()
 	key := newKey(t)
 	old := transportWithKey(t, key, Config{})
 	oldClient, oldServer := dialAccept(t, old, srv)

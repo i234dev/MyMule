@@ -8,6 +8,51 @@ Fecha del traspaso: 11/12/2026. Rama: `ed3k` (commit `39286c3`, también en GitH
 
 ---
 
+## Estado actualizado de las fases 0 a 2
+
+Las fases 0 y 1 se cerraron en `163ed2a`. El dueño del repositorio aprobó la fase 2
+según la propuesta del informe de cierre. El código de la fase 2 verificado está en
+`649a98b` sobre la rama `ed3k`. Las secciones siguientes documentan el traspaso
+histórico de `39286c3`.
+
+- `transport.NewTransport` usa de forma predeterminada la capa UDP de
+  `internal/obfs`. El códec sigue los vectores completos de `testdata/vectors-v1.md`.
+  `Config.NetworkName` selecciona la red. `Config.PlainQUICForInterop` conserva el
+  perfil independiente de QUIC y RPK de la fase 1.
+- Se aceptan handshakes enteros y fragmentados. El envío alterna a datagramas enteros
+  tras dos intentos fragmentados por tipo de paquete largo. Los límites de
+  reensamblado se aplican por origen y en el socket completo.
+- El presupuesto de salida usa los bytes UDP reales. El cambio de puerto del peer
+  en la misma familia vuelve a validar la ruta. Los parches QUIC-002 a QUIC-004
+  conectan esa validación y la admisión con el fork. El parche QUIC-092 prueba la
+  copia y población de los callbacks del fork.
+- El presupuesto de conexiones cuenta handshakes autenticados antes de `Accept`,
+  aplica los límites por nodo y dirección y resuelve las conexiones duplicadas,
+  incluidos los reinicios y las aperturas simultáneas.
+
+La recepción de `PROBE` queda en la frontera UDP para la futura fase de NAT traversal.
+El techo actual de QUIC es de 1.200 bytes. La comprobación de entrega que precede a
+`Block` corresponde a la capa de transferencia de archivos. La verificación directa
+con eMuleQt necesita acceso a un peer de referencia.
+
+La revisión local sobre Linux amd64 incluye `go vet`, 1.348 pruebas de primer nivel
+correctas, seis omisiones de upstream, dos comprobaciones del generador y el
+aislamiento de MyMule. El fuzzer de datagramas ejecutó 1.001.691 entradas en 30 s
+sin fallos. La nueva regresión de migración falla en `0dab5ed` y pasa en `649a98b`.
+
+La [interoperabilidad independiente](https://github.com/i234dev/MyMule/actions/runs/48874056674)
+del perfil QUIC y RPK completó 13 casos con aserciones y dos de observación.
+Se conservaron los informes, logs y versiones de los peers en dos artefactos de texto.
+La [vigilancia de dependencias](https://github.com/i234dev/MyMule/actions/runs/48874056878)
+quedó sin avisos. El punto de partida para las fases posteriores es
+`ed3k/CONTRACT.md`. La fase 3 requiere aprobación del dueño.
+
+El [CI manual](https://github.com/i234dev/MyMule/actions/runs/48874057068) pasó en
+Linux, Windows y macOS. También pasaron el detector de carreras, el aislamiento,
+la generación reproducible y 15 objetivos de fuzzing de 30 s cada uno.
+
+---
+
 ## 1. Qué es esto
 
 - **MyMule** es un cliente eD2K/Kad escrito en Go (módulo raíz `mymule`, GPL-3,

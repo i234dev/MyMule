@@ -47,6 +47,11 @@ jobs:
       - name: Vet
         run: go vet ./...
 
+      # Match quic-go's unit workflow for TestConnPacketInfoSourceAddress.
+      - name: Add a second loopback address
+        if: matrix.os == 'macos-latest'
+        run: sudo ifconfig lo0 alias 127.0.0.2/32
+
       - name: Test
         run: go test -count=1 -timeout 15m ./...
 

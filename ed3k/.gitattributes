@@ -1,0 +1,5 @@
+# The generator and its checks compare bytes, including line endings.
+/UPSTREAM.lock -text
+/tools/upstream-sync/** -text
+/third_party/patches/** -text
+/third_party/gen/** -text

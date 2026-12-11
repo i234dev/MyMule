@@ -226,7 +226,8 @@ ed3k/
   HANDOFF.md             este documento
   UPSTREAM.lock          versiones, commits, sumas h1 y licencias de todo lo copiado y de las dependencias
   go.mod, go.sum
-  testdata/vectors-v1-excerpt.md   vectores oficiales de la especificación (extracto, ver §8)
+  testdata/vectors-v1.md           vectores oficiales COMPLETOS de la especificación (ver §8)
+  testdata/vectors-v1-excerpt.md   extracto usado por las fases 1 y 2
   scripts/check-isolation.sh       prueba de aislamiento del MyMule clásico
   tools/upstream-sync/   generador de third_party/gen (solo librería estándar)
   tools/upstream-watch/  vigilancia de versiones nuevas y vulnerabilidades (OSV), solo librería estándar

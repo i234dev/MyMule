@@ -510,7 +510,9 @@ var newClientConnection = func(
 	)
 	s.cryptoStreamHandler = cs
 	s.unpacker = newPacketUnpacker(cs, s.srcConnIDLen)
-	s.packer = newPacketPacker(srcConnID, s.connIDManager.Get, s.cryptoStreamManager, s.sentPacketHandler, s.retransmissionQueue, cs, s.framer, &s.receivedPacketHandler, s.datagramQueue, s.perspective, s.qlogger)
+	packer := newPacketPacker(srcConnID, s.connIDManager.Get, s.cryptoStreamManager, s.sentPacketHandler, s.retransmissionQueue, cs, s.framer, &s.receivedPacketHandler, s.datagramQueue, s.perspective, s.qlogger)
+	packer.padPathResponses = s.config.NewDatagramWriter != nil
+	s.packer = packer
 	if token != nil {
 		s.packer.SetToken(token.data)
 	}

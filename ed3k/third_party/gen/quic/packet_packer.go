@@ -143,6 +143,7 @@ type packetPacker struct {
 	retransmissionQueue *retransmissionQueue
 	rand                rand.Rand
 
+	padPathResponses       bool
 	numNonAckElicitingAcks int
 	qlogger                qlogwriter.Recorder
 }
@@ -1001,6 +1002,18 @@ func (p *packetPacker) appendShortHeaderPacket(
 	}
 	payloadOffset := protocol.ByteCount(len(raw))
 
+	if p.padPathResponses {
+		for _, frame := range pl.frames {
+			if _, isResponse := frame.Frame.(*wire.PathResponseFrame); isResponse {
+				// The client can pad its active-path response. This also
+				// supplies credit for a peer's expanded follow-up probe.
+				currentSize := protocol.ByteCount(startLen) + payloadOffset + pl.length + paddingLen + protocol.ByteCount(sealer.Overhead())
+				minSize := min(maxPacketSize, protocol.MinInitialPacketSize)
+				paddingLen += max(0, minSize-currentSize)
+				break
+			}
+		}
+	}
 	raw, err = p.appendPacketPayload(raw, pl, paddingLen, v)
 	if err != nil {
 		return shortHeaderPacket{}, err

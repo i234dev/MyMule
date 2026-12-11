@@ -72,10 +72,11 @@ func TestIPv6Binding(t *testing.T) {
 
 // relayRebinding keeps the client's remote endpoint fixed and gives the
 // server a new source port when useSecond is set, as with a UDP NAT rebinding.
-func relayRebinding(t *testing.T, server, updatedServer *net.UDPAddr, second *net.UDPConn) (*net.UDPAddr, *net.UDPAddr, *atomic.Bool) {
+func relayRebinding(t *testing.T, server, updatedServer *net.UDPAddr, second *net.UDPConn) (frontAddr, secondAddr *net.UDPAddr, rebind, sawExpanded *atomic.Bool) {
 	t.Helper()
 	front, first := newUDP(t), newUDP(t)
 	useSecond := new(atomic.Bool)
+	expanded := new(atomic.Bool)
 	var client atomic.Pointer[net.UDPAddr]
 	go func() {
 		var buf [2048]byte
@@ -86,6 +87,9 @@ func relayRebinding(t *testing.T, server, updatedServer *net.UDPAddr, second *ne
 			}
 			client.Store(addr)
 			if useSecond.Load() {
+				if n >= 1213 {
+					expanded.Store(true)
+				}
 				second.WriteToUDP(buf[:n], updatedServer)
 			} else {
 				first.WriteToUDP(buf[:n], server)
@@ -106,12 +110,12 @@ func relayRebinding(t *testing.T, server, updatedServer *net.UDPAddr, second *ne
 			}
 		}()
 	}
-	return front.LocalAddr().(*net.UDPAddr), second.LocalAddr().(*net.UDPAddr), useSecond
+	return front.LocalAddr().(*net.UDPAddr), second.LocalAddr().(*net.UDPAddr), useSecond, expanded
 }
 
 func TestBindingValidatesReboundRoute(t *testing.T) {
 	srv := newNode(t, Config{})
-	relay, updated, rebind := relayRebinding(t, srv.addr(), srv.addr(), newUDP(t))
+	relay, updated, rebind, sawExpanded := relayRebinding(t, srv.addr(), srv.addr(), newUDP(t))
 	tr := transportWithKey(t, newKey(t), Config{})
 	ctx := ctxT(t, 5*time.Second)
 	c, err := tr.Dial(ctx, relay, srv.key.NodeID())
@@ -124,17 +128,21 @@ func TestBindingValidatesReboundRoute(t *testing.T) {
 	}
 	roundTrip(t, c, s)
 	rebind.Store(true)
+	// This small packet starts validation before the new server route has
+	// credit for a fully padded challenge. The client's expanded response
+	// supplies the remaining credit with no extra application traffic.
+	c.qc.Ping()
 	ticks := time.NewTicker(35 * time.Millisecond)
 	defer ticks.Stop()
 	for s.RemoteAddr().String() != updated.String() {
-		// Small, authenticated packets start validation before the new
-		// server route has credit for a fully padded challenge.
-		c.qc.Ping()
 		select {
 		case <-ctx.Done():
 			t.Fatalf("server did not switch to %s: %v", updated, context.Cause(s.Context()))
 		case <-ticks.C:
 		}
+	}
+	if !sawExpanded.Load() {
+		t.Fatal("client did not expand its path response on the wire")
 	}
 	roundTrip(t, c, s)
 }
@@ -163,7 +171,7 @@ func TestBindingRejectsAddressFamilyChange(t *testing.T) {
 	port := pc.LocalAddr().(*net.UDPAddr).Port
 	addr4 := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}
 	addr6 := &net.UDPAddr{IP: net.IPv6loopback, Port: port}
-	relay, _, rebind := relayRebinding(t, addr4, addr6, v6)
+	relay, _, rebind, _ := relayRebinding(t, addr4, addr6, v6)
 	key := newKey(t)
 	ln, err := Listen(pc, key, Config{})
 	if err != nil {

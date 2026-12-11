@@ -8,6 +8,8 @@ QUIC probe. RFC 9000 §8.2 permits an unpadded probe in that case, followed
 by an expanded challenge to validate the path MTU. Only the expanded
 challenge can finish path validation. The UDP writer still enforces the
 actual wire budget when the send queue writes each datagram.
+The client expands PATH_RESPONSE even on the active path so the server
+can fund the full-sized follow-up when the first challenge was short.
 
 --- a/quic/config.go
 +++ b/quic/config.go
@@ -21,7 +23,18 @@ actual wire budget when the send queue writes each datagram.
  		GetConfigForClient:               config.GetConfigForClient,
 --- a/quic/connection.go
 +++ b/quic/connection.go
-@@ -1324,7 +1324,7 @@
+@@ -510,7 +510,9 @@
+ 	)
+ 	s.cryptoStreamHandler = cs
+ 	s.unpacker = newPacketUnpacker(cs, s.srcConnIDLen)
+-	s.packer = newPacketPacker(srcConnID, s.connIDManager.Get, s.cryptoStreamManager, s.sentPacketHandler, s.retransmissionQueue, cs, s.framer, &s.receivedPacketHandler, s.datagramQueue, s.perspective, s.qlogger)
++	packer := newPacketPacker(srcConnID, s.connIDManager.Get, s.cryptoStreamManager, s.sentPacketHandler, s.retransmissionQueue, cs, s.framer, &s.receivedPacketHandler, s.datagramQueue, s.perspective, s.qlogger)
++	packer.padPathResponses = s.config.NewDatagramWriter != nil
++	s.packer = packer
+ 	if token != nil {
+ 		s.packer.SetToken(token.data)
+ 	}
+@@ -1332,7 +1334,7 @@
  	}
  	destConnID, frames, shouldSwitchPath := c.pathManager.HandlePacket(p.remoteAddr, p.rcvTime, pathChallenge, isNonProbing)
  	if len(frames) > 0 {
@@ -30,7 +43,7 @@ actual wire budget when the send queue writes each datagram.
  		if err != nil {
  			return true, err
  		}
-@@ -1362,6 +1362,16 @@
+@@ -1370,6 +1372,16 @@
  	return true, nil
  }
  
@@ -61,7 +74,15 @@ actual wire budget when the send queue writes each datagram.
  	// send that close code. Do not call blocking Conn methods in the hook.
 --- a/quic/packet_packer.go
 +++ b/quic/packet_packer.go
-@@ -891,6 +891,10 @@
+@@ -143,6 +143,7 @@
+ 	retransmissionQueue *retransmissionQueue
+ 	rand                rand.Rand
+ 
++	padPathResponses       bool
+ 	numNonAckElicitingAcks int
+ 	qlogger                qlogwriter.Recorder
+ }
+@@ -891,6 +892,10 @@
  }
  
  func (p *packetPacker) PackPathProbePacket(connID protocol.ConnectionID, frames []ackhandler.Frame, v protocol.Version) (shortHeaderPacket, *udp.PacketBuffer, error) {
@@ -72,7 +93,7 @@ actual wire budget when the send queue writes each datagram.
  	pn, pnLen := p.pnManager.PeekPacketNumber(protocol.PacketNumberSpaceAppData)
  	buf := udp.GetPacketBuffer()
  	s, err := p.cryptoSetup.Get1RTTSealer()
-@@ -905,8 +909,9 @@
+@@ -905,8 +910,9 @@
  		frames: frames,
  		length: l,
  	}
@@ -84,6 +105,25 @@ actual wire budget when the send queue writes each datagram.
  	if err != nil {
  		return shortHeaderPacket{}, nil, err
  	}
+@@ -996,6 +1002,18 @@
+ 	}
+ 	payloadOffset := protocol.ByteCount(len(raw))
+ 
++	if p.padPathResponses {
++		for _, frame := range pl.frames {
++			if _, isResponse := frame.Frame.(*wire.PathResponseFrame); isResponse {
++				// The client can pad its active-path response. This also
++				// supplies credit for a peer's expanded follow-up probe.
++				currentSize := protocol.ByteCount(startLen) + payloadOffset + pl.length + paddingLen + protocol.ByteCount(sealer.Overhead())
++				minSize := min(maxPacketSize, protocol.MinInitialPacketSize)
++				paddingLen += max(0, minSize-currentSize)
++				break
++			}
++		}
++	}
+ 	raw, err = p.appendPacketPayload(raw, pl, paddingLen, v)
+ 	if err != nil {
+ 		return shortHeaderPacket{}, err
 --- a/quic/path_manager.go
 +++ b/quic/path_manager.go
 @@ -32,6 +32,7 @@

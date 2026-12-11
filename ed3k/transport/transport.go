@@ -31,7 +31,8 @@ type Config struct {
 
 	// OnRejected, if set, is called once for every incoming connection
 	// attempt that ended before Accept handed it out: a failed or timed-out
-	// handshake, or a handshake without a usable client key. err says why.
+	// handshake, a handshake without a usable client key, or a refusal
+	// by the connection budget. err says why.
 	// The peer's key is never passed: it was not, or not yet, authenticated.
 	// It runs on its own goroutine.
 	OnRejected func(remote net.Addr, err error)

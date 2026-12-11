@@ -2,6 +2,7 @@ package quic
 
 import (
 	"context"
+	"net"
 	"reflect"
 	"testing"
 	"time"
@@ -87,6 +88,8 @@ func configWithNonZeroNonFunctionFields(t *testing.T) *Config {
 
 		switch fn := typ.Field(i).Name; fn {
 		case "GetConfigForClient", "RequireAddressValidation", "GetLogWriter", "AllowConnectionWindowIncrease", "Tracer":
+			// Upstream callback fields.
+		case "NewDatagramWriter", "UnvalidatedDatagramSize", "OnIncomingHandshakeComplete":
 			// Can't compare functions.
 		case "Versions":
 			f.Set(reflect.ValueOf([]Version{1, 2, 3}))
@@ -201,4 +204,21 @@ func TestConfigZeroLimits(t *testing.T) {
 	c := populateConfig(config)
 	require.Zero(t, c.MaxIncomingStreams)
 	require.Zero(t, c.MaxIncomingUniStreams)
+}
+
+func TestDatagramBindingCallbacks(t *testing.T) {
+	config := &Config{
+		NewDatagramWriter: func() DatagramWriter {
+			return func([]byte, net.Addr, bool) error { return assert.AnError }
+		},
+		UnvalidatedDatagramSize:     func(net.Addr) int { return 123 },
+		OnIncomingHandshakeComplete: func(*Conn) error { return assert.AnError },
+	}
+	for name, copied := range map[string]*Config{"clone": config.Clone(), "populate": populateConfig(config)} {
+		t.Run(name, func(t *testing.T) {
+			require.ErrorIs(t, copied.NewDatagramWriter()(nil, nil, false), assert.AnError)
+			require.Equal(t, 123, copied.UnvalidatedDatagramSize(nil))
+			require.ErrorIs(t, copied.OnIncomingHandshakeComplete(nil), assert.AnError)
+		})
+	}
 }

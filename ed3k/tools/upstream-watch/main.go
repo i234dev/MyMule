@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -75,6 +76,7 @@ func run(args []string, stdout, stderr io.Writer, c *Client) int {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	rep := collect(ctx, c, lock, gomod)
+	annotateXAdvisories(ctx, rep, filepath.Dir(*gomodPath))
 	rep.Generated = time.Now().UTC().Format(time.RFC3339)
 
 	if *asJSON {
@@ -158,6 +160,58 @@ func plural(n int, one, many string) string {
 	return many
 }
 
+// annotateXAdvisories classifies advisories without changing their severity
+// or the watch's exit status. Failure to resolve the build leaves the linkage
+// unknown and is reported alongside the advisories.
+func annotateXAdvisories(ctx context.Context, r *Report, moduleDir string) {
+	var advisories []*Vuln
+	for i := range r.Vulns {
+		result := &r.Vulns[i]
+		if !strings.HasPrefix(result.Name, "golang.org/x/") {
+			continue
+		}
+		for j := range result.Vulns {
+			advisories = append(advisories, &result.Vulns[j])
+		}
+	}
+	if len(advisories) == 0 {
+		return
+	}
+	cmd := exec.CommandContext(ctx, "go", "list", "-mod=readonly", "-deps", "-f", "{{.ImportPath}}", "./...")
+	cmd.Dir = moduleDir
+	cmd.Env = append(cmd.Environ(), "GOWORK=off", "CGO_ENABLED=0")
+	out, err := cmd.Output()
+	var linked map[string]bool
+	if err != nil {
+		msg := fmt.Sprintf("ed3k dependency listing: %v", err)
+		if exit, ok := err.(*exec.ExitError); ok && len(exit.Stderr) > 0 {
+			msg += ": " + strings.TrimSpace(string(exit.Stderr))
+		}
+		r.Errors = append(r.Errors, msg)
+		r.Reasons = append(r.Reasons, "check failed: "+msg)
+	} else {
+		linked = make(map[string]bool)
+		for _, path := range strings.Fields(string(out)) {
+			linked[path] = true
+		}
+	}
+	for _, advisory := range advisories {
+		advisory.Linkage = packageLinkage(*advisory, linked)
+	}
+}
+
+func packageLinkage(v Vuln, linked map[string]bool) string {
+	for _, path := range v.Packages {
+		if linked[path] {
+			return "linked"
+		}
+	}
+	if linked == nil || v.NoImport || len(v.Packages) == 0 {
+		return "unknown"
+	}
+	return "not linked"
+}
+
 func writeText(w io.Writer, r *Report) {
 	p := func(f string, a ...any) { fmt.Fprintf(w, f+"\n", a...) }
 	p("ed3k upstream watch (%s)", r.Generated)
@@ -219,7 +273,10 @@ func writeText(w io.Writer, r *Report) {
 					p("    packages: %s", strings.Join(a.Packages, ", "))
 				}
 				if a.NoImport {
-					p("    (advisory lists no package data, cannot be filtered)")
+					p("    (advisory has missing package data)")
+				}
+				if a.Linkage != "" {
+					p("    linkage: %s (current pure-Go build, without tests)", a.Linkage)
 				}
 				if len(a.Fixed) > 0 {
 					p("    fixed in: %s", strings.Join(a.Fixed, ", "))

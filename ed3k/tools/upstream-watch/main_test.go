@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -198,7 +199,8 @@ func TestVulnForFilter(t *testing.T) {
 	}
 	// The same record for x/net is not filtered by package and reports its own fixed version.
 	v, ok := vulnFor(load("GO-2025-3503"), Target{Name: "golang.org/x/net", Version: "v0.20.0"})
-	if !ok || !reflect.DeepEqual(v.Fixed, []string{"0.36.0"}) {
+	if !ok || !reflect.DeepEqual(v.Fixed, []string{"0.36.0"}) ||
+		!slices.Equal(v.Packages, []string{"golang.org/x/net/http/httpproxy", "golang.org/x/net/proxy"}) {
 		t.Fatalf("x/net: %+v %v", v, ok)
 	}
 	// fixed versions of the stdlib are limited to the locked series when there are several.
@@ -438,5 +440,27 @@ func TestRunExitStatusAndJSON(t *testing.T) {
 	}
 	if code := run([]string{"-lock", "testdata/nope.lock"}, &out, &errb, f.client("")); code != 2 {
 		t.Fatalf("missing lock: exit %d", code)
+	}
+}
+
+func TestPackageLinkage(t *testing.T) {
+	linked := map[string]bool{"golang.org/x/net/ipv4": true}
+	for _, tt := range []struct {
+		name string
+		vuln Vuln
+		deps map[string]bool
+		want string
+	}{
+		{"linked", Vuln{Packages: []string{"golang.org/x/net/ipv4"}}, linked, "linked"},
+		{"not linked", Vuln{Packages: []string{"golang.org/x/net/http2"}}, linked, "not linked"},
+		{"no package data", Vuln{NoImport: true}, linked, "unknown"},
+		{"incomplete package data", Vuln{NoImport: true, Packages: []string{"golang.org/x/net/http2"}}, linked, "unknown"},
+		{"listing failed", Vuln{Packages: []string{"golang.org/x/net/http2"}}, nil, "unknown"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := packageLinkage(tt.vuln, tt.deps); got != tt.want {
+				t.Errorf("linkage = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }

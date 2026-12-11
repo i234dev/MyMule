@@ -40,9 +40,10 @@ type Vuln struct {
 	ID       string   `json:"id"`
 	Aliases  []string `json:"aliases,omitempty"`
 	Summary  string   `json:"summary"`
-	Packages []string `json:"packages,omitempty"` // matching import paths (stdlib)
+	Packages []string `json:"packages,omitempty"` // affected import paths
 	Fixed    []string `json:"fixed_in,omitempty"`
-	NoImport bool     `json:"no_package_data,omitempty"` // stdlib entry without import paths: kept, not filterable
+	NoImport bool     `json:"no_package_data,omitempty"`
+	Linkage  string   `json:"linkage,omitempty"` // relative to the current non-test ed3k build
 }
 
 // VulnResult is the outcome for one target.
@@ -162,16 +163,17 @@ func vulnFor(e osvEntry, t Target) (v Vuln, ok bool) {
 		series = parts[0] + "." + parts[1]
 	}
 	seen := map[string]bool{}
-	hadEntry, hadImports := false, false
+	hadEntry, hadImports, missingImports := false, false, false
 	var fixedAll []string
 	for _, a := range e.Affected {
 		if a.Package.Name != t.Name {
 			continue
 		}
 		hadEntry = true
+		missingImports = missingImports || len(a.EcosystemSpecific.Imports) == 0
 		for _, im := range a.EcosystemSpecific.Imports {
 			hadImports = true
-			if t.Filter && pathWanted(im.Path) && !seen[im.Path] {
+			if (!t.Filter || pathWanted(im.Path)) && !seen[im.Path] {
 				seen[im.Path] = true
 				v.Packages = append(v.Packages, im.Path)
 			}
@@ -187,6 +189,7 @@ func vulnFor(e osvEntry, t Target) (v Vuln, ok bool) {
 	if !hadEntry {
 		// The batch result said it affects the target; if the full record
 		// disagrees keep it rather than hide something.
+		v.NoImport = true
 		return v, true
 	}
 	if t.Filter {
@@ -195,6 +198,8 @@ func vulnFor(e osvEntry, t Target) (v Vuln, ok bool) {
 		} else if len(v.Packages) == 0 {
 			return v, false
 		}
+	} else {
+		v.NoImport = missingImports
 	}
 	for _, f := range fixedAll {
 		if series == "" || t.Name != "stdlib" || strings.HasPrefix(f, series+".") {

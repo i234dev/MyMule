@@ -102,8 +102,25 @@ type ConnectionIDGenerator interface {
 	ConnectionIDLen() int
 }
 
+// DatagramWriter sends one QUIC datagram to addr. validated is true when
+// this connection has validated the destination path. A nil error permits
+// loss, just like sending to a UDP socket.
+type DatagramWriter = func(packet []byte, addr net.Addr, validated bool) error
+
 // Config contains all configuration data needed for a QUIC server or client.
 type Config struct {
+	// NewDatagramWriter replaces the socket's writer for each connection.
+	// Use a PacketConn that delivers decoded QUIC datagrams. The PacketConn
+	// still writes stateless replies. Custom writers do not receive GSO batches.
+	NewDatagramWriter func() DatagramWriter
+	// UnvalidatedDatagramSize reports how much of a path probe fits
+	// before UDP framing. The writer still enforces the wire-byte budget.
+	UnvalidatedDatagramSize func(net.Addr) int
+	// OnIncomingHandshakeComplete can reject an authenticated server-side
+	// handshake before it reaches Accept. Return an ApplicationError to
+	// send that close code. Do not call blocking Conn methods in the hook.
+	OnIncomingHandshakeComplete func(*Conn) error
+
 	// GetConfigForClient is called for incoming connections.
 	// If the error is not nil, the connection attempt is refused.
 	GetConfigForClient func(info *ClientInfo) (*Config, error)

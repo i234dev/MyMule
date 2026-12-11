@@ -102,6 +102,21 @@ func (m *streamsMap) initMaps() {
 	)
 }
 
+func (m *streamsMap) hasOpenBidiStreams() bool {
+	m.mutex.Lock()
+	incoming, outgoing := m.incomingBidiStreams, m.outgoingBidiStreams
+	m.mutex.Unlock()
+	incoming.mutex.RLock()
+	hasIncoming := len(incoming.streams) != 0
+	incoming.mutex.RUnlock()
+	if hasIncoming {
+		return true
+	}
+	outgoing.mutex.RLock()
+	defer outgoing.mutex.RUnlock()
+	return len(outgoing.streams) != 0
+}
+
 func (m *streamsMap) OpenStream() (*Stream, error) {
 	m.mutex.Lock()
 	reset := m.reset

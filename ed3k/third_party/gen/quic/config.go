@@ -109,6 +109,9 @@ func populateConfig(config *Config) *Config {
 		maxIncomingUniStreams = 0
 	}
 	return &Config{
+		UnvalidatedDatagramSize:          config.UnvalidatedDatagramSize,
+		NewDatagramWriter:                config.NewDatagramWriter,
+		OnIncomingHandshakeComplete:      config.OnIncomingHandshakeComplete,
 		GetConfigForClient:               config.GetConfigForClient,
 		Versions:                         versions,
 		HandshakeIdleTimeout:             handshakeIdleTimeout,

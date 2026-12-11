@@ -154,3 +154,11 @@ Current quic series: `0001-use-tls-exports` (QUIC-001),
 `0090-test-hkdf-tls-exports` (QUIC-090, test only),
 `0091-test-handshake-godebug` (QUIC-091, test only). Test-only quic patches
 are numbered `009x` and recorded in EXCLUSIONS.md.
+
+## Phase 2 QUIC patches
+
+| Patch | Scope |
+|---|---|
+| QUIC-002 (datagram binding) | Injects a writer per connection, passes validated destination state, rejects address-family changes and runs admission before Accept. Stateless packets still use the wrapped socket. |
+| QUIC-003 (connection liveness) | Exposes a QUIC PING, processed packet count and open bidirectional stream state for duplicate connection handling. |
+| QUIC-004 (path probe budget) | Fits path probes to unvalidated wire credit and follows a short probe with an expanded one before accepting the new path. |

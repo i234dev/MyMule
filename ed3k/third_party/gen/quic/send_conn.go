@@ -22,14 +22,16 @@ type sendConn interface {
 }
 
 type remoteAddrInfo struct {
-	addr net.Addr
-	oob  []byte
+	addr      net.Addr
+	oob       []byte
+	validated bool
 }
 
 type sconn struct {
 	udp.Conn
 
-	localAddr net.Addr
+	localAddr   net.Addr
+	dgramWriter DatagramWriter
 
 	remoteAddrInfo atomic.Pointer[remoteAddrInfo]
 
@@ -70,8 +72,31 @@ func newSendConn(c udp.Conn, remote net.Addr, info udp.PacketInfo, logger utils.
 	return sc
 }
 
+// configureDatagramWriter is called before the send queue starts.
+func (c *sconn) configureDatagramWriter(config *Config, validated bool) *sconn {
+	if config.NewDatagramWriter != nil {
+		c.dgramWriter = config.NewDatagramWriter()
+		if validated {
+			c.validateRemoteAddr()
+		}
+	}
+	return c
+}
+
+func (c *sconn) validateRemoteAddr() {
+	current := c.remoteAddrInfo.Load()
+	if !current.validated {
+		validated := *current
+		validated.validated = true
+		c.remoteAddrInfo.Store(&validated)
+	}
+}
+
 func (c *sconn) Write(p []byte, gsoSize uint16, ecn protocol.ECN) error {
 	ai := c.remoteAddrInfo.Load()
+	if c.dgramWriter != nil {
+		return c.dgramWriter(p, ai.addr, ai.validated)
+	}
 	err := c.writePacket(p, ai.addr, ai.oob, gsoSize, ecn)
 	if err != nil && udp.IsGSOError(err) {
 		// disable GSO for future calls
@@ -102,11 +127,18 @@ func (c *sconn) writePacket(p []byte, addr net.Addr, oob []byte, gsoSize uint16,
 }
 
 func (c *sconn) WriteTo(b []byte, addr net.Addr, info udp.PacketInfo) error {
+	if c.dgramWriter != nil {
+		// Path probes may target addresses other than the validated active path.
+		return c.dgramWriter(b, addr, false)
+	}
 	_, err := c.WritePacket(b, addr, info.OOB(), 0, protocol.ECNUnsupported)
 	return err
 }
 
 func (c *sconn) capabilities() udp.Capabilities {
+	if c.dgramWriter != nil {
+		return udp.Capabilities{}
+	}
 	capabilities := c.Capabilities()
 	if capabilities.GSO {
 		capabilities.GSO = !c.gotGSOError
@@ -116,8 +148,9 @@ func (c *sconn) capabilities() udp.Capabilities {
 
 func (c *sconn) ChangeRemoteAddr(addr net.Addr, info udp.PacketInfo) {
 	c.remoteAddrInfo.Store(&remoteAddrInfo{
-		addr: addr,
-		oob:  info.OOB(),
+		addr:      addr,
+		oob:       info.OOB(),
+		validated: true, // Called only when switching to a validated path.
 	})
 }
 

@@ -269,7 +269,7 @@ func (t *Transport) dial(ctx context.Context, addr net.Addr, host string, tlsCon
 	tlsConf = tlsConf.Clone()
 	setTLSConfigServerName(tlsConf, addr, host)
 	return t.doDial(ctx,
-		newSendConn(t.conn, addr, udp.PacketInfo{}, utils.DefaultLogger),
+		newSendConn(t.conn, addr, udp.PacketInfo{}, utils.DefaultLogger).configureDatagramWriter(conf, false),
 		tlsConf,
 		conf,
 		0,

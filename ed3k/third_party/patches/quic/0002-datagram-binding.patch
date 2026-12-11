@@ -1,0 +1,229 @@
+ed3k QUIC-002: integrate per-connection UDP datagram writers.
+
+Upstream files: config.go, connection.go, interface.go, send_conn.go,
+server.go, transport.go.
+
+The binding needs a connection-scoped writer with QUIC's destination
+validation state. Only the active validated route bypasses its receiving
+budget. Stateless writes stay on PacketConn. The admission callback runs
+after TLS authentication and before the server publishes the connection.
+The custom binding accepts peer rebinding in the same address family.
+
+--- a/quic/config.go
++++ b/quic/config.go
+@@ -109,6 +109,8 @@
+ 		maxIncomingUniStreams = 0
+ 	}
+ 	return &Config{
++		NewDatagramWriter:                config.NewDatagramWriter,
++		OnIncomingHandshakeComplete:      config.OnIncomingHandshakeComplete,
+ 		GetConfigForClient:               config.GetConfigForClient,
+ 		Versions:                         versions,
+ 		HandshakeIdleTimeout:             handshakeIdleTimeout,
+--- a/quic/connection.go
++++ b/quic/connection.go
+@@ -944,7 +944,17 @@
+ }
+ 
+ func (c *Conn) handleHandshakeComplete(now monotime.Time) error {
+-	defer close(c.handshakeCompleteChan)
++	if c.perspective == protocol.PerspectiveServer {
++		if sc, ok := c.conn.(*sconn); ok && sc.dgramWriter != nil {
++			sc.validateRemoteAddr()
++		}
++	}
++	publish := true
++	defer func() {
++		if publish {
++			close(c.handshakeCompleteChan)
++		}
++	}()
+ 	// Once the handshake completes, we have derived 1-RTT keys.
+ 	// There's no point in queueing undecryptable packets for later decryption anymore.
+ 	c.undecryptablePackets = nil
+@@ -970,6 +980,14 @@
+ 	if err := c.handleHandshakeConfirmed(now); err != nil {
+ 		return err
+ 	}
++	// The handshake keys are discarded. An admission rejection can now
++	// send its application error in a 1-RTT packet before Accept sees it.
++	if check := c.config.OnIncomingHandshakeComplete; check != nil {
++		if err := check(c); err != nil {
++			publish = false
++			return err
++		}
++	}
+ 
+ 	ticket, err := c.cryptoStreamHandler.GetSessionTicket()
+ 	if err != nil {
+@@ -1057,6 +1075,16 @@
+ 	datagramPayloadChecksum qlog.DatagramPayloadChecksum, // only for logging
+ 	path pathID, // only for logging
+ ) (wasProcessed bool, _ error) {
++	if c.config.NewDatagramWriter != nil {
++		from, okFrom := rp.remoteAddr.(*net.UDPAddr)
++		active, okActive := c.conn.RemoteAddr().(*net.UDPAddr)
++		if !okFrom || !okActive || (from.IP.To4() == nil) != (active.IP.To4() == nil) {
++			return false, nil
++		}
++		if !c.handshakeComplete && !addrsEqual(rp.remoteAddr, c.conn.RemoteAddr()) {
++			return false, nil
++		}
++	}
+ 	c.sentPacketHandler.ReceivedBytes(rp.Size(), rp.rcvTime)
+ 
+ 	if wire.IsVersionNegotiationPacket(rp.data) {
+@@ -2427,6 +2455,11 @@
+ 	if err != nil {
+ 		c.logger.Debugf("Error sending CONNECTION_CLOSE: %s", err)
+ 	}
++	if c.config.NewDatagramWriter != nil {
++		// The transport's closed-connection cache does not have the live
++		// connection's writer or its validation state.
++		connClosePacket = nil
++	}
+ 	c.connIDGenerator.ReplaceWithClosed(connClosePacket, 3*c.rttStats.PTO(true))
+ }
+ 
+@@ -3242,6 +3275,9 @@
+ // AddPath adds a path for connection migration.
+ // It fails until the handshake completes.
+ func (c *Conn) AddPath(t *Transport) (*Path, error) {
++	if c.config.NewDatagramWriter != nil {
++		return nil, errors.New("quic: explicit socket migration requires binding-specific path registration")
++	}
+ 	if c.perspective == protocol.PerspectiveServer {
+ 		return nil, errors.New("server cannot initiate connection migration")
+ 	}
+--- a/quic/interface.go
++++ b/quic/interface.go
+@@ -102,8 +102,22 @@
+ 	ConnectionIDLen() int
+ }
+ 
++// DatagramWriter sends one QUIC datagram to addr. validated is true when
++// this connection has validated the destination path. A nil error permits
++// loss, just like sending to a UDP socket.
++type DatagramWriter = func(packet []byte, addr net.Addr, validated bool) error
++
+ // Config contains all configuration data needed for a QUIC server or client.
+ type Config struct {
++	// NewDatagramWriter replaces the socket's writer for each connection.
++	// Use a PacketConn that delivers decoded QUIC datagrams. The PacketConn
++	// still writes stateless replies. Custom writers do not receive GSO batches.
++	NewDatagramWriter func() DatagramWriter
++	// OnIncomingHandshakeComplete can reject an authenticated server-side
++	// handshake before it reaches Accept. Return an ApplicationError to
++	// send that close code. Do not call blocking Conn methods in the hook.
++	OnIncomingHandshakeComplete func(*Conn) error
++
+ 	// GetConfigForClient is called for incoming connections.
+ 	// If the error is not nil, the connection attempt is refused.
+ 	GetConfigForClient func(info *ClientInfo) (*Config, error)
+--- a/quic/send_conn.go
++++ b/quic/send_conn.go
+@@ -22,14 +22,16 @@
+ }
+ 
+ type remoteAddrInfo struct {
+-	addr net.Addr
+-	oob  []byte
++	addr      net.Addr
++	oob       []byte
++	validated bool
+ }
+ 
+ type sconn struct {
+ 	udp.Conn
+ 
+-	localAddr net.Addr
++	localAddr   net.Addr
++	dgramWriter DatagramWriter
+ 
+ 	remoteAddrInfo atomic.Pointer[remoteAddrInfo]
+ 
+@@ -70,8 +72,31 @@
+ 	return sc
+ }
+ 
++// configureDatagramWriter is called before the send queue starts.
++func (c *sconn) configureDatagramWriter(config *Config, validated bool) *sconn {
++	if config.NewDatagramWriter != nil {
++		c.dgramWriter = config.NewDatagramWriter()
++		if validated {
++			c.validateRemoteAddr()
++		}
++	}
++	return c
++}
++
++func (c *sconn) validateRemoteAddr() {
++	current := c.remoteAddrInfo.Load()
++	if !current.validated {
++		validated := *current
++		validated.validated = true
++		c.remoteAddrInfo.Store(&validated)
++	}
++}
++
+ func (c *sconn) Write(p []byte, gsoSize uint16, ecn protocol.ECN) error {
+ 	ai := c.remoteAddrInfo.Load()
++	if c.dgramWriter != nil {
++		return c.dgramWriter(p, ai.addr, ai.validated)
++	}
+ 	err := c.writePacket(p, ai.addr, ai.oob, gsoSize, ecn)
+ 	if err != nil && udp.IsGSOError(err) {
+ 		// disable GSO for future calls
+@@ -102,11 +127,18 @@
+ }
+ 
+ func (c *sconn) WriteTo(b []byte, addr net.Addr, info udp.PacketInfo) error {
++	if c.dgramWriter != nil {
++		// Path probes may target addresses other than the validated active path.
++		return c.dgramWriter(b, addr, false)
++	}
+ 	_, err := c.WritePacket(b, addr, info.OOB(), 0, protocol.ECNUnsupported)
+ 	return err
+ }
+ 
+ func (c *sconn) capabilities() udp.Capabilities {
++	if c.dgramWriter != nil {
++		return udp.Capabilities{}
++	}
+ 	capabilities := c.Capabilities()
+ 	if capabilities.GSO {
+ 		capabilities.GSO = !c.gotGSOError
+@@ -116,8 +148,9 @@
+ 
+ func (c *sconn) ChangeRemoteAddr(addr net.Addr, info udp.PacketInfo) {
+ 	c.remoteAddrInfo.Store(&remoteAddrInfo{
+-		addr: addr,
+-		oob:  info.OOB(),
++		addr:      addr,
++		oob:       info.OOB(),
++		validated: true, // Called only when switching to a validated path.
+ 	})
+ }
+ 
+--- a/quic/server.go
++++ b/quic/server.go
+@@ -836,7 +836,7 @@
+ 	conn = s.newConn(
+ 		ctx,
+ 		cancel,
+-		newSendConn(s.conn, p.remoteAddr, p.info, s.logger),
++		newSendConn(s.conn, p.remoteAddr, p.info, s.logger).configureDatagramWriter(config, clientAddrVerified),
+ 		s.tr,
+ 		origDestConnID,
+ 		retrySrcConnID,
+--- a/quic/transport.go
++++ b/quic/transport.go
+@@ -269,7 +269,7 @@
+ 	tlsConf = tlsConf.Clone()
+ 	setTLSConfigServerName(tlsConf, addr, host)
+ 	return t.doDial(ctx,
+-		newSendConn(t.conn, addr, udp.PacketInfo{}, utils.DefaultLogger),
++		newSendConn(t.conn, addr, udp.PacketInfo{}, utils.DefaultLogger).configureDatagramWriter(conf, false),
+ 		tlsConf,
+ 		conf,
+ 		0,

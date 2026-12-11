@@ -214,6 +214,7 @@ type Conn struct {
 	creationTime monotime.Time
 	// The idle timeout is set based on the max of the time we received the last packet...
 	lastPacketReceivedTime monotime.Time
+	completedPacketCount   atomic.Uint64 // authenticated, processed short-header packets
 	// ... and the time we sent a new ack-eliciting packet after receiving a packet.
 	firstAckElicitingPacketAfterIdleSentTime monotime.Time
 	// pacingDeadline is the time when the next packet should be sent
@@ -944,7 +945,17 @@ func (c *Conn) switchToNewPath(tr *Transport, now monotime.Time) {
 }
 
 func (c *Conn) handleHandshakeComplete(now monotime.Time) error {
-	defer close(c.handshakeCompleteChan)
+	if c.perspective == protocol.PerspectiveServer {
+		if sc, ok := c.conn.(*sconn); ok && sc.dgramWriter != nil {
+			sc.validateRemoteAddr()
+		}
+	}
+	publish := true
+	defer func() {
+		if publish {
+			close(c.handshakeCompleteChan)
+		}
+	}()
 	// Once the handshake completes, we have derived 1-RTT keys.
 	// There's no point in queueing undecryptable packets for later decryption anymore.
 	c.undecryptablePackets = nil
@@ -969,6 +980,14 @@ func (c *Conn) handleHandshakeComplete(now monotime.Time) error {
 	// All these only apply to the server side.
 	if err := c.handleHandshakeConfirmed(now); err != nil {
 		return err
+	}
+	// The handshake keys are discarded. An admission rejection can now
+	// send its application error in a 1-RTT packet before Accept sees it.
+	if check := c.config.OnIncomingHandshakeComplete; check != nil {
+		if err := check(c); err != nil {
+			publish = false
+			return err
+		}
 	}
 
 	ticket, err := c.cryptoStreamHandler.GetSessionTicket()
@@ -1057,6 +1076,16 @@ func (c *Conn) handleOnePacket(
 	datagramPayloadChecksum qlog.DatagramPayloadChecksum, // only for logging
 	path pathID, // only for logging
 ) (wasProcessed bool, _ error) {
+	if c.config.NewDatagramWriter != nil {
+		from, okFrom := rp.remoteAddr.(*net.UDPAddr)
+		active, okActive := c.conn.RemoteAddr().(*net.UDPAddr)
+		if !okFrom || !okActive || (from.IP.To4() == nil) != (active.IP.To4() == nil) {
+			return false, nil
+		}
+		if !c.handshakeComplete && !addrsEqual(rp.remoteAddr, c.conn.RemoteAddr()) {
+			return false, nil
+		}
+	}
 	c.sentPacketHandler.ReceivedBytes(rp.Size(), rp.rcvTime)
 
 	if wire.IsVersionNegotiationPacket(rp.data) {
@@ -1291,6 +1320,7 @@ func (c *Conn) handleShortHeaderPacket(
 	if err != nil {
 		return false, err
 	}
+	c.completedPacketCount.Add(1)
 	if pathChallenge != nil && c.perspective == protocol.PerspectiveClient {
 		if err := c.handlePathChallengeFrame(pathChallenge, path, p.rcvTime); err != nil {
 			return true, err
@@ -1302,7 +1332,7 @@ func (c *Conn) handleShortHeaderPacket(
 	}
 	destConnID, frames, shouldSwitchPath := c.pathManager.HandlePacket(p.remoteAddr, p.rcvTime, pathChallenge, isNonProbing)
 	if len(frames) > 0 {
-		probe, buf, err := c.packer.PackPathProbePacket(destConnID, frames, c.version)
+		probe, buf, err := c.packIncomingPathProbe(destConnID, frames, p.remoteAddr)
 		if err != nil {
 			return true, err
 		}
@@ -1338,6 +1368,16 @@ func (c *Conn) handleShortHeaderPacket(
 		c.qlogger.RecordEvent(tupleAssignedEvent("", c.conn.LocalAddr(), p.remoteAddr))
 	}
 	return true, nil
+}
+
+func (c *Conn) packIncomingPathProbe(connID protocol.ConnectionID, frames []ackhandler.Frame, addr net.Addr) (shortHeaderPacket, *udp.PacketBuffer, error) {
+	if limit := c.config.UnvalidatedDatagramSize; limit != nil && limit(addr) < int(protocol.MinInitialPacketSize) {
+		if packer, ok := c.packer.(*packetPacker); ok {
+			c.pathManager.markShortProbe(addr, frames)
+			return packer.packPathProbePacket(connID, frames, 0, c.version)
+		}
+	}
+	return c.packer.PackPathProbePacket(connID, frames, c.version)
 }
 
 func (c *Conn) handleLongHeaderPacket(
@@ -2427,6 +2467,11 @@ func (c *Conn) handleCloseError(closeErr *closeError) {
 	if err != nil {
 		c.logger.Debugf("Error sending CONNECTION_CLOSE: %s", err)
 	}
+	if c.config.NewDatagramWriter != nil {
+		// The transport's closed-connection cache does not have the live
+		// connection's writer or its validation state.
+		connClosePacket = nil
+	}
 	c.connIDGenerator.ReplaceWithClosed(connClosePacket, 3*c.rttStats.PTO(true))
 }
 
@@ -3131,6 +3176,21 @@ func (c *Conn) queueControlFrame(f wire.Frame) {
 	c.scheduleSending()
 }
 
+// Ping queues an ack-eliciting frame without opening a stream. The
+// returned receive counter is the baseline for observing the peer's response.
+func (c *Conn) Ping() uint64 {
+	baseline := c.ReceivedApplicationPackets()
+	c.queueControlFrame(&wire.PingFrame{})
+	return baseline
+}
+
+// ReceivedApplicationPackets reports successfully processed short-header
+// packets. Duplicates and packets that fail authentication do not count.
+func (c *Conn) ReceivedApplicationPackets() uint64 { return c.completedPacketCount.Load() }
+
+// HasOpenBidiStreams reports whether an existing exchange still has work.
+func (c *Conn) HasOpenBidiStreams() bool { return c.streamsMap.hasOpenBidiStreams() }
+
 func (c *Conn) onHasConnectionData() { c.scheduleSending() }
 
 func (c *Conn) onHasStreamData(id protocol.StreamID, str *SendStream) {
@@ -3242,6 +3302,9 @@ func (c *Conn) getPathManager() *pathManagerOutgoing {
 // AddPath adds a path for connection migration.
 // It fails until the handshake completes.
 func (c *Conn) AddPath(t *Transport) (*Path, error) {
+	if c.config.NewDatagramWriter != nil {
+		return nil, errors.New("quic: explicit socket migration requires binding-specific path registration")
+	}
 	if c.perspective == protocol.PerspectiveServer {
 		return nil, errors.New("server cannot initiate connection migration")
 	}

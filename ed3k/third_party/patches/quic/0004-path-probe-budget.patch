@@ -1,0 +1,137 @@
+ed3k QUIC-004: fit path validation packets to the unvalidated UDP budget.
+
+Upstream files: config.go, connection.go, interface.go, packet_packer.go,
+path_manager.go.
+
+A new client address can have insufficient wire credit for a 1200-byte
+QUIC probe. RFC 9000 §8.2 permits an unpadded probe in that case, followed
+by an expanded challenge to validate the path MTU. Only the expanded
+challenge can finish path validation. The UDP writer still enforces the
+actual wire budget when the send queue writes each datagram.
+
+--- a/quic/config.go
++++ b/quic/config.go
+@@ -109,6 +109,7 @@
+ 		maxIncomingUniStreams = 0
+ 	}
+ 	return &Config{
++		UnvalidatedDatagramSize:          config.UnvalidatedDatagramSize,
+ 		NewDatagramWriter:                config.NewDatagramWriter,
+ 		OnIncomingHandshakeComplete:      config.OnIncomingHandshakeComplete,
+ 		GetConfigForClient:               config.GetConfigForClient,
+--- a/quic/connection.go
++++ b/quic/connection.go
+@@ -1324,7 +1324,7 @@
+ 	}
+ 	destConnID, frames, shouldSwitchPath := c.pathManager.HandlePacket(p.remoteAddr, p.rcvTime, pathChallenge, isNonProbing)
+ 	if len(frames) > 0 {
+-		probe, buf, err := c.packer.PackPathProbePacket(destConnID, frames, c.version)
++		probe, buf, err := c.packIncomingPathProbe(destConnID, frames, p.remoteAddr)
+ 		if err != nil {
+ 			return true, err
+ 		}
+@@ -1362,6 +1362,16 @@
+ 	return true, nil
+ }
+ 
++func (c *Conn) packIncomingPathProbe(connID protocol.ConnectionID, frames []ackhandler.Frame, addr net.Addr) (shortHeaderPacket, *udp.PacketBuffer, error) {
++	if limit := c.config.UnvalidatedDatagramSize; limit != nil && limit(addr) < int(protocol.MinInitialPacketSize) {
++		if packer, ok := c.packer.(*packetPacker); ok {
++			c.pathManager.markShortProbe(addr, frames)
++			return packer.packPathProbePacket(connID, frames, 0, c.version)
++		}
++	}
++	return c.packer.PackPathProbePacket(connID, frames, c.version)
++}
++
+ func (c *Conn) handleLongHeaderPacket(
+ 	p receivedPacket,
+ 	hdr *wire.Header,
+--- a/quic/interface.go
++++ b/quic/interface.go
+@@ -113,6 +113,9 @@
+ 	// Use a PacketConn that delivers decoded QUIC datagrams. The PacketConn
+ 	// still writes stateless replies. Custom writers do not receive GSO batches.
+ 	NewDatagramWriter func() DatagramWriter
++	// UnvalidatedDatagramSize reports how much of a path probe fits
++	// before UDP framing. The writer still enforces the wire-byte budget.
++	UnvalidatedDatagramSize func(net.Addr) int
+ 	// OnIncomingHandshakeComplete can reject an authenticated server-side
+ 	// handshake before it reaches Accept. Return an ApplicationError to
+ 	// send that close code. Do not call blocking Conn methods in the hook.
+--- a/quic/packet_packer.go
++++ b/quic/packet_packer.go
+@@ -891,6 +891,10 @@
+ }
+ 
+ func (p *packetPacker) PackPathProbePacket(connID protocol.ConnectionID, frames []ackhandler.Frame, v protocol.Version) (shortHeaderPacket, *udp.PacketBuffer, error) {
++	return p.packPathProbePacket(connID, frames, protocol.MinInitialPacketSize, v)
++}
++
++func (p *packetPacker) packPathProbePacket(connID protocol.ConnectionID, frames []ackhandler.Frame, size protocol.ByteCount, v protocol.Version) (shortHeaderPacket, *udp.PacketBuffer, error) {
+ 	pn, pnLen := p.pnManager.PeekPacketNumber(protocol.PacketNumberSpaceAppData)
+ 	buf := udp.GetPacketBuffer()
+ 	s, err := p.cryptoSetup.Get1RTTSealer()
+@@ -905,8 +909,9 @@
+ 		frames: frames,
+ 		length: l,
+ 	}
+-	padding := protocol.MinInitialPacketSize - p.shortHeaderPacketLength(connID, pnLen, payload) - protocol.ByteCount(s.Overhead())
+-	packet, err := p.appendShortHeaderPacket(buf, connID, pn, pnLen, s.KeyPhase(), payload, padding, protocol.MinInitialPacketSize, s, false, v)
++	actualSize := p.shortHeaderPacketLength(connID, pnLen, payload) + protocol.ByteCount(s.Overhead())
++	padding := max(0, size-actualSize)
++	packet, err := p.appendShortHeaderPacket(buf, connID, pn, pnLen, s.KeyPhase(), payload, padding, max(size, actualSize), s, false, v)
+ 	if err != nil {
+ 		return shortHeaderPacket{}, nil, err
+ 	}
+--- a/quic/path_manager.go
++++ b/quic/path_manager.go
+@@ -32,6 +32,7 @@
+ 	id             pathID
+ 	addr           net.Addr
+ 	lastPacketTime monotime.Time
++	shortProbes    map[[8]byte]bool
+ 	pathChallenges [][8]byte // length is implicitly limited by exponential backoff
+ 	nextProbeTime  monotime.Time
+ 	validated      bool
+@@ -168,12 +169,40 @@
+ 	return p.id, true, true
+ }
+ 
++// markShortProbe records a probe sent without the minimum-sized datagram
++// required for path MTU validation. Its response makes a full probe due.
++func (pm *pathManager) markShortProbe(addr net.Addr, frames []ackhandler.Frame) {
++	for _, p := range pm.paths {
++		if !addrsEqual(p.addr, addr) {
++			continue
++		}
++		for _, frame := range frames {
++			if f, ok := frame.Frame.(*wire.PathChallengeFrame); ok {
++				if p.shortProbes == nil {
++					p.shortProbes = make(map[[8]byte]bool)
++				}
++				p.shortProbes[f.Data] = true
++			}
++		}
++		return
++	}
++}
++
+ func (pm *pathManager) HandlePathResponseFrame(f *wire.PathResponseFrame) {
+ 	for _, p := range pm.paths {
+ 		if slices.Contains(p.pathChallenges, f.Data) {
++			if p.shortProbes[f.Data] {
++				delete(p.shortProbes, f.Data)
++				p.pathChallenges = slices.DeleteFunc(p.pathChallenges, func(challenge [8]byte) bool {
++					return challenge == f.Data
++				})
++				p.nextProbeTime = 0
++				return
++			}
+ 			// path validated
+ 			p.validated = true
+ 			p.pathChallenges = nil
++			p.shortProbes = nil
+ 			pm.logger.Debugf("path %s validated", p.addr)
+ 			break
+ 		}

@@ -32,6 +32,7 @@ type path struct {
 	id             pathID
 	addr           net.Addr
 	lastPacketTime monotime.Time
+	shortProbes    map[[8]byte]bool
 	pathChallenges [][8]byte // length is implicitly limited by exponential backoff
 	nextProbeTime  monotime.Time
 	validated      bool
@@ -168,12 +169,40 @@ func (pm *pathManager) GetOrCreatePath(remoteAddr net.Addr, t monotime.Time) (_ 
 	return p.id, true, true
 }
 
+// markShortProbe records a probe sent without the minimum-sized datagram
+// required for path MTU validation. Its response makes a full probe due.
+func (pm *pathManager) markShortProbe(addr net.Addr, frames []ackhandler.Frame) {
+	for _, p := range pm.paths {
+		if !addrsEqual(p.addr, addr) {
+			continue
+		}
+		for _, frame := range frames {
+			if f, ok := frame.Frame.(*wire.PathChallengeFrame); ok {
+				if p.shortProbes == nil {
+					p.shortProbes = make(map[[8]byte]bool)
+				}
+				p.shortProbes[f.Data] = true
+			}
+		}
+		return
+	}
+}
+
 func (pm *pathManager) HandlePathResponseFrame(f *wire.PathResponseFrame) {
 	for _, p := range pm.paths {
 		if slices.Contains(p.pathChallenges, f.Data) {
+			if p.shortProbes[f.Data] {
+				delete(p.shortProbes, f.Data)
+				p.pathChallenges = slices.DeleteFunc(p.pathChallenges, func(challenge [8]byte) bool {
+					return challenge == f.Data
+				})
+				p.nextProbeTime = 0
+				return
+			}
 			// path validated
 			p.validated = true
 			p.pathChallenges = nil
+			p.shortProbes = nil
 			pm.logger.Debugf("path %s validated", p.addr)
 			break
 		}

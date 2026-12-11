@@ -1,0 +1,72 @@
+ed3k QUIC-003: expose the connection liveness and stream state for §4.6.
+
+Upstream files: connection.go and streams_map.go.
+
+A node resolving a restarted peer needs an ack-eliciting frame and an
+observable authenticated response. Losing simultaneous connections must
+allow their open streams to finish before they are retired.
+
+--- a/quic/connection.go
++++ b/quic/connection.go
+@@ -214,6 +214,7 @@
+ 	creationTime monotime.Time
+ 	// The idle timeout is set based on the max of the time we received the last packet...
+ 	lastPacketReceivedTime monotime.Time
++	completedPacketCount   atomic.Uint64 // authenticated, processed short-header packets
+ 	// ... and the time we sent a new ack-eliciting packet after receiving a packet.
+ 	firstAckElicitingPacketAfterIdleSentTime monotime.Time
+ 	// pacingDeadline is the time when the next packet should be sent
+@@ -1319,6 +1320,7 @@
+ 	if err != nil {
+ 		return false, err
+ 	}
++	c.completedPacketCount.Add(1)
+ 	if pathChallenge != nil && c.perspective == protocol.PerspectiveClient {
+ 		if err := c.handlePathChallengeFrame(pathChallenge, path, p.rcvTime); err != nil {
+ 			return true, err
+@@ -3164,6 +3166,21 @@
+ 	c.scheduleSending()
+ }
+ 
++// Ping queues an ack-eliciting frame without opening a stream. The
++// returned receive counter is the baseline for observing the peer's response.
++func (c *Conn) Ping() uint64 {
++	baseline := c.ReceivedApplicationPackets()
++	c.queueControlFrame(&wire.PingFrame{})
++	return baseline
++}
++
++// ReceivedApplicationPackets reports successfully processed short-header
++// packets. Duplicates and packets that fail authentication do not count.
++func (c *Conn) ReceivedApplicationPackets() uint64 { return c.completedPacketCount.Load() }
++
++// HasOpenBidiStreams reports whether an existing exchange still has work.
++func (c *Conn) HasOpenBidiStreams() bool { return c.streamsMap.hasOpenBidiStreams() }
++
+ func (c *Conn) onHasConnectionData() { c.scheduleSending() }
+ 
+ func (c *Conn) onHasStreamData(id protocol.StreamID, str *SendStream) {
+--- a/quic/streams_map.go
++++ b/quic/streams_map.go
+@@ -102,6 +102,21 @@
+ 	)
+ }
+ 
++func (m *streamsMap) hasOpenBidiStreams() bool {
++	m.mutex.Lock()
++	incoming, outgoing := m.incomingBidiStreams, m.outgoingBidiStreams
++	m.mutex.Unlock()
++	incoming.mutex.RLock()
++	hasIncoming := len(incoming.streams) != 0
++	incoming.mutex.RUnlock()
++	if hasIncoming {
++		return true
++	}
++	outgoing.mutex.RLock()
++	defer outgoing.mutex.RUnlock()
++	return len(outgoing.streams) != 0
++}
++
+ func (m *streamsMap) OpenStream() (*Stream, error) {
+ 	m.mutex.Lock()
+ 	reset := m.reset

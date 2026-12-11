@@ -167,8 +167,7 @@ func quicServer(o *options, rep *report, stdout io.Writer) error {
 	}
 	defer pc.Close()
 	rejected := make(chan error, 1)
-	ln, err := transport.Listen(pc, o.key, transport.Config{
-		PlainQUICForInterop: true,
+	tr, err := newPeerTransport(pc, o.key, transport.Config{
 		OnRejected: func(_ net.Addr, err error) {
 			select {
 			case rejected <- err:
@@ -176,6 +175,11 @@ func quicServer(o *options, rep *report, stdout io.Writer) error {
 			}
 		},
 	})
+	if err != nil {
+		return err
+	}
+	defer tr.Close()
+	ln, err := tr.Listen()
 	if err != nil {
 		return err
 	}
@@ -225,7 +229,7 @@ func quicClient(o *options, rep *report) error {
 		return err
 	}
 	defer pc.Close()
-	tr, err := transport.NewTransport(pc, o.key, transport.Config{PlainQUICForInterop: true})
+	tr, err := newPeerTransport(pc, o.key, transport.Config{})
 	if err != nil {
 		return err
 	}

@@ -96,7 +96,7 @@ Locally with Docker:
 ```
 docker build -t ed3k-openssl ed3k/interop/openssl
 docker build -t ed3k-quinn   ed3k/interop/quinn
-(cd ed3k && CGO_ENABLED=0 go build -o ../bin/ed3k-peer ./interop/goside/cmd/ed3k-peer)
+(cd ed3k && CGO_ENABLED=0 go build -tags ed3k_interop -o ../bin/ed3k-peer ./interop/goside/cmd/ed3k-peer)
 GO_PEER=$PWD/bin/ed3k-peer ed3k/interop/run-case.sh go-openssl      # needs bash, jq, docker
 ```
 

@@ -51,7 +51,7 @@ jobs:
         working-directory: ed3k
         env:
           CGO_ENABLED: "0"
-        run: go build -trimpath -o "$RUNNER_TEMP/ed3k-peer" ./interop/goside/cmd/ed3k-peer
+        run: go build -tags ed3k_interop -trimpath -o "$RUNNER_TEMP/ed3k-peer" ./interop/goside/cmd/ed3k-peer
 
       - name: Build independent peer
         run: docker build --pull=false -t "ed3k-$PEER" "ed3k/interop/$PEER"

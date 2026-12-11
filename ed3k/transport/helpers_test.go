@@ -51,9 +51,14 @@ type node struct {
 
 func newNode(t *testing.T, cfg Config) *node {
 	t.Helper()
+	return newNodeWithMode(t, cfg, false)
+}
+
+func newNodeWithMode(t *testing.T, cfg Config, plain bool) *node {
+	t.Helper()
 	n := &node{key: newKey(t), rejected: make(chan rejection, 16)}
 	cfg.OnRejected = func(a net.Addr, err error) { n.rejected <- rejection{a, err} }
-	tr, err := NewTransport(newUDP(t), n.key, cfg)
+	tr, err := newTransport(newUDP(t), n.key, cfg, plain)
 	if err != nil {
 		t.Fatal(err)
 	}

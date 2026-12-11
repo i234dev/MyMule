@@ -14,18 +14,22 @@ import (
 )
 
 const (
-	nodeRate  = 10
-	hostRate  = 30
-	hostOpen  = 64
-	siteOpen  = 256
-	banPeriod = 24 * time.Hour
-	settle    = 5 * time.Second
+	nodeRate   = 10
+	hostRate   = 30
+	hostOpen   = 64
+	siteOpen   = 256
+	banPeriod  = 24 * time.Hour
+	settle     = 5 * time.Second
+	drainLimit = 30 * time.Second
+	maxBans    = 65536
 )
 
 var (
 	// ErrPeerConnected indicates that this transport already holds or
 	// is opening a connection to this peer in the destination family.
 	ErrPeerConnected = errors.New("ed3k: peer already connected in this address family")
+	// ErrPeerDenied indicates that local policy denied this dial.
+	ErrPeerDenied = errors.New("ed3k: dial denied by local policy")
 	// ErrConnectionDraining indicates that an overlapping connection won.
 	ErrConnectionDraining = errors.New("ed3k: connection is draining")
 )
@@ -35,12 +39,46 @@ type peerFamily struct {
 	ipv4 bool
 }
 
+type dialAddress struct {
+	peer peerFamily
+	addr netip.AddrPort
+}
+
+// streamGate cancels blocked stream operations when a connection loses a
+// tie. An operation keeps its original context if the connection recovers.
+type streamGate struct {
+	mu     sync.Mutex
+	ctx    context.Context
+	cancel context.CancelCauseFunc
+}
+
+func (g *streamGate) start(parent context.Context) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.ctx == nil || g.ctx.Err() != nil {
+		g.ctx, g.cancel = context.WithCancelCause(parent)
+	}
+}
+
+func (g *streamGate) stop() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.cancel(ErrConnectionDraining)
+}
+
+func (g *streamGate) context() context.Context {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.ctx
+}
+
 type connectionLink struct {
 	conn     *quic.Conn
 	peer     peerFamily
 	incoming bool
-	open     context.Context
-	stopOpen context.CancelCauseFunc
+	opened   time.Time
+	open     streamGate
+	accept   streamGate
 }
 
 type connectionBudget struct {
@@ -49,25 +87,28 @@ type connectionBudget struct {
 	named      bool
 	now        func() time.Time
 	wait       time.Duration
+	drainFor   time.Duration
 	nextPrune  time.Time
 	nodes      map[[identity.NodeIDSize]byte][]time.Time
 	hosts      map[netip.Prefix][]time.Time
 	bans       map[[identity.NodeIDSize]byte]time.Time
 	live       map[*quic.Conn]*connectionLink
 	primary    map[peerFamily]*connectionLink
-	dials      map[peerFamily]bool
+	dials      map[dialAddress]bool
+	draining   map[peerFamily]*connectionLink
 	restarting map[peerFamily]bool
 }
 
 func newConnectionBudget(local [identity.NodeIDSize]byte, named bool) *connectionBudget {
 	return &connectionBudget{
-		local: local, named: named, now: time.Now, wait: settle,
+		local: local, named: named, now: time.Now, wait: settle, drainFor: drainLimit,
 		nodes:   make(map[[identity.NodeIDSize]byte][]time.Time),
 		hosts:   make(map[netip.Prefix][]time.Time),
 		bans:    make(map[[identity.NodeIDSize]byte]time.Time),
 		live:    make(map[*quic.Conn]*connectionLink),
 		primary: make(map[peerFamily]*connectionLink),
-		dials:   make(map[peerFamily]bool), restarting: make(map[peerFamily]bool),
+		dials:   make(map[dialAddress]bool), restarting: make(map[peerFamily]bool),
+		draining: make(map[peerFamily]*connectionLink),
 	}
 }
 
@@ -83,9 +124,11 @@ func (b *connectionBudget) beginDial(id [identity.NodeIDSize]byte, addr *net.UDP
 	defer b.mu.Unlock()
 	peer := peerFamily{id, portIP(addr).Is4()}
 	if b.now().Before(b.bans[id]) {
-		return nil, &quic.ApplicationError{ErrorCode: CodeDenied}
+		return nil, ErrPeerDenied
 	}
-	if b.dials[peer] {
+	endpoint := addr.AddrPort()
+	dial := dialAddress{peer, netip.AddrPortFrom(endpoint.Addr().Unmap(), endpoint.Port())}
+	if b.dials[dial] {
 		return nil, ErrPeerConnected
 	}
 	for conn, link := range b.live {
@@ -93,31 +136,30 @@ func (b *connectionBudget) beginDial(id [identity.NodeIDSize]byte, addr *net.UDP
 			return nil, ErrPeerConnected
 		}
 	}
-	b.dials[peer] = true
+	b.dials[dial] = true
 	return func() {
 		b.mu.Lock()
-		delete(b.dials, peer)
+		delete(b.dials, dial)
 		b.mu.Unlock()
 	}, nil
 }
 
-// record retains at most limit recent handshakes. Refused handshakes still
-// count, so a busy address must wait for its own sliding window to clear.
-func record[K comparable](history map[K][]time.Time, key K, now time.Time, limit int) bool {
-	recent := history[key]
-	first := 0
-	for first < len(recent) && !now.Before(recent[first].Add(time.Minute)) {
-		first++
+func recentHandshakes(history []time.Time, now time.Time) []time.Time {
+	for len(history) > 0 && !now.Before(history[0].Add(time.Minute)) {
+		history = history[1:]
 	}
-	n := copy(recent, recent[first:])
-	recent = recent[:n]
-	over := len(recent) >= limit
-	if over {
-		copy(recent, recent[1:])
-		recent = recent[:limit-1]
+	return history
+}
+
+// record retains at most limit recent handshakes. A full window stays
+// unchanged so an attempt that did not reserve a place cannot extend it.
+func record[K comparable](history map[K][]time.Time, key K, now time.Time, limit int) bool {
+	recent := recentHandshakes(history[key], now)
+	if len(recent) >= limit {
+		return true
 	}
 	history[key] = append(recent, now)
-	return over
+	return false
 }
 
 func pruneHistory[K comparable](history map[K][]time.Time, now time.Time) {
@@ -159,17 +201,20 @@ func (b *connectionBudget) charge(id [identity.NodeIDSize]byte, addr netip.Addr,
 	b.prune(now)
 	host, site := addressGroups(addr)
 	exempt := b.exempt(addr)
-	busy := !exempt && record(b.hosts, host, now, hostRate)
 	if now.Before(b.bans[id]) {
 		return CodeDenied, false
 	}
+	if !exempt && len(recentHandshakes(b.hosts[host], now)) >= hostRate {
+		return CodeBusy, false
+	}
 	if record(b.nodes, id, now, nodeRate) {
+		if len(b.bans) >= maxBans {
+			// Refuse this node on its existing window without displacing an active ban.
+			return CodeDenied, false
+		}
 		delete(b.nodes, id)
 		b.bans[id] = now.Add(banPeriod)
 		return CodeDenied, true
-	}
-	if busy {
-		return CodeBusy, false
 	}
 	if exempt {
 		return CodeClosed, false
@@ -193,6 +238,13 @@ func (b *connectionBudget) charge(id [identity.NodeIDSize]byte, addr netip.Addr,
 	return CodeClosed, false
 }
 
+func (b *connectionBudget) recordAdmission(addr netip.Addr, now time.Time) {
+	if !b.exempt(addr) {
+		host, _ := addressGroups(addr)
+		record(b.hosts, host, now, hostRate)
+	}
+}
+
 func (b *connectionBudget) connect(qc *quic.Conn, id [identity.NodeIDSize]byte, incoming bool) (*connectionLink, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -201,12 +253,14 @@ func (b *connectionBudget) connect(qc *quic.Conn, id [identity.NodeIDSize]byte, 
 		return nil, &quic.ApplicationError{ErrorCode: CodeDenied}
 	}
 	peer := peerFamily{id, addr.Is4()}
+	now := b.now()
 	if incoming {
-		code, banned := b.charge(id, addr, b.now())
+		code, banned := b.charge(id, addr, now)
 		if banned {
 			for conn, link := range b.live {
 				if link.peer.id == id {
-					link.stopOpen(ErrConnectionDraining)
+					link.open.stop()
+					link.accept.stop()
 					go conn.CloseWithError(CodeDenied, "")
 				}
 			}
@@ -214,19 +268,26 @@ func (b *connectionBudget) connect(qc *quic.Conn, id [identity.NodeIDSize]byte, 
 		if code != CodeClosed {
 			return nil, &quic.ApplicationError{ErrorCode: code}
 		}
-	} else if b.now().Before(b.bans[id]) {
-		return nil, &quic.ApplicationError{ErrorCode: CodeDenied}
+	} else if now.Before(b.bans[id]) {
+		return nil, ErrPeerDenied
 	}
 	old := b.primary[peer]
 	if old != nil && old.conn.Context().Err() != nil {
 		old = nil
 	}
-	if b.restarting[peer] || (old != nil && !incoming && !old.incoming) {
-		return nil, &quic.ApplicationError{ErrorCode: CodeClosed}
+	if b.restarting[peer] || b.draining[peer] != nil || (old != nil && !incoming && !old.incoming) {
+		if incoming {
+			return nil, &quic.ApplicationError{ErrorCode: CodeClosed}
+		}
+		return nil, ErrPeerConnected
 	}
 
-	open, stop := context.WithCancelCause(qc.Context())
-	link := &connectionLink{conn: qc, peer: peer, incoming: incoming, open: open, stopOpen: stop}
+	if incoming {
+		b.recordAdmission(addr, now)
+	}
+	link := &connectionLink{conn: qc, peer: peer, incoming: incoming, opened: now}
+	link.open.start(qc.Context())
+	link.accept.start(qc.Context())
 	b.live[qc] = link
 	b.primary[peer] = link
 	context.AfterFunc(qc.Context(), func() {
@@ -240,21 +301,22 @@ func (b *connectionBudget) connect(qc *quic.Conn, id [identity.NodeIDSize]byte, 
 	if old == nil {
 		return link, nil
 	}
-	if old.incoming == incoming {
+	keepIncoming := bytes.Compare(id[:], b.local[:]) < 0
+	if old.incoming == incoming || (incoming && !keepIncoming && !now.Before(old.opened.Add(b.wait))) {
 		b.restarting[peer] = true
 		go b.probeRestart(old, link)
 		return link, nil
 	}
 
 	// Both nodes keep the connection opened by the lower node ID.
-	keepIncoming := bytes.Compare(id[:], b.local[:]) < 0
 	loser := old
 	if keepIncoming != incoming {
 		b.primary[peer] = old
 		loser = link
 	}
-	loser.stopOpen(ErrConnectionDraining)
-	go b.drain(loser)
+	loser.open.stop()
+	b.draining[peer] = loser
+	go b.drain(loser, b.primary[peer])
 	return link, nil
 }
 
@@ -264,22 +326,55 @@ func (b *connectionBudget) lookup(qc *quic.Conn) *connectionLink {
 	return b.live[qc]
 }
 
-func (b *connectionBudget) drain(link *connectionLink) {
+func (b *connectionBudget) drain(link, winner *connectionLink) {
+	defer func() {
+		b.mu.Lock()
+		delete(b.draining, link.peer)
+		b.mu.Unlock()
+	}()
+	restore := func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		current := b.primary[link.peer]
+		if link.conn.Context().Err() == nil && (current == winner || current == nil) &&
+			!b.now().Before(b.bans[link.peer.id]) {
+			b.primary[link.peer] = link
+			link.open.start(link.conn.Context())
+			link.accept.start(link.conn.Context())
+		}
+	}
 	timer := time.NewTimer(b.wait)
 	defer timer.Stop()
 	select {
 	case <-link.conn.Context().Done():
 		return
+	case <-winner.conn.Context().Done():
+		restore()
+		return
 	case <-timer.C:
 	}
+	link.accept.stop()
+
+	deadline := time.NewTimer(b.drainFor)
+	defer deadline.Stop()
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for link.conn.HasOpenBidiStreams() {
 		select {
 		case <-link.conn.Context().Done():
 			return
+		case <-winner.conn.Context().Done():
+			restore()
+			return
+		case <-deadline.C:
+			link.conn.CloseWithError(CodeClosed, "")
+			return
 		case <-ticker.C:
 		}
+	}
+	if winner.conn.Context().Err() != nil {
+		restore()
+		return
 	}
 	link.conn.CloseWithError(CodeClosed, "")
 }
@@ -309,7 +404,8 @@ func (b *connectionBudget) probeRestart(old, current *connectionLink) {
 	}
 	b.mu.Unlock()
 	if loser != nil {
-		loser.stopOpen(ErrConnectionDraining)
+		loser.open.stop()
+		loser.accept.stop()
 		loser.conn.CloseWithError(CodeClosed, "")
 	}
 }

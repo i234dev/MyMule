@@ -1,8 +1,8 @@
 // Package transport implements ed3k's UDP binding (§§4.1, 4.3–4.6).
 // NewTransport uses the datagram framing and authenticated QUIC v1 by
 // default. QUIC uses TLS 1.3, ALPN "ed3k/1", X25519 and mutual authentication
-// with RFC 7250 raw Ed25519 public keys. Config.PlainQUICForInterop exposes the
-// §4.1 test profile for independent QUIC and TLS implementations.
+// with RFC 7250 raw Ed25519 public keys. The ed3k_interop build tag exposes
+// the standalone §4.1 test profile for independent implementations.
 //
 // # Identity and admission
 //
@@ -18,11 +18,17 @@
 // A TLS client can finish before the server admits it. Dial may return a
 // connection that subsequently closes with DENIED or BUSY. A node banned
 // for exceeding its handshake budget also loses its established connections.
+// The ban table is bounded and held in memory. Restarting clears it. Expiry
+// uses the process clock and can be delayed across system suspension. Host
+// budgets group link-local addresses without interface zones until LAN
+// discovery supplies the authenticated local-network context.
 //
 // # Paths
 //
 // Before QUIC validates an address, the datagram writer bounds UDP output to
 // three times the bytes received, including framing, padding and fragments.
+// QUIC address tokens do not exempt a route from this budget. Incoming
+// packets on the validated route no longer add credit.
 // A new peer address in the same family is validated independently. This
 // binding handles peer rebinding on the UDP socket used by NewTransport.
 //

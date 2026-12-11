@@ -126,6 +126,9 @@ func TestPositive(t *testing.T) {
 func TestWrongKey(t *testing.T) {
 	for _, kind := range []string{"tls", "quic"} {
 		t.Run(kind, func(t *testing.T) {
+			if kind == "quic" && !plainPeerTransport {
+				t.Skip("the standalone TLS wrong-key case uses the ed3k_interop build")
+			}
 			srv, cli := runPair(t, kind, pub2)
 			for _, r := range []result{srv, cli} {
 				if r.rep.OK || r.status == 0 || r.rep.Error == "" {

@@ -53,15 +53,28 @@ func (c *Conn) OpenStream(ctx context.Context) (*Stream, error) {
 	if c.link == nil {
 		return c.qc.OpenStreamSync(ctx)
 	}
-	if cause := context.Cause(c.link.open); cause != nil {
+	return gatedStream(ctx, c.link.open.context(), c.qc.OpenStreamSync)
+}
+
+// AcceptStream waits for the next exchange the peer opens. A losing
+// connection can still accept already in-flight exchanges during the grace period.
+func (c *Conn) AcceptStream(ctx context.Context) (*Stream, error) {
+	if c.link == nil {
+		return c.qc.AcceptStream(ctx)
+	}
+	return gatedStream(ctx, c.link.accept.context(), c.qc.AcceptStream)
+}
+
+func gatedStream(ctx, gate context.Context, next func(context.Context) (*Stream, error)) (*Stream, error) {
+	if cause := context.Cause(gate); cause != nil {
 		return nil, cause
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	stop := context.AfterFunc(c.link.open, func() { cancel(context.Cause(c.link.open)) })
+	stop := context.AfterFunc(gate, func() { cancel(context.Cause(gate)) })
 	defer stop()
-	stream, err := c.qc.OpenStreamSync(ctx)
-	if cause := context.Cause(c.link.open); cause != nil {
+	stream, err := next(ctx)
+	if cause := context.Cause(gate); cause != nil {
 		if stream != nil {
 			stream.CancelRead(0)
 			stream.CancelWrite(0)
@@ -69,11 +82,6 @@ func (c *Conn) OpenStream(ctx context.Context) (*Stream, error) {
 		return nil, cause
 	}
 	return stream, err
-}
-
-// AcceptStream waits for the next exchange the peer opens.
-func (c *Conn) AcceptStream(ctx context.Context) (*Stream, error) {
-	return c.qc.AcceptStream(ctx)
 }
 
 // Close closes the connection with one of the §4.1 close codes.

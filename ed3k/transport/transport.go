@@ -20,10 +20,6 @@ type Config struct {
 	// public network. A configured name may contain secret bytes.
 	NetworkName string
 
-	// PlainQUICForInterop selects the standalone §4.1 test profile for
-	// peers that implement QUIC and RPK without the ed3k UDP binding.
-	PlainQUICForInterop bool
-
 	// RequireRetry makes the listener answer every Initial with a Retry
 	// packet (RFC 9000 §8.1.2) and serve only clients that repeat it with
 	// the token (§4.1 allows it at any time). Diallers always accept Retry.
@@ -54,14 +50,18 @@ type Transport struct {
 // NewTransport takes over the UDP socket pc. The transport's UDP binding
 // serves both directions using the same node key and network.
 func NewTransport(pc net.PacketConn, key *identity.NodeKey, cfg Config) (*Transport, error) {
+	return newTransport(pc, key, cfg, false)
+}
+
+func newTransport(pc net.PacketConn, key *identity.NodeKey, cfg Config, plain bool) (*Transport, error) {
 	if pc == nil || key == nil {
 		return nil, errors.New("ed3k transport: nil PacketConn or node key")
 	}
-	if cfg.PlainQUICForInterop && cfg.NetworkName != "" {
+	if plain && cfg.NetworkName != "" {
 		return nil, errors.New("ed3k transport: a named network requires the UDP binding")
 	}
 	t := &Transport{key: key, cfg: cfg}
-	if !cfg.PlainQUICForInterop {
+	if !plain {
 		var err error
 		t.udp, err = obfs.Wrap(pc, key.NodeID(), cfg.NetworkName)
 		if err != nil {
@@ -283,9 +283,13 @@ func (t *Transport) dialTLS(ctx context.Context, addr *net.UDPAddr, expected [id
 		c.link, err = t.budget.connect(qc, c.id, false)
 		if err != nil {
 			var rejection *quic.ApplicationError
+			code := CodeClosed
 			if errors.As(err, &rejection) {
-				qc.CloseWithError(rejection.ErrorCode, "")
+				code = rejection.ErrorCode
+			} else if errors.Is(err, ErrPeerDenied) {
+				code = CodeDenied
 			}
+			qc.CloseWithError(code, "")
 			return nil, err
 		}
 	}

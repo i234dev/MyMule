@@ -4,13 +4,25 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net"
 	"net/netip"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"mymule/ed3k/identity"
 	quic "mymule/ed3k/third_party/gen/quic"
 )
+
+// admit exercises the budget at its two admission boundaries without
+// creating a real connection for each timestamp.
+func admit(b *connectionBudget, id [identity.NodeIDSize]byte, addr netip.Addr, at time.Time) (CloseCode, bool) {
+	code, ban := b.charge(id, addr, at)
+	if code == CodeClosed {
+		b.recordAdmission(addr, at)
+	}
+	return code, ban
+}
 
 func TestConnectionRateWindows(t *testing.T) {
 	now := time.Unix(100, 0)
@@ -20,18 +32,18 @@ func TestConnectionRateWindows(t *testing.T) {
 	other := netip.MustParseAddr("2001:4860:abcd:11::1")
 	for i := range hostRate {
 		id := [identity.NodeIDSize]byte{byte(i), 1}
-		if code, ban := budget.charge(id, first, now); code != CodeClosed || ban {
+		if code, ban := admit(budget, id, first, now); code != CodeClosed || ban {
 			t.Fatalf("completed handshake %d: close=%d, ban=%v", i, code, ban)
 		}
 	}
 	id := [identity.NodeIDSize]byte{0, 2}
-	if code, ban := budget.charge(id, same, now); code != CodeBusy || ban {
+	if code, ban := admit(budget, id, same, now); code != CodeBusy || ban {
 		t.Fatalf("same IPv6 /64: close=%d, ban=%v", code, ban)
 	}
-	if code, _ := budget.charge(id, other, now); code != CodeClosed {
+	if code, _ := admit(budget, id, other, now); code != CodeClosed {
 		t.Fatalf("separate IPv6 /64: close=%d", code)
 	}
-	if code, _ := budget.charge(id, same, now.Add(time.Minute)); code != CodeClosed {
+	if code, _ := admit(budget, id, same, now.Add(time.Minute)); code != CodeClosed {
 		t.Fatalf("expired rolling window: close=%d", code)
 	}
 }
@@ -42,22 +54,22 @@ func TestNodeBanAndPrivateHostExemption(t *testing.T) {
 	private := netip.MustParseAddr("127.0.0.1")
 	node := [identity.NodeIDSize]byte{1}
 	for i := range nodeRate {
-		if code, ban := budget.charge(node, private, now); code != CodeClosed || ban {
+		if code, ban := admit(budget, node, private, now); code != CodeClosed || ban {
 			t.Fatalf("completed handshake %d: close=%d, ban=%v", i, code, ban)
 		}
 	}
 	for i := range hostRate + 1 {
-		if code, _ := budget.charge([identity.NodeIDSize]byte{byte(i), 2}, private, now); code != CodeClosed {
+		if code, _ := admit(budget, [identity.NodeIDSize]byte{byte(i), 2}, private, now); code != CodeClosed {
 			t.Fatalf("private host in named network: close=%d", code)
 		}
 	}
-	if code, ban := budget.charge(node, private, now); code != CodeDenied || !ban {
+	if code, ban := admit(budget, node, private, now); code != CodeDenied || !ban {
 		t.Fatalf("exceeded node budget: close=%d, ban=%v", code, ban)
 	}
-	if code, ban := budget.charge(node, private, now.Add(banPeriod-time.Second)); code != CodeDenied || ban {
+	if code, ban := admit(budget, node, private, now.Add(banPeriod-time.Second)); code != CodeDenied || ban {
 		t.Fatalf("active ban: close=%d, new ban=%v", code, ban)
 	}
-	if code, ban := budget.charge(node, private, now.Add(banPeriod)); code != CodeClosed || ban {
+	if code, ban := admit(budget, node, private, now.Add(banPeriod)); code != CodeClosed || ban {
 		t.Fatalf("expired ban: close=%d, ban=%v", code, ban)
 	}
 }
@@ -210,4 +222,193 @@ func TestNamedNetworkIsolation(t *testing.T) {
 	tr2 := transportWithKey(t, newKey(t), Config{NetworkName: "ed3k loopback alpha"})
 	c, s := dialAccept(t, tr2, srv)
 	roundTrip(t, c, s)
+}
+
+func TestBusyHostPreservesNodeBudgetAndExpiry(t *testing.T) {
+	b := newConnectionBudget([identity.NodeIDSize]byte{}, false)
+	at := time.Unix(100, 0)
+	addr := netip.MustParseAddr("192.0.2.1")
+	node := [identity.NodeIDSize]byte{0xff}
+	for i := range hostRate {
+		if code, _ := admit(b, [identity.NodeIDSize]byte{byte(i)}, addr, at); code != CodeClosed {
+			t.Fatal(code)
+		}
+	}
+	for i := range 10 {
+		if code, _ := admit(b, node, addr, at.Add(time.Duration(i+1)*time.Second)); code != CodeBusy {
+			t.Fatal(code)
+		}
+	}
+	if len(b.nodes[node]) != 0 || len(b.bans) != 0 {
+		t.Fatal("refusal changed the node's budget")
+	}
+	if code, _ := admit(b, node, addr, at.Add(time.Minute)); code != CodeClosed {
+		t.Fatal("refused attempts extended the host window")
+	}
+}
+
+func TestParallelDialsRequireDifferentEndpoints(t *testing.T) {
+	b := newConnectionBudget([identity.NodeIDSize]byte{}, false)
+	peer := [identity.NodeIDSize]byte{1}
+	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4662}
+	first, err := b.beginDial(peer, addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first()
+	if _, err := b.beginDial(peer, addr); !errors.Is(err, ErrPeerConnected) {
+		t.Fatalf("same endpoint: %v", err)
+	}
+	addr2 := &net.UDPAddr{IP: addr.IP, Port: 4663}
+	second, err := b.beginDial(peer, addr2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second()
+}
+
+func TestBanTableStaysBounded(t *testing.T) {
+	b := newConnectionBudget([identity.NodeIDSize]byte{}, true)
+	at := time.Unix(100, 0)
+	public := netip.MustParseAddr("192.0.2.1")
+	private := netip.MustParseAddr("127.0.0.1")
+	for i := range maxBans {
+		id := [identity.NodeIDSize]byte{byte(i), byte(i >> 8)}
+		b.bans[id] = at.Add(banPeriod)
+	}
+	node := [identity.NodeIDSize]byte{0, 0, 1}
+	for range nodeRate {
+		if code, _ := admit(b, node, private, at); code != CodeClosed {
+			t.Fatal(code)
+		}
+	}
+	if code, newBan := admit(b, node, private, at); code != CodeDenied || newBan || len(b.bans) != maxBans {
+		t.Fatalf("full ban table: %d %v %d", code, newBan, len(b.bans))
+	}
+	banned := [identity.NodeIDSize]byte{1}
+	for i := range hostRate {
+		admit(b, [identity.NodeIDSize]byte{byte(i), 0, 2}, public, at)
+	}
+	if code, _ := admit(b, banned, public, at); code != CodeDenied {
+		t.Fatalf("active ban did not take priority: %d", code)
+	}
+}
+
+func simultaneousOverlap(t *testing.T) (lower, higher *node, winner, loserRemote, loserLocal *Conn) {
+	t.Helper()
+	lower, higher = newNode(t, Config{}), newNode(t, Config{})
+	first, second := lower.key.NodeID(), higher.key.NodeID()
+	if bytes.Compare(first[:], second[:]) > 0 {
+		lower, higher = higher, lower
+	}
+	lower.tr.budget.mu.Lock()
+	lower.tr.budget.wait = time.Second
+	lower.tr.budget.drainFor = 250 * time.Millisecond
+	lower.tr.budget.mu.Unlock()
+	winner, _ = dialAccept(t, lower.tr, higher)
+	other := transportWithKey(t, higher.key, Config{})
+	loserRemote, loserLocal = dialAccept(t, other, lower)
+	return
+}
+
+func TestDuplicateDrainHasOneSlotAndADeadline(t *testing.T) {
+	lower, higher, _, loserRemote, loserLocal := simultaneousOverlap(t)
+	ctx := ctxT(t, 5*time.Second)
+	stream, err := loserRemote.OpenStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.Write([]byte("exchange started during the grace period")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loserLocal.AcceptStream(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	third := transportWithKey(t, higher.key, Config{})
+	extra, err := third.Dial(ctx, lower.addr(), lower.key.NodeID())
+	if err == nil {
+		waitClose(t, extra, CodeClosed)
+	} else {
+		var ae *quic.ApplicationError
+		if !errors.As(err, &ae) || ae.ErrorCode != CodeClosed {
+			t.Fatalf("third handshake: %v", err)
+		}
+	}
+	expectNoAccept(t, lower, 100*time.Millisecond)
+	if _, err := loserLocal.AcceptStream(ctx); !errors.Is(err, ErrConnectionDraining) {
+		t.Fatalf("accept after grace period: %v", err)
+	}
+	waitClose(t, loserRemote, CodeClosed)
+}
+
+func TestSurvivorResumesWhenWinnerClosesDuringGracePeriod(t *testing.T) {
+	lower, _, winner, loserRemote, loserLocal := simultaneousOverlap(t)
+	winner.Close(CodeClosed, "")
+	ctx := ctxT(t, 4*time.Second)
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		lower.tr.budget.mu.Lock()
+		nowPrimary := lower.tr.budget.primary[loserLocal.link.peer] == loserLocal.link
+		lower.tr.budget.mu.Unlock()
+		if nowPrimary {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("surviving connection was not promoted")
+		case <-tick.C:
+		}
+	}
+	roundTrip(t, loserLocal, loserRemote)
+}
+
+type pausableWrites struct {
+	net.PacketConn
+	paused atomic.Bool
+}
+
+func (pc *pausableWrites) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if pc.paused.Load() {
+		return len(p), nil
+	}
+	return pc.PacketConn.WriteTo(p, addr)
+}
+
+func TestAgedOutgoingYieldsToRestartWhenOldRouteIsSilent(t *testing.T) {
+	lowerKey, higherKey := newKey(t), newKey(t)
+	id, otherID := lowerKey.NodeID(), higherKey.NodeID()
+	if bytes.Compare(id[:], otherID[:]) > 0 {
+		lowerKey, higherKey = higherKey, lowerKey
+	}
+	lower := &node{tr: transportWithKey(t, lowerKey, Config{}), key: lowerKey}
+	var err error
+	lower.ln, err = lower.tr.Listen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { lower.ln.Close() })
+
+	pc := &pausableWrites{PacketConn: newUDP(t)}
+	oldListener, err := Listen(pc, higherKey, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { oldListener.Close() })
+	winner, _ := dialAccept(t, lower.tr, &node{ln: oldListener, key: higherKey})
+	pc.paused.Store(true)
+	lower.tr.budget.mu.Lock()
+	lower.tr.budget.wait = 500 * time.Millisecond
+	lower.tr.budget.now = func() time.Time { return time.Now().Add(2 * time.Second) }
+	lower.tr.budget.mu.Unlock()
+
+	restarted := transportWithKey(t, higherKey, Config{})
+	replacement, accepted := dialAccept(t, restarted, lower)
+	select {
+	case <-winner.Context().Done():
+	case <-ctxT(t, 3*time.Second).Done():
+		t.Fatal("silent previous connection stayed active")
+	}
+	roundTrip(t, accepted, replacement)
 }

@@ -159,8 +159,8 @@ func TestMutualHandshake(t *testing.T) {
 func TestWrongPeer(t *testing.T) {
 	var kl keyLog
 	setHooks(t, nil, nil, kl.hook)
-	srv := newNode(t, Config{PlainQUICForInterop: true})
-	cli := newNode(t, Config{PlainQUICForInterop: true})
+	srv := newNodeWithMode(t, Config{}, true)
+	cli := newNodeWithMode(t, Config{}, true)
 	other := newKey(t)
 	_, err := cli.tr.Dial(ctxT(t, 10*time.Second), srv.addr(), other.NodeID())
 	if !errors.Is(err, ErrWrongPeer) {

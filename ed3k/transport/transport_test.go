@@ -91,23 +91,24 @@ func roundTrip(t *testing.T, a, b *Conn) {
 func dialAccept(t *testing.T, tr *Transport, srv *node) (client, server *Conn) {
 	t.Helper()
 	ctx := ctxT(t, 10*time.Second)
-	acc := make(chan *Conn, 1)
+	type accepted struct {
+		c   *Conn
+		err error
+	}
+	acc := make(chan accepted, 1)
 	go func() {
 		c, err := srv.ln.Accept(ctx)
-		if err != nil {
-			t.Error(err)
-		}
-		acc <- c
+		acc <- accepted{c, err}
 	}()
 	c, err := tr.Dial(ctx, srv.addr(), srv.key.NodeID())
 	if err != nil {
 		t.Fatal(err)
 	}
 	s := <-acc
-	if s == nil {
-		t.FailNow()
+	if s.err != nil {
+		t.Fatal(s.err)
 	}
-	return c, s
+	return c, s.c
 }
 
 // TestMutualHandshake: each side learns the other's key and node ID after the
@@ -142,6 +143,11 @@ func TestMutualHandshake(t *testing.T) {
 				t.Error("PeerKey returned the internal slice")
 			}
 			c.Close(CodeClosed, "")
+			select {
+			case <-s.Context().Done():
+			case <-ctxT(t, time.Second).Done():
+				t.Fatal("server did not observe the peer closing")
+			}
 		})
 	}
 }
@@ -153,8 +159,8 @@ func TestMutualHandshake(t *testing.T) {
 func TestWrongPeer(t *testing.T) {
 	var kl keyLog
 	setHooks(t, nil, nil, kl.hook)
-	srv := newNode(t, Config{})
-	cli := newNode(t, Config{})
+	srv := newNode(t, Config{PlainQUICForInterop: true})
+	cli := newNode(t, Config{PlainQUICForInterop: true})
 	other := newKey(t)
 	_, err := cli.tr.Dial(ctxT(t, 10*time.Second), srv.addr(), other.NodeID())
 	if !errors.Is(err, ErrWrongPeer) {
@@ -189,7 +195,7 @@ func TestClientWithoutRPK(t *testing.T) {
 	cli := newNode(t, Config{})
 	conf := baseTLSConfig()
 	conf.InsecureSkipVerify = true // never reached: the server refuses first
-	_, err := cli.tr.dialTLS(ctxT(t, 10*time.Second), srv.addr(), conf)
+	_, err := cli.tr.dialTLS(ctxT(t, 10*time.Second), srv.addr(), srv.key.NodeID(), conf)
 	if code := transportErrorCode(err); code != cryptoUnsupportedCertificate {
 		t.Errorf("client error %v (code %#x), want unsupported_certificate", err, code)
 	}
@@ -267,7 +273,7 @@ func TestALPNMismatch(t *testing.T) {
 	cli := newNode(t, Config{})
 	conf := ClientTLSConfig(cli.key, srv.key.NodeID())
 	conf.NextProtos = []string{"ed3k/2"}
-	_, err := cli.tr.dialTLS(ctxT(t, 10*time.Second), srv.addr(), conf)
+	_, err := cli.tr.dialTLS(ctxT(t, 10*time.Second), srv.addr(), srv.key.NodeID(), conf)
 	if code := transportErrorCode(err); code != cryptoNoApplicationProto {
 		t.Fatalf("dial error %v (code %#x), want no_application_protocol", err, code)
 	}

@@ -9,12 +9,21 @@ import (
 	"sync/atomic"
 
 	"mymule/ed3k/identity"
+	"mymule/ed3k/internal/obfs"
 	quic "mymule/ed3k/third_party/gen/quic"
 	tls "mymule/ed3k/third_party/gen/tls"
 )
 
 // Config holds the options of a Transport. The zero value is valid.
 type Config struct {
+	// NetworkName selects an ed3k network. An empty name selects the
+	// public network. A configured name may contain secret bytes.
+	NetworkName string
+
+	// PlainQUICForInterop selects the standalone §4.1 test profile for
+	// peers that implement QUIC and RPK without the ed3k UDP binding.
+	PlainQUICForInterop bool
+
 	// RequireRetry makes the listener answer every Initial with a Retry
 	// packet (RFC 9000 §8.1.2) and serve only clients that repeat it with
 	// the token (§4.1 allows it at any time). Diallers always accept Retry.
@@ -31,21 +40,35 @@ type Config struct {
 // Transport is one UDP socket serving both outgoing connections (Dial) and,
 // after Listen, incoming ones, with one node key.
 type Transport struct {
-	qt  *quic.Transport
-	key *identity.NodeKey
-	cfg Config
+	qt     *quic.Transport
+	udp    *obfs.Socket
+	budget *connectionBudget
+	key    *identity.NodeKey
+	cfg    Config
 
 	mu sync.Mutex
 	ln *Listener
 }
 
-// NewTransport takes over pc (no other reader or writer may use it). pc is
-// a *net.UDPConn today; phase 2 puts the quic-obfs layer in front of it.
+// NewTransport takes over the UDP socket pc. The transport's UDP binding
+// serves both directions using the same node key and network.
 func NewTransport(pc net.PacketConn, key *identity.NodeKey, cfg Config) (*Transport, error) {
 	if pc == nil || key == nil {
 		return nil, errors.New("ed3k transport: nil PacketConn or node key")
 	}
+	if cfg.PlainQUICForInterop && cfg.NetworkName != "" {
+		return nil, errors.New("ed3k transport: a named network requires the UDP binding")
+	}
 	t := &Transport{key: key, cfg: cfg}
+	if !cfg.PlainQUICForInterop {
+		var err error
+		t.udp, err = obfs.Wrap(pc, key.NodeID(), cfg.NetworkName)
+		if err != nil {
+			return nil, err
+		}
+		pc = t.udp
+		t.budget = newConnectionBudget(key.NodeID(), cfg.NetworkName != "")
+	}
 	t.qt = &quic.Transport{Conn: pc, ConnContext: t.connContext}
 	if cfg.RequireRetry {
 		t.qt.VerifySourceAddress = func(net.Addr) bool { return true }
@@ -95,12 +118,29 @@ func (t *Transport) Listen() (*Listener, error) {
 	if t.ln != nil {
 		return nil, errors.New("ed3k transport: already listening")
 	}
-	ql, err := t.qt.Listen(tlsConfigHook(false, ServerTLSConfig(t.key)), quicConfigFor(false))
+	config := quicConfigFor(false)
+	if t.udp != nil {
+		config.NewDatagramWriter = func() quic.DatagramWriter {
+			return t.udp.Writer(false, t.key.NodeID())
+		}
+		config.UnvalidatedDatagramSize = t.udp.UnvalidatedQUICSize
+		config.OnIncomingHandshakeComplete = t.admitIncoming
+	}
+	ql, err := t.qt.Listen(tlsConfigHook(false, ServerTLSConfig(t.key)), config)
 	if err != nil {
 		return nil, err
 	}
 	t.ln = &Listener{t: t, ql: ql}
 	return t.ln, nil
+}
+
+func (t *Transport) admitIncoming(qc *quic.Conn) error {
+	_, id, err := PeerIdentity(qc.ConnectionState().TLS)
+	if err != nil {
+		return &quic.ApplicationError{ErrorCode: CodeNoKey}
+	}
+	_, err = t.budget.connect(qc, id, true)
+	return err
 }
 
 // Listen is NewTransport followed by Transport.Listen. Closing the returned
@@ -149,6 +189,12 @@ func (l *Listener) Accept(ctx context.Context) (*Conn, error) {
 			qc.CloseWithError(CodeNoKey, "")
 			continue // OnRejected fires: a.accepted is still false
 		}
+		if l.t.budget != nil {
+			c.link = l.t.budget.lookup(qc)
+			if c.link == nil {
+				continue // It closed while waiting in the accept queue.
+			}
+		}
 		if a != nil {
 			a.accepted.Store(true)
 		}
@@ -175,15 +221,21 @@ func (l *Listener) Close() error {
 
 // Dial connects to addr, an IP address and port (never a host name), and
 // authenticates the server as the node with ID expected. If the server
-// presents another key the handshake is aborted with bad_certificate before
-// our key is sent, and the error wraps ErrWrongPeer. A Retry from the server
-// is followed automatically.
+// presents another key after decoding the same network binding, the
+// handshake aborts before our key is sent. A Retry is followed automatically.
 func (t *Transport) Dial(ctx context.Context, addr *net.UDPAddr, expected [identity.NodeIDSize]byte) (*Conn, error) {
 	if err := checkDialAddr(addr); err != nil {
 		return nil, err
 	}
+	if t.budget != nil {
+		finish, err := t.budget.beginDial(expected, addr)
+		if err != nil {
+			return nil, err
+		}
+		defer finish()
+	}
 	var wrongPeer atomic.Bool
-	c, err := t.dialTLS(ctx, addr, clientTLSConfig(t.key, expected, &wrongPeer))
+	c, err := t.dialTLS(ctx, addr, expected, clientTLSConfig(t.key, expected, &wrongPeer))
 	if err != nil && wrongPeer.Load() {
 		return nil, fmt.Errorf("%w (%v): %v", ErrWrongPeer, addr, err)
 	}
@@ -191,7 +243,7 @@ func (t *Transport) Dial(ctx context.Context, addr *net.UDPAddr, expected [ident
 }
 
 func checkDialAddr(addr *net.UDPAddr) error {
-	if addr == nil || addr.IP == nil || addr.Port <= 0 || addr.Port > 65535 {
+	if addr == nil || addr.IP.To16() == nil || addr.Port <= 0 || addr.Port > 65535 {
 		return errors.New("ed3k transport: dial needs an IP address and a port")
 	}
 	if addr.IP.IsUnspecified() || addr.IP.IsMulticast() {
@@ -200,10 +252,24 @@ func checkDialAddr(addr *net.UDPAddr) error {
 	return nil
 }
 
-func (t *Transport) dialTLS(ctx context.Context, addr *net.UDPAddr, tlsConf *tls.Config) (*Conn, error) {
-	qc, err := t.qt.Dial(ctx, addr, tlsConfigHook(true, tlsConf), quicConfigFor(true))
+func (t *Transport) dialTLS(ctx context.Context, addr *net.UDPAddr, expected [identity.NodeIDSize]byte, tlsConf *tls.Config) (*Conn, error) {
+	config := quicConfigFor(true)
+	var release func()
+	if t.udp != nil {
+		release = t.udp.Register(addr, expected)
+		config.NewDatagramWriter = func() quic.DatagramWriter {
+			return t.udp.Writer(true, expected)
+		}
+	}
+	qc, err := t.qt.Dial(ctx, addr, tlsConfigHook(true, tlsConf), config)
 	if err != nil {
+		if release != nil {
+			release()
+		}
 		return nil, fmt.Errorf("ed3k transport: dial %v: %w", addr, err)
+	}
+	if release != nil {
+		context.AfterFunc(qc.Context(), release)
 	}
 	c, err := newConn(qc)
 	if err != nil {
@@ -211,6 +277,16 @@ func (t *Transport) dialTLS(ctx context.Context, addr *net.UDPAddr, tlsConf *tls
 		// the handshake is complete, so the code is not lost (§4.1).
 		qc.CloseWithError(CodeNoKey, "")
 		return nil, err
+	}
+	if t.budget != nil {
+		c.link, err = t.budget.connect(qc, c.id, false)
+		if err != nil {
+			var rejection *quic.ApplicationError
+			if errors.As(err, &rejection) {
+				qc.CloseWithError(rejection.ErrorCode, "")
+			}
+			return nil, err
+		}
 	}
 	return c, nil
 }

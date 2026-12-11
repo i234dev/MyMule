@@ -96,8 +96,8 @@ func tlsConfigHook(isClient bool, c *tls.Config) *tls.Config {
 // decided. It is how tests observe that a server never received a client key.
 var testHookPeerKeySeen func(isClient bool, pub ed25519.PublicKey)
 
-// checkPeerKey is the TLS-time check of a peer's raw key, called when the
-// peer's Certificate message arrives (before its CertificateVerify): the
+// checkPeerKey is the TLS-time check of a peer's raw key, called after its
+// CertificateVerify has been verified: the
 // strict Ed25519 rules (§4.1, §10.7) and, for a dialler, the expected node ID.
 // The key is not authenticated yet and nothing about it leaves this function.
 func checkPeerKey(isClient bool, pub ed25519.PublicKey, expected *[identity.NodeIDSize]byte) error {

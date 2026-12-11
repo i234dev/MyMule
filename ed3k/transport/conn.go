@@ -18,9 +18,10 @@ type Stream = quic.Stream
 // Conn is an ed3k connection whose handshake completed: the peer's key and
 // node ID are authenticated (its CertificateVerify and Finished verified).
 type Conn struct {
-	qc  *quic.Conn
-	pub ed25519.PublicKey
-	id  [identity.NodeIDSize]byte
+	qc   *quic.Conn
+	pub  ed25519.PublicKey
+	id   [identity.NodeIDSize]byte
+	link *connectionLink
 }
 
 // newConn wraps a QUIC connection once its handshake completed; only then is
@@ -49,7 +50,25 @@ func (c *Conn) PeerNodeID() [identity.NodeIDSize]byte { return c.id }
 // OpenStream opens an exchange, waiting while the peer's limit of open
 // exchanges is reached.
 func (c *Conn) OpenStream(ctx context.Context) (*Stream, error) {
-	return c.qc.OpenStreamSync(ctx)
+	if c.link == nil {
+		return c.qc.OpenStreamSync(ctx)
+	}
+	if cause := context.Cause(c.link.open); cause != nil {
+		return nil, cause
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	stop := context.AfterFunc(c.link.open, func() { cancel(context.Cause(c.link.open)) })
+	defer stop()
+	stream, err := c.qc.OpenStreamSync(ctx)
+	if cause := context.Cause(c.link.open); cause != nil {
+		if stream != nil {
+			stream.CancelRead(0)
+			stream.CancelWrite(0)
+		}
+		return nil, cause
+	}
+	return stream, err
 }
 
 // AcceptStream waits for the next exchange the peer opens.

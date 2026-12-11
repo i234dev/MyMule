@@ -4,9 +4,61 @@ Documento para el agente que continúa el trabajo. Explica qué se ha hecho, en 
 qué falta, con el detalle suficiente para seguir sin contexto previo. Léelo entero junto con
 `ed3k/CONTRACT.md` (las reglas obligatorias) antes de tocar nada.
 
-Fecha del traspaso: 11/12/2026. Rama: `ed3k` (commit `39286c3`, también en GitHub).
+Actualizado el 12/12/2026. La rama de trabajo y verificación es `ed3k`.
 
 ---
+
+## Fase 3. Mensajes y sesiones
+
+El dueño aprobó la fase 3. Los commits `b998033` y `bc12a2d` contienen la
+implementación sobre el transporte de la fase 2. La fase 4 queda pendiente de
+aprobación.
+
+- `protocol.Listen` y `protocol.Dial` entregan sesiones después de autenticar
+  al peer con RPK e intercambiar `Hello` en el stream 0. Cada conexión admitida
+  negocia en paralelo. Se aplican los límites del transporte y se usa la IP
+  observada para el endpoint anunciado de la familia de la conexión.
+- `protocol.Session.Request` y `ServeOne` implementan petición y respuesta.
+  `ReadFrame` y `WriteFrame` implementan el framing, con 1 MiB como límite
+  del cuerpo. El lector conserva los bytes que siguen al frame para futuros
+  flujos de archivos y saltos. Los tipos sin manejador reciben `UNSUPPORTED`.
+- zstd usa una trama sin magic ni diccionario en el envío. El receptor
+  admite contenidos con tamaño declarado y checksum, limita la
+  descompresión a 1 MiB y exige una única trama. El esquema protobuf original
+  y las versiones de las herramientas están fijados en `UPSTREAM.lock`.
+- QUIC-006 permite comprobar el tamaño pendiente tras FIN y esperar el ACK
+  del error de un `Hello` malformado antes de cerrar con `PROTOCOL`.
+  Si el transporte agota el tiempo de inactividad local con `Hello`
+  pendiente, envía ese mismo código. Un peer que ya agotó su propio tiempo
+  de inactividad puede observar su timeout local.
+
+Desde `ed3k/`, las comprobaciones locales incluyen `go vet ./...`,
+`go test -count=1 ./...`, `go run ./tools/upstream-sync -check` y
+`./proto/generate.sh -check`. El fuzzer de frames procesó 324.002 entradas
+en 30 s. La herramienta `zstd` 1.5.5 decodificó un mensaje protobuf generado
+por MyMule después de restituir el magic estándar para esa herramienta.
+Pasó también `sh ed3k/scripts/check-isolation.sh origin/master` desde la raíz.
+Las pruebas de sesiones pasaron 100 iteraciones con el orden aleatorizado.
+Una prueba local con UDP confirmó el intercambio en IPv6 y otra verificó
+el cierre local con `PROTOCOL` al cumplirse los 30 s sin `Hello`.
+
+En `bc12a2d`, la interoperabilidad de QUIC/RPK con OpenSSL y quinn/rustls
+completó 13 casos con aserciones y 2 de observación.
+[Resultados de interoperabilidad](https://github.com/i234dev/MyMule/actions/runs/48897604433).
+La vigilancia de dependencias terminó sin avisos.
+[Vigilancia upstream](https://github.com/i234dev/MyMule/actions/runs/48897603859).
+
+Pasó el CI manual en Linux, Windows y macOS. También pasaron el detector de
+carreras, el aislamiento, la regeneración de los forks y los 16 objetivos
+de fuzzing de 30 s cada uno.
+[Resultados del CI](https://github.com/i234dev/MyMule/actions/runs/48897603851).
+
+Para regenerar protobuf, instala `protoc` 37.0 y ejecuta
+`go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12`.
+Con ambos ejecutables en el `PATH`, ejecuta `./proto/generate.sh` desde
+`ed3k/`. El código de Kad, NAT traversal y transferencia corresponde a las
+siguientes fases. La prueba directa de `Hello` con eMuleQt requiere un peer
+de referencia.
 
 ## Correcciones de la revisión de fase 2
 
@@ -52,7 +104,7 @@ del perfil QUIC y RPK completó 13 casos con aserciones y dos de observación.
 Se conservaron los informes, logs y versiones de los peers en dos artefactos de texto.
 La [vigilancia de dependencias](https://github.com/i234dev/MyMule/actions/runs/48874056878)
 quedó sin avisos. El punto de partida para las fases posteriores es
-`ed3k/CONTRACT.md`. La fase 3 requiere aprobación del dueño.
+`ed3k/CONTRACT.md`.
 
 El [CI manual](https://github.com/i234dev/MyMule/actions/runs/48874057068) pasó en
 Linux, Windows y macOS. También pasaron el detector de carreras, el aislamiento,
@@ -291,7 +343,10 @@ ed3k/
     patches/quic/        parches sobre quic-go copiado
     gen/                 GENERADO: tls/ (crypto/tls de Go 1.27.5), tlsdeps/, quic/ (quic-go v0.66.0)
   identity/              node ID, H() con BLAKE3, Ed25519 estricto, clave del nodo
-  transport/             transporte QUIC ed3k (§4.1, sin ofuscación todavía)
+  transport/             transporte QUIC y autenticación RPK (§4.1), admisión (§4.6)
+  internal/obfs/         capa UDP quic-obfs (§4.3–§4.5)
+  proto/                 esquema fijado y mensajes Go generados
+  protocol/              framing, zstd y sesiones tras Hello (§5)
   interop/               peers independientes (OpenSSL libssl en C, quinn/rustls en Rust), el peer Go y run-case.sh
 ```
 
@@ -531,8 +586,7 @@ Se envía por correo con el comando `agent-mail`, si existe en la máquina (lee
 | 6 Integración | Ajuste, web, API, descargas híbridas, puertos (§14.1); cero regresiones en eD2K/Kad. | 11 % | Sí |
 | 7 Auditoría | Revisión final, y entrega del código al autor de eMuleQt para su revisión antes de publicar. | 9 % | La revisión del autor no |
 
-Avance total estimado del proyecto: ~14 %. Lo autorizado (fases 0 y 1) pesa el 16 % y va
-al ~88 %.
+En el traspaso de las fases 0 y 1 se estimó un avance total del proyecto de ~14 %.
 
 ## 8. Información útil y trampas conocidas
 

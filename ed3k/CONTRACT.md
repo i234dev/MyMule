@@ -1,4 +1,4 @@
-# ed3k module: working contract (phases 0–2)
+# ed3k module: working contract (phases 0–3)
 
 Read this whole file before touching anything in `ed3k/`. It is the agreement every contributor
 (human or agent) follows. The approved plan is http://192.168.1.110/apks/ed3k-propuesta-v3.txt;
@@ -10,7 +10,9 @@ ed3k (spec: https://github.com/ed3k-protocol/ed3k-spec, commit in `UPSTREAM.lock
 to MyMule. Phases 0 and 1 build only the transport foundation: QUIC v1 + TLS 1.3 with RFC 7250
 raw Ed25519 public keys, conforming to Protocol.md §4.1. The repository owner has approved
 phase 2 as proposed in the phase 0 and 1 closeout report: the datagram binding and connection budget
-of Protocol.md §§4.3–4.6. Later phases require separate approval.
+of Protocol.md §§4.3–4.6. The owner has also approved phase 3, covering message
+framing, Hello, protobuf and zstd in Protocol.md §5 on the admitted connections.
+Phase 4 and later require separate approval.
 
 ## Isolation (hard rule)
 
@@ -46,6 +48,8 @@ ed3k/
   identity/               phase 1: node key, node ID (§6.1), strict Ed25519 (§4.1/§10.7)
   transport/              QUIC+RPK transport and connection admission
   internal/obfs/          phase 2: UDP datagram binding per §§4.3–4.5
+  proto/                  pinned protobuf schema and generated Go messages
+  protocol/               phase 3: framing, zstd, Hello and request/answer
   interop/                independent peers (OpenSSL libssl harness, quinn/rustls harness)
 ```
 
@@ -165,7 +169,8 @@ primitives of our own (use Go stdlib, edwards25519, blake3).
 - No C compiler (so no `-race` locally; race runs in GitHub Actions), no Docker, OpenSSL 3.0 only.
   Rust (cargo) exists but crates needing a C compiler (ring, aws-lc) do not build here.
 - Commits: author/committer `i234dev <352620420+i234dev@users.noreply.github.com>` (already the
-  repo-local git config), trailer `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`,
-  message subject in English, imperative, short. Never push.
+  repo-local git config), a `Co-Authored-By` trailer identifying the contributing agent, and a
+  short imperative subject in English. Follow the push authorization in `HANDOFF.md` §2bis.
+  The standing authorization covers the `ed3k` branch with `[skip ci]` and its manual workflows.
 - Reference forks for reading: go-iroh and quic-go-ton clones exist under
   `$S/iroh/src` and `$S/ton/src` (read-only references; copy nothing without noting provenance).

@@ -155,7 +155,7 @@ Current quic series: `0001-use-tls-exports` (QUIC-001),
 `0091-test-handshake-godebug` (QUIC-091, test only). Test-only quic patches
 are numbered `009x` and recorded in EXCLUSIONS.md.
 
-## Phase 2 QUIC patches
+## QUIC patches for the binding and message exchanges
 
 | Patch | Scope |
 |---|---|
@@ -163,3 +163,4 @@ are numbered `009x` and recorded in EXCLUSIONS.md.
 | QUIC-003 (connection liveness) | Exposes a QUIC PING, processed packet count and open bidirectional stream state for duplicate connection handling. |
 | QUIC-004 (path probe budget) | Fits path probes to unvalidated wire credit and follows a short probe with an expanded one before accepting the new path. The client pads its active-path response so the server can send the expanded follow-up. |
 | QUIC-005 (route credit) | Checks decoded direction against QUIC perspective, grants wire credit only on routes needing validation, and keeps token-based validation separate from the UDP writer. |
+| QUIC-006 (exchange state) | Exposes stream open time, unread bytes after FIN and send acknowledgement. A connection waiting for Hello can send a protocol close at the normal idle deadline. |

@@ -62,6 +62,10 @@ strict Ed25519 checks of TLS-004 repeat `ed3k/identity`'s; the test
 fork's unexported functions with `go:linkname`; the fork imports nothing of
 ed3k).
 
+The connection snapshots its RPK profile before negotiation. After parsing
+the peer's key, it verifies CertificateVerify before calling the admission
+callback. Applications check HandshakeComplete before using the peer identity.
+
 ## Import map extensions
 
 The generator applies CONTRACT.md's map to every generated tree. Beyond the
@@ -87,11 +91,14 @@ the x/crypto packages gen/tls uses (cryptobyte, chacha20poly1305, and their
 internal chacha20, internal/poly1305, internal/alias) are byte-identical in
 v0.52.1-...9beb694f9766 and v0.54.0, x/sys/cpu differs only in `parse.go`
 (kernel release parsing), and the full gen/tls test suite passes on the new
-versions. The exact versions and h1 sums are in `UPSTREAM.lock` ("x").
+versions. Upstream advisories prompted an update to x/crypto v0.61.0 and
+x/net v0.65.0. Both require x/sys v0.51.0. The exact versions and h1 sums
+are in `UPSTREAM.lock` ("x").
 `golang.org/x/sync v0.22.0` (also in quic-go's go.mod) is not required:
 quic-go only uses it in `http3` and `integrationtests`, which are excluded,
 so `go mod tidy` drops it. `tools/upstream-watch` reads the x versions from
-`go.mod`.
+`go.mod` and compares advisory package paths with the dependencies of the
+current pure-Go non-test build.
 
 Test-only requirements of gen/quic, at quic-go v0.66.0's versions:
 `github.com/stretchr/testify v1.12.1`, `go.uber.org/mock v0.5.2`,

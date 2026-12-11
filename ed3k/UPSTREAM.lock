@@ -54,22 +54,22 @@
     }
   },
   "x": {
-    "comment": "golang.org/x modules as resolved in go.mod/go.sum (MVS). Raised from Go 1.27.5's vendored versions (x/crypto v0.52.1-0.20260526024921-9beb694f9766, x/sys v0.45.0) because quic-go v0.66.0's go.mod requires x/crypto v0.54.0, x/net v0.56.0, x/sys v0.47.0 and x/sync v0.22.0. The x/crypto packages gen/tls uses (cryptobyte, chacha20poly1305 and their internal deps chacha20, internal/poly1305, internal/alias) are byte-identical in both versions; x/sys/cpu differs only in parse.go (kernel release parsing). The full gen/tls suite passes on these versions. x/sync is not listed: no package of this module imports it (quic-go uses it only in http3 and integrationtests, excluded), so go mod tidy does not require it.",
+    "comment": "golang.org/x modules as resolved in go.mod/go.sum (MVS). quic-go v0.66.0 initially required x/crypto v0.54.0, x/net v0.56.0 and x/sys v0.47.0. Bump x/crypto and x/net to address the OSV advisories for openpgp, ssh, idna, http2 and html reported by upstream-watch in December 2026. Both upgraded modules require x/sys v0.51.0. x/sync is not required: quic-go uses it only in the excluded http3 and integrationtests directories.",
     "golang.org/x/crypto": {
-      "version": "v0.54.0",
-      "h1": "h1:YLIA59K4fiNzHzjnZt2tUJQjQtUWfWbeHBqKtk3eScw=",
+      "version": "v0.61.0",
+      "h1": "h1:+NM0C+V6ik1W6g+IfnOCluS/oMe9xRcsUPWL5QRmLqU=",
       "license": "BSD-3-Clause",
       "use": "cryptobyte, chacha20poly1305 (gen/tls, gen/quic), chacha20 (gen/quic header protection)"
     },
     "golang.org/x/net": {
-      "version": "v0.56.0",
-      "h1": "h1:Rw8j/hFzGvJUZwNBXnAtf5sVDVt+65SK2C7IxCxZt5o=",
+      "version": "v0.65.0",
+      "h1": "h1:NiZK95UyWpPSIeZVsl5H2z+a8qIkbdgqW0FklA2Bpmw=",
       "license": "BSD-3-Clause",
       "use": "ipv4, ipv6 (gen/quic UDP socket options and control messages)"
     },
     "golang.org/x/sys": {
-      "version": "v0.47.0",
-      "h1": "h1:o7XGOvZQCADBQQ4Y7VNq2dRWQR7JmOUW8Kxx4ZsNgWs=",
+      "version": "v0.51.0",
+      "h1": "h1:GiQbI5SIsPK6ijvHbEJTccHfVpu1NeUOzk2I0ojkU/s=",
       "license": "BSD-3-Clause",
       "use": "cpu (shim/cpu), unix and windows (gen/quic sockets)"
     }

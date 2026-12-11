@@ -7,9 +7,9 @@ require (
 	github.com/quic-go/go-ossfuzz-seeds v0.1.0
 	github.com/stretchr/testify v1.12.1
 	go.uber.org/mock v0.5.2
-	golang.org/x/crypto v0.54.0
-	golang.org/x/net v0.56.0
-	golang.org/x/sys v0.47.0
+	golang.org/x/crypto v0.61.0
+	golang.org/x/net v0.65.0
+	golang.org/x/sys v0.51.0
 	lukechampine.com/blake3 v1.5.3
 )
 

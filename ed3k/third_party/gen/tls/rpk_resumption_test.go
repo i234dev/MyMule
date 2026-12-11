@@ -116,6 +116,7 @@ func TestRPKQUICNoResumption(t *testing.T) {
 	cache := &rpkCountingCache{ClientSessionCache: NewLRUClientSessionCache(4)}
 	clientConfig := &QUICConfig{TLSConfig: rpkTestConfig(ck, rpkExpect(sk.Public().(ed25519.PublicKey), &cn)), EnableSessionEvents: true}
 	clientConfig.TLSConfig.ClientSessionCache = cache
+	clientConfig.TLSConfig.ServerName = "cache-key.example"
 	serverConfig := &QUICConfig{TLSConfig: rpkTestConfig(sk, rpkExpect(ck.Public().(ed25519.PublicKey), &sn)), EnableSessionEvents: true}
 	wraps, unwraps := rpkTicketCounters(serverConfig.TLSConfig)
 
@@ -134,6 +135,9 @@ func TestRPKQUICNoResumption(t *testing.T) {
 		srv.ticketOpts.EarlyData = true
 		if err := runTestQUICConnection(context.Background(), cli, srv, onEvent); err != nil {
 			t.Fatalf("connection %d: %v", i, err)
+		}
+		if err := cli.conn.StoreSession(new(SessionState)); err != nil {
+			t.Fatalf("connection %d: storing a session in RPK mode: %v", i, err)
 		}
 		cs, ss := cli.conn.ConnectionState(), srv.conn.ConnectionState()
 		if cs.DidResume || !cs.PeerRawPublicKey.Equal(sk.Public().(ed25519.PublicKey)) ||

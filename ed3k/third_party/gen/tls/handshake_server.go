@@ -165,6 +165,7 @@ func (c *Conn) readClientHello(ctx context.Context) (*clientHelloMsg, *echServer
 
 	var configForClient *Config
 	originalConfig := c.config
+	requireRPK := originalConfig.RawPublicKeys != nil
 	if c.config.GetConfigForClient != nil {
 		chi := clientHelloInfo(ctx, c, clientHello)
 		if configForClient, err = c.config.GetConfigForClient(chi); err != nil {
@@ -174,9 +175,14 @@ func (c *Conn) readClientHello(ctx context.Context) (*clientHelloMsg, *echServer
 			c.config = configForClient
 		}
 	}
+	c.rpk = c.config.RawPublicKeys.clone() // ed3k TLS-003
+	if requireRPK && c.rpk == nil {
+		c.sendAlert(alertInternalError)
+		return nil, nil, errors.New("tls: GetConfigForClient cannot disable RawPublicKeys")
+	}
 	c.ticketKeys = originalConfig.ticketKeys(configForClient)
-	if c.config.RawPublicKeys != nil { // ed3k TLS-003
-		if _, err := c.config.rpkCheckConfig(); err != nil {
+	if c.rpk != nil {
+		if _, err := c.rpkCheckConfig(); err != nil {
 			c.sendAlert(alertInternalError)
 			return nil, nil, err
 		}

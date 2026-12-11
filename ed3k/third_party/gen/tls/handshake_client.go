@@ -43,8 +43,9 @@ type clientHandshakeState struct {
 
 func (c *Conn) makeClientHello() (*clientHelloMsg, map[CurveID]*keySharePrivateKeys, *echClientContext, error) {
 	config := c.config
-	if config.RawPublicKeys != nil { // ed3k TLS-003
-		if _, err := config.rpkCheckConfig(); err != nil {
+	c.rpk = config.RawPublicKeys.clone() // ed3k TLS-003
+	if c.rpk != nil {
+		if _, err := c.rpkCheckConfig(); err != nil {
 			return nil, nil, nil, err
 		}
 	} else if len(config.ServerName) == 0 && !config.InsecureSkipVerify {
@@ -87,7 +88,7 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, map[CurveID]*keySharePrivateK
 		ocspStapling:                 true,
 		scts:                         true,
 		serverName:                   hostnameInSNI(config.ServerName),
-		supportedCurves:              config.curvePreferences(maxVersion),
+		supportedCurves:              c.curvePreferences(maxVersion),
 		supportedPoints:              []uint8{pointFormatUncompressed},
 		secureRenegotiationSupported: true,
 		alpnProtocols:                config.NextProtos,
@@ -134,7 +135,7 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, map[CurveID]*keySharePrivateK
 		hello.supportedSignatureAlgorithms = supportedSignatureAlgorithms(minVersion, maxVersion)
 		hello.supportedSignatureAlgorithmsCert = supportedSignatureAlgorithmsCert(minVersion, maxVersion)
 	}
-	if config.RawPublicKeys != nil {
+	if c.rpk != nil {
 		hello.rpkClientHello() // ed3k TLS-003
 	}
 
@@ -397,7 +398,7 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
 	session *SessionState, earlySecret *tls13.EarlySecret, binderKey []byte, err error) {
 	// ed3k TLS-005: no resumption with raw public keys, so no PSK, no
 	// psk_key_exchange_modes and no early_data are offered.
-	if c.config.SessionTicketsDisabled || c.config.ClientSessionCache == nil || c.config.RawPublicKeys != nil {
+	if c.config.SessionTicketsDisabled || c.config.ClientSessionCache == nil || c.rpk != nil {
 		return nil, nil, nil, nil
 	}
 

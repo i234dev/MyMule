@@ -40,11 +40,11 @@ import (
 //   - no session resumption and no 0-RTT;
 //   - Encrypted Client Hello cannot be configured.
 //
-// The peer's key is checked when its Certificate message arrives: strict
-// Ed25519 encoding rules first, then Verify. A failure aborts the handshake
-// with a bad_certificate alert; on a client this happens before the client
-// has sent its own key. ConnectionState.PeerRawPublicKey is set only once
-// the peer's CertificateVerify and Finished have both been verified.
+// The peer's Certificate is checked for strict Ed25519 encoding. Verify
+// runs only after a valid CertificateVerify, and still before a client
+// sends its own key. The peer key is available in ConnectionState after
+// the peer's Finished has also been verified. Check HandshakeComplete
+// before relying on the peer's identity.
 type RawPublicKeyConfig struct {
 	// PrivateKey is this endpoint's identity key; it signs the
 	// CertificateVerify. Its Public method must return an ed25519.PublicKey
@@ -53,7 +53,7 @@ type RawPublicKeyConfig struct {
 	PrivateKey crypto.Signer
 
 	// Verify is called with a copy of the peer's raw public key, after the
-	// strict key checks and before the peer's CertificateVerify is checked.
+	// strict key checks and successful verification of CertificateVerify.
 	// A non-nil error aborts the handshake with bad_certificate. A client
 	// uses it to compare the server's key (or node ID) with the expected one.
 	// Required.
@@ -83,10 +83,21 @@ var (
 // only encoding accepted, byte for byte.
 var ed25519SPKIPrefix = []byte{0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00}
 
-// rpkCheckConfig validates the raw public key profile of c (which must be
-// enabled) and returns the local public key.
-func (c *Config) rpkCheckConfig() (ed25519.PublicKey, error) {
-	r := c.RawPublicKeys
+// curvePreferences restricts RPK connections to X25519, subject to tlskex.
+func (c *Conn) curvePreferences(version uint16) []CurveID {
+	if c.rpk == nil {
+		return c.config.curvePreferences(version)
+	}
+	if kexPolicyAllowsCurve(X25519) {
+		return []CurveID{X25519}
+	}
+	return nil
+}
+
+// rpkCheckConfig validates the connection's enabled raw public key profile
+// and returns the local public key.
+func (c *Conn) rpkCheckConfig() (ed25519.PublicKey, error) {
+	r := c.rpk
 	if r.Verify == nil {
 		return nil, errors.New("tls: RawPublicKeys.Verify is required")
 	}
@@ -97,11 +108,11 @@ func (c *Config) rpkCheckConfig() (ed25519.PublicKey, error) {
 	if !ok || len(pub) != ed25519.PublicKeySize {
 		return nil, errors.New("tls: RawPublicKeys.PrivateKey is not an Ed25519 key")
 	}
-	if c.MinVersion < VersionTLS13 || (c.MaxVersion != 0 && c.MaxVersion < VersionTLS13) {
+	if c.config.MinVersion < VersionTLS13 || (c.config.MaxVersion != 0 && c.config.MaxVersion < VersionTLS13) {
 		return nil, errors.New("tls: RawPublicKeys requires MinVersion = VersionTLS13")
 	}
-	if c.EncryptedClientHelloConfigList != nil || c.EncryptedClientHelloKeys != nil ||
-		c.GetEncryptedClientHelloKeys != nil {
+	if c.config.EncryptedClientHelloConfigList != nil || c.config.EncryptedClientHelloKeys != nil ||
+		c.config.GetEncryptedClientHelloKeys != nil {
 		return nil, errors.New("tls: RawPublicKeys cannot be combined with Encrypted Client Hello")
 	}
 	return pub, nil
@@ -109,9 +120,9 @@ func (c *Config) rpkCheckConfig() (ed25519.PublicKey, error) {
 
 // rpkCertificate returns the Certificate carrying the raw public key pub of
 // the local identity.
-func (c *Config) rpkCertificate(pub ed25519.PublicKey) *Certificate {
+func (c *Conn) rpkCertificate(pub ed25519.PublicKey) *Certificate {
 	spki := append(slices.Clone(ed25519SPKIPrefix), pub...)
-	return &Certificate{Certificate: [][]byte{spki}, PrivateKey: c.RawPublicKeys.PrivateKey}
+	return &Certificate{Certificate: [][]byte{spki}, PrivateKey: c.rpk.PrivateKey}
 }
 
 // rpkClientHello restricts a client's hello to the profile: raw public keys
@@ -129,7 +140,7 @@ func (m *clientHelloMsg) rpkClientHello() {
 
 // rpkPeerKey extracts the peer's raw public key from its non-empty
 // Certificate message and checks it: exactly one entry, the exact Ed25519
-// SubjectPublicKeyInfo, the strict key checks, then Verify.
+// SubjectPublicKeyInfo and the strict key checks.
 func (c *Conn) rpkPeerKey(certMsg *certificateMsgTLS13) (ed25519.PublicKey, error) {
 	if certMsg.ocspStapling || certMsg.scts {
 		c.sendAlert(alertUnsupportedExtension)
@@ -150,15 +161,11 @@ func (c *Conn) rpkPeerKey(certMsg *certificateMsgTLS13) (ed25519.PublicKey, erro
 		c.sendAlert(alertBadCertificate)
 		return nil, errors.New("tls: invalid peer raw public key: " + err.Error())
 	}
-	if err := c.config.RawPublicKeys.Verify(slices.Clone(pub)); err != nil {
-		c.sendAlert(alertBadCertificate)
-		return nil, errors.New("tls: peer raw public key rejected: " + err.Error())
-	}
 	return pub, nil
 }
 
 // rpkCheckCertificateVerify checks the peer's CertificateVerify over
-// transcript under pub: Ed25519 only, then the signature.
+// transcript under pub before consulting the peer admission policy.
 func (c *Conn) rpkCheckCertificateVerify(pub ed25519.PublicKey, certVerify *certificateVerifyMsg, context string, transcript hash.Hash) error {
 	if certVerify.signatureAlgorithm != Ed25519 {
 		c.sendAlert(alertIllegalParameter)
@@ -168,6 +175,10 @@ func (c *Conn) rpkCheckCertificateVerify(pub ed25519.PublicKey, certVerify *cert
 		c.sendAlert(alertDecryptError)
 		return errors.New("tls: invalid signature by the peer raw public key: " + err.Error())
 	}
+	if err := c.rpk.Verify(slices.Clone(pub)); err != nil {
+		c.sendAlert(alertBadCertificate)
+		return errors.New("tls: peer raw public key rejected: " + err.Error())
+	}
 	c.peerSigAlg = Ed25519
 	return nil
 }
@@ -175,6 +186,10 @@ func (c *Conn) rpkCheckCertificateVerify(pub ed25519.PublicKey, certVerify *cert
 // rpkCheckEncryptedExtensions requires the server to have selected raw
 // public keys for both its own and the client's certificate.
 func (c *Conn) rpkCheckEncryptedExtensions(ee *encryptedExtensionsMsg) error {
+	if ee.serverNameAck {
+		c.sendAlert(alertUnsupportedExtension)
+		return errors.New("tls: server sent an unexpected server_name acknowledgment")
+	}
 	if !ee.hasServerCertType || ee.serverCertType != certificateTypeRawPublicKey ||
 		!ee.hasClientCertType || ee.clientCertType != certificateTypeRawPublicKey {
 		c.sendAlert(alertUnsupportedCertificate)
@@ -251,12 +266,12 @@ func (hs *clientHandshakeStateTLS13) rpkSendClientCertificate() error {
 	if hs.certReq == nil || hs.rpkPeerKey == nil {
 		return c.sendAlert(alertInternalError) // rpkReadServerCertificate guarantees both
 	}
-	pub, err := c.config.rpkCheckConfig()
+	pub, err := c.rpkCheckConfig()
 	if err != nil {
 		c.sendAlert(alertInternalError)
 		return err
 	}
-	certMsg := &certificateMsgTLS13{certificate: *c.config.rpkCertificate(pub)}
+	certMsg := &certificateMsgTLS13{certificate: *c.rpkCertificate(pub)}
 	if testingOnlyRPKEmptyClientCertificate {
 		certMsg.certificate.Certificate = nil
 	}
@@ -267,7 +282,7 @@ func (hs *clientHandshakeStateTLS13) rpkSendClientCertificate() error {
 		return nil
 	}
 
-	sig, err := crypto.SignMessage(c.config.RawPublicKeys.PrivateKey, c.config.rand(),
+	sig, err := crypto.SignMessage(c.rpk.PrivateKey, c.config.rand(),
 		signedMessage(clientSignatureContext, hs.transcript), crypto.Hash(0))
 	if err != nil {
 		c.sendAlert(alertInternalError)
@@ -298,12 +313,12 @@ func (hs *serverHandshakeStateTLS13) rpkPickCertificate() error {
 		c.sendAlert(alertHandshakeFailure)
 		return errors.New("tls: client does not accept Ed25519 signatures")
 	}
-	pub, err := c.config.rpkCheckConfig()
+	pub, err := c.rpkCheckConfig()
 	if err != nil {
 		c.sendAlert(alertInternalError)
 		return err
 	}
-	hs.cert = c.config.rpkCertificate(pub)
+	hs.cert = c.rpkCertificate(pub)
 	hs.sigAlg = Ed25519
 	return nil
 }

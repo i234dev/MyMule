@@ -208,7 +208,7 @@ func (hs *serverHandshakeStateTLS13) processClientHello() error {
 	// to avoid a HelloRetryRequest round-trip.
 	//
 	// Finally, pick in our fixed preference order.
-	preferredGroups := c.config.curvePreferences(c.vers)
+	preferredGroups := c.curvePreferences(c.vers)
 	preferredGroups = slices.DeleteFunc(preferredGroups, func(group CurveID) bool {
 		return !slices.Contains(hs.clientHello.supportedCurves, group)
 	})
@@ -296,7 +296,7 @@ func (hs *serverHandshakeStateTLS13) checkForResumption() error {
 
 	// ed3k TLS-005: with raw public keys the PSK offer is ignored before
 	// anything of it is read (full handshake, 0-RTT refused).
-	if c.config.SessionTicketsDisabled || c.config.RawPublicKeys != nil {
+	if c.config.SessionTicketsDisabled || c.rpk != nil {
 		return nil
 	}
 
@@ -482,7 +482,7 @@ func cloneHash(in hash.Hash, h crypto.Hash) hash.Hash {
 func (hs *serverHandshakeStateTLS13) pickCertificate() error {
 	c := hs.c
 
-	if c.config.RawPublicKeys != nil {
+	if c.rpk != nil {
 		return hs.rpkPickCertificate() // ed3k TLS-003
 	}
 
@@ -710,6 +710,8 @@ func illegalClientHelloChange(ch, ch1 *clientHelloMsg) bool {
 		}
 	}
 	return ch.vers != ch1.vers ||
+		!slices.Equal(ch.clientCertTypes, ch1.clientCertTypes) ||
+		!slices.Equal(ch.serverCertTypes, ch1.serverCertTypes) ||
 		!bytes.Equal(ch.random, ch1.random) ||
 		!bytes.Equal(ch.sessionId, ch1.sessionId) ||
 		!bytes.Equal(ch.compressionMethods, ch1.compressionMethods) ||
@@ -801,7 +803,7 @@ func (hs *serverHandshakeStateTLS13) sendServerParameters() error {
 		encryptedExtensions.earlyData = hs.earlyData
 	}
 
-	if !hs.c.didResume && hs.clientHello.serverName != "" {
+	if c.rpk == nil && !c.didResume && hs.clientHello.serverName != "" {
 		encryptedExtensions.serverNameAck = true
 	}
 
@@ -823,7 +825,7 @@ func (hs *serverHandshakeStateTLS13) sendServerParameters() error {
 		}
 	}
 
-	if c.config.RawPublicKeys != nil { // ed3k TLS-003: RFC 7250, Section 4.2
+	if c.rpk != nil { // ed3k TLS-003: RFC 7250, Section 4.2
 		encryptedExtensions.hasClientCertType = true
 		encryptedExtensions.clientCertType = certificateTypeRawPublicKey
 		encryptedExtensions.hasServerCertType = true
@@ -842,7 +844,7 @@ func (hs *serverHandshakeStateTLS13) sendServerParameters() error {
 
 func (hs *serverHandshakeStateTLS13) requestClientCert() bool {
 	// ed3k TLS-003: the raw public key profile always requests the client's key.
-	return (hs.c.config.ClientAuth >= RequestClientCert || hs.c.config.RawPublicKeys != nil) && !hs.usingPSK
+	return (hs.c.config.ClientAuth >= RequestClientCert || hs.c.rpk != nil) && !hs.usingPSK
 }
 
 func (hs *serverHandshakeStateTLS13) sendServerCertificate() error {
@@ -863,7 +865,7 @@ func (hs *serverHandshakeStateTLS13) sendServerCertificate() error {
 		if c.config.ClientCAs != nil {
 			certReq.certificateAuthorities = c.config.ClientCAs.Subjects()
 		}
-		if c.config.RawPublicKeys != nil {
+		if c.rpk != nil {
 			// ed3k TLS-003: Ed25519 only; no signature_algorithms_cert,
 			// certificate_authorities, OCSP or SCT request.
 			certReq = &certificateRequestMsgTLS13{supportedSignatureAlgorithms: []SignatureScheme{Ed25519}}
@@ -969,7 +971,7 @@ func (hs *serverHandshakeStateTLS13) sendServerFinished() error {
 }
 
 func (hs *serverHandshakeStateTLS13) shouldSendSessionTickets() bool {
-	if hs.c.config.SessionTicketsDisabled || hs.c.config.RawPublicKeys != nil { // ed3k TLS-005
+	if hs.c.config.SessionTicketsDisabled || hs.c.rpk != nil { // ed3k TLS-005
 		return false
 	}
 
@@ -1060,7 +1062,7 @@ func (c *Conn) sendSessionTicket(earlyData bool, extra [][]byte) error {
 func (hs *serverHandshakeStateTLS13) readClientCertificate() error {
 	c := hs.c
 
-	if c.config.RawPublicKeys != nil {
+	if c.rpk != nil {
 		return hs.rpkReadClientCertificate() // ed3k TLS-003
 	}
 

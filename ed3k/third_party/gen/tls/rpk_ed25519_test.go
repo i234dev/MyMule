@@ -211,8 +211,8 @@ func TestRPKForgedCertificateVerify(t *testing.T) {
 		res := rpkRun(t, rpkTestConfig(ck, rpkExpect(signer.pub, &cn)), rpkTestConfig(signer, rpkExpect(ck.Public().(ed25519.PublicKey), &sn)))
 		rpkWantErr(t, "client", res.clientErr, "invalid signature by the peer raw public key")
 		rpkWantErr(t, "server", res.serverErr, "error decrypting message")
-		if res.client.PeerRawPublicKey != nil {
-			t.Error("forged server exposed")
+		if cn.Load() != 0 || res.client.PeerRawPublicKey != nil {
+			t.Error("forged server reached Verify or ConnectionState")
 		}
 		rpkAssertOnlyHelloAndAlert(t, res.clientWrote)
 	})
@@ -222,8 +222,8 @@ func TestRPKForgedCertificateVerify(t *testing.T) {
 		sk := rpkNewKey(t)
 		res := rpkRun(t, rpkTestConfig(signer, rpkExpect(sk.Public().(ed25519.PublicKey), &cn)), rpkTestConfig(sk, rpkExpect(signer.pub, &sn)))
 		rpkWantErr(t, "server", res.serverErr, "invalid signature by the peer raw public key")
-		if res.server.PeerRawPublicKey != nil {
-			t.Error("forged client exposed")
+		if sn.Load() != 0 || res.server.PeerRawPublicKey != nil {
+			t.Error("forged client reached Verify or ConnectionState")
 		}
 	})
 }
@@ -253,10 +253,8 @@ func FuzzRPKPeerCertificate(f *testing.F) {
 			return
 		}
 		var calls int
-		var seen []byte
 		config := rpkTestConfig(ed25519.NewKeyFromSeed(make([]byte, 32)), func(k ed25519.PublicKey) error {
 			calls++
-			seen = slices.Clone(k)
 			return nil
 		})
 		c := &Conn{conn: rpkDiscardConn{}, config: config}
@@ -266,17 +264,14 @@ func FuzzRPKPeerCertificate(f *testing.F) {
 		want := !m.ocspStapling && !m.scts && len(certs) == 1 &&
 			len(certs[0]) == 44 && bytes.HasPrefix(certs[0], ed25519SPKIPrefix) &&
 			rpkCheckPublicKey(certs[0][12:]) == nil
+		if calls != 0 {
+			t.Fatal("Verify called while parsing a Certificate")
+		}
 		if (err == nil) != want {
 			t.Fatalf("rpkPeerKey error %v, oracle accepts %v", err, want)
 		}
-		if err != nil {
-			if calls != 0 {
-				t.Fatal("Verify called for a rejected certificate")
-			}
-			return
-		}
-		if calls != 1 || !bytes.Equal(seen, got) || !bytes.Equal(got, certs[0][12:]) {
-			t.Fatalf("key %x, Verify calls %d with %x", got, calls, seen)
+		if err == nil && !bytes.Equal(got, certs[0][12:]) {
+			t.Fatalf("key %x, want %x", got, certs[0][12:])
 		}
 	})
 }

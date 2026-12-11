@@ -315,3 +315,23 @@ func FuzzRPKEncryptedExtensionsCertTypes(f *testing.F) {
 		}
 	})
 }
+
+func TestRPKClientHelloRetryCertTypes(t *testing.T) {
+	first := &clientHelloMsg{
+		clientCertTypes: []uint8{certificateTypeRawPublicKey},
+		serverCertTypes: []uint8{certificateTypeRawPublicKey},
+	}
+	second := *first
+	if illegalClientHelloChange(&second, first) {
+		t.Fatal("identical certificate types rejected")
+	}
+	second.clientCertTypes = nil
+	if !illegalClientHelloChange(&second, first) {
+		t.Error("change to client_certificate_type accepted")
+	}
+	second = *first
+	second.serverCertTypes = []uint8{certificateTypeX509}
+	if !illegalClientHelloChange(&second, first) {
+		t.Error("change to server_certificate_type accepted")
+	}
+}

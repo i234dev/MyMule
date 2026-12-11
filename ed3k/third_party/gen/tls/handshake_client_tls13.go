@@ -562,7 +562,7 @@ func (hs *clientHandshakeStateTLS13) readServerParameters() error {
 	if err := c.checkEncryptedExtensionsCertTypes(hs.hello, encryptedExtensions); err != nil {
 		return err
 	}
-	if c.config.RawPublicKeys != nil {
+	if c.rpk != nil {
 		if err := c.rpkCheckEncryptedExtensions(encryptedExtensions); err != nil {
 			return err // ed3k TLS-003
 		}
@@ -600,7 +600,7 @@ func (hs *clientHandshakeStateTLS13) readServerParameters() error {
 func (hs *clientHandshakeStateTLS13) readServerCertificate() error {
 	c := hs.c
 
-	if c.config.RawPublicKeys != nil {
+	if c.rpk != nil {
 		return hs.rpkReadServerCertificate() // ed3k TLS-003
 	}
 
@@ -751,7 +751,7 @@ func (hs *clientHandshakeStateTLS13) readServerFinished() error {
 func (hs *clientHandshakeStateTLS13) sendClientCertificate() error {
 	c := hs.c
 
-	if c.config.RawPublicKeys != nil {
+	if c.rpk != nil {
 		return hs.rpkSendClientCertificate() // ed3k TLS-003
 	}
 
@@ -843,7 +843,7 @@ func (hs *clientHandshakeStateTLS13) sendClientFinished() error {
 
 	c.setWriteTrafficSecret(hs.suite, QUICEncryptionLevelApplication, hs.trafficSecret)
 
-	if !c.config.SessionTicketsDisabled && c.config.ClientSessionCache != nil && c.config.RawPublicKeys == nil {
+	if !c.config.SessionTicketsDisabled && c.config.ClientSessionCache != nil && c.rpk == nil {
 		c.resumptionSecret = hs.masterSecret.ResumptionMasterSecret(hs.transcript)
 	}
 
@@ -861,7 +861,7 @@ func (c *Conn) handleNewSessionTicket(msg *newSessionTicketMsgTLS13) error {
 	}
 
 	// ed3k TLS-005: tickets are ignored, never stored, with raw public keys.
-	if c.config.SessionTicketsDisabled || c.config.ClientSessionCache == nil || c.config.RawPublicKeys != nil {
+	if c.config.SessionTicketsDisabled || c.config.ClientSessionCache == nil || c.rpk != nil {
 		return nil
 	}
 

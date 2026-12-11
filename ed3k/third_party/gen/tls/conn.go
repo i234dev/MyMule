@@ -18,6 +18,7 @@ import (
 	"hash"
 	"io"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -58,6 +59,7 @@ type Conn struct {
 	// peerRawPublicKey is the peer's raw public key, set only once its
 	// CertificateVerify and Finished have been verified (ed3k TLS-003).
 	peerRawPublicKey ed25519.PublicKey
+	rpk              *RawPublicKeyConfig // per-handshake snapshot of the configured profile
 	localCertificate [][]byte
 	// verifiedChains contains the certificate chains that we built, as
 	// opposed to the ones presented by the server.
@@ -1652,7 +1654,7 @@ func (c *Conn) connectionStateLocked() ConnectionState {
 		state.ekm = c.ekm
 	}
 	state.ECHAccepted = c.echAccepted
-	state.PeerRawPublicKey = c.peerRawPublicKey // ed3k TLS-003
+	state.PeerRawPublicKey = slices.Clone(c.peerRawPublicKey) // ed3k TLS-003
 	return state
 }
 

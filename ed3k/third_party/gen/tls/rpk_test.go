@@ -249,31 +249,40 @@ func TestRPKHandshake(t *testing.T) {
 	}
 }
 
-// TestRPKPeerKeyNotExposedOnFailure: a peer whose key passes Verify but
-// whose CertificateVerify is invalid is never exposed (Rule 9).
+// A peer that fails CertificateVerify never reaches Verify or ConnectionState.
 func TestRPKPeerKeyNotExposedOnFailure(t *testing.T) {
 	ck, sk := rpkNewKey(t), rpkNewKey(t)
 	cpub, spub := ck.Public().(ed25519.PublicKey), sk.Public().(ed25519.PublicKey)
 
-	t.Run("server signature", func(t *testing.T) {
-		var cn, sn atomic.Int32
-		res := rpkRun(t, rpkTestConfig(ck, rpkExpect(spub, &cn)), rpkTestConfig(rpkGarbageSigner{sk}, rpkExpect(cpub, &sn)))
-		rpkWantErr(t, "client", res.clientErr, "invalid signature by the peer raw public key")
-		rpkWantErr(t, "server", res.serverErr, "error decrypting message")
-		if cn.Load() != 1 || res.client.PeerRawPublicKey != nil {
-			t.Errorf("client: Verify calls %d, PeerRawPublicKey %x", cn.Load(), res.client.PeerRawPublicKey)
+	for _, accept := range []bool{true, false} {
+		name := "accepting policy"
+		expectedClient, expectedServer := cpub, spub
+		if !accept {
+			name = "rejecting policy"
+			expectedClient, expectedServer = spub, cpub
 		}
-		rpkAssertOnlyHelloAndAlert(t, res.clientWrote)
-	})
-	t.Run("client signature", func(t *testing.T) {
-		var cn, sn atomic.Int32
-		res := rpkRun(t, rpkTestConfig(rpkGarbageSigner{ck}, rpkExpect(spub, &cn)), rpkTestConfig(sk, rpkExpect(cpub, &sn)))
-		rpkWantErr(t, "server", res.serverErr, "invalid signature by the peer raw public key")
-		rpkWantErr(t, "client", res.clientErr, "error decrypting message")
-		if sn.Load() != 1 || res.server.PeerRawPublicKey != nil {
-			t.Errorf("server: Verify calls %d, PeerRawPublicKey %x", sn.Load(), res.server.PeerRawPublicKey)
-		}
-	})
+		t.Run(name, func(t *testing.T) {
+			t.Run("server signature", func(t *testing.T) {
+				var cn, sn atomic.Int32
+				res := rpkRun(t, rpkTestConfig(ck, rpkExpect(expectedServer, &cn)), rpkTestConfig(rpkGarbageSigner{sk}, rpkExpect(expectedClient, &sn)))
+				rpkWantErr(t, "client", res.clientErr, "invalid signature by the peer raw public key")
+				rpkWantErr(t, "server", res.serverErr, "error decrypting message")
+				if cn.Load() != 0 || res.client.PeerRawPublicKey != nil {
+					t.Errorf("client: Verify calls %d, PeerRawPublicKey %x", cn.Load(), res.client.PeerRawPublicKey)
+				}
+				rpkAssertOnlyHelloAndAlert(t, res.clientWrote)
+			})
+			t.Run("client signature", func(t *testing.T) {
+				var cn, sn atomic.Int32
+				res := rpkRun(t, rpkTestConfig(rpkGarbageSigner{ck}, rpkExpect(spub, &cn)), rpkTestConfig(sk, rpkExpect(expectedClient, &sn)))
+				rpkWantErr(t, "server", res.serverErr, "invalid signature by the peer raw public key")
+				rpkWantErr(t, "client", res.clientErr, "error decrypting message")
+				if sn.Load() != 0 || res.server.PeerRawPublicKey != nil {
+					t.Errorf("server: Verify calls %d, PeerRawPublicKey %x", sn.Load(), res.server.PeerRawPublicKey)
+				}
+			})
+		})
+	}
 }
 
 func TestRPKClientWithoutKey(t *testing.T) {
@@ -767,31 +776,88 @@ func TestRPKPeerCertificateForms(t *testing.T) {
 			Certificate: [][]byte{rpkSPKI(pub)}, SignedCertificateTimestamps: [][]byte{{1}}}}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var seen ed25519.PublicKey
-			config := rpkTestConfig(rpkNewKey(t), func(k ed25519.PublicKey) error {
-				seen = slices.Clone(k)
-				k[0] ^= 0xff // must not affect the handshake's copy
-				return nil
-			})
-			c := &Conn{conn: rpkDiscardConn{}, config: config}
+			c := &Conn{conn: rpkDiscardConn{}, config: &Config{}}
 			got, err := c.rpkPeerKey(&tc.msg)
 			if (err == nil) != tc.ok {
 				t.Fatalf("rpkPeerKey error = %v, want ok %v", err, tc.ok)
 			}
-			if tc.ok && (!got.Equal(pub) || !seen.Equal(pub)) {
-				t.Errorf("key %x, Verify saw %x, want %x", got, seen, pub)
-			}
-			if !tc.ok && seen != nil {
-				t.Error("Verify called for a rejected certificate")
+			if tc.ok && !got.Equal(pub) {
+				t.Errorf("key %x, want %x", got, pub)
 			}
 		})
 	}
+}
 
-	t.Run("Verify error", func(t *testing.T) {
-		c := &Conn{conn: rpkDiscardConn{}, config: rpkTestConfig(rpkNewKey(t), func(ed25519.PublicKey) error {
-			return errors.New("no")
-		})}
-		_, err := c.rpkPeerKey(&certificateMsgTLS13{certificate: Certificate{Certificate: [][]byte{rpkSPKI(pub)}}})
-		rpkWantErr(t, "rpkPeerKey", err, "peer raw public key rejected: no")
+func TestRPKConnectionStateCopiesPeerKey(t *testing.T) {
+	pub := rpkNewKey(t).Public().(ed25519.PublicKey)
+	c := &Conn{peerRawPublicKey: slices.Clone(pub), config: &Config{}}
+	state := c.ConnectionState()
+	state.PeerRawPublicKey[0] ^= 0xff
+	if got := c.ConnectionState().PeerRawPublicKey; !got.Equal(pub) {
+		t.Errorf("ConnectionState returned an aliased key: %x, want %x", got, pub)
+	}
+}
+
+func TestRPKGetConfigForClient(t *testing.T) {
+	ck, sk := rpkNewKey(t), rpkNewKey(t)
+	var cn, sn atomic.Int32
+	cc := rpkTestConfig(ck, rpkExpect(sk.Public().(ed25519.PublicKey), &cn))
+	sc := rpkTestConfig(sk, rpkExpect(ck.Public().(ed25519.PublicKey), &sn))
+	t.Run("replacement profile", func(t *testing.T) {
+		initial := sc.Clone()
+		initial.RawPublicKeys.PrivateKey = rpkNewKey(t)
+		initial.GetConfigForClient = func(*ClientHelloInfo) (*Config, error) { return sc, nil }
+		res := rpkRun(t, cc, initial)
+		if res.clientErr != nil || res.serverErr != nil {
+			t.Fatalf("client %v, server %v", res.clientErr, res.serverErr)
+		}
+	})
+	t.Run("missing replacement profile", func(t *testing.T) {
+		initial := sc.Clone()
+		initial.GetConfigForClient = func(*ClientHelloInfo) (*Config, error) {
+			return &Config{MinVersion: VersionTLS13, Certificates: []Certificate{testEd25519Cert}}, nil
+		}
+		res := rpkRun(t, cc, initial)
+		rpkWantErr(t, "server", res.serverErr, "GetConfigForClient cannot disable RawPublicKeys")
+	})
+}
+
+func TestRPKClientHelloSnapshotsProfile(t *testing.T) {
+	config := rpkTestConfig(rpkNewKey(t), func(ed25519.PublicKey) error { return nil })
+	c := Client(nil, config)
+	if _, _, _, err := c.makeClientHello(); err != nil {
+		t.Fatal(err)
+	}
+	if c.rpk == nil || c.rpk == config.RawPublicKeys {
+		t.Fatal("ClientHello retained the caller's raw public key profile")
+	}
+}
+
+func TestRPKServerNameAcknowledgment(t *testing.T) {
+	ck, sk := rpkNewKey(t), rpkNewKey(t)
+	var cn, sn atomic.Int32
+	cc := rpkTestConfig(ck, rpkExpect(sk.Public().(ed25519.PublicKey), &cn))
+	sc := rpkTestConfig(sk, rpkExpect(ck.Public().(ed25519.PublicKey), &sn))
+	t.Run("server omits acknowledgment", func(t *testing.T) {
+		rpkSetHook(t, &testingOnlyRPKModifyClientHello, func(m *clientHelloMsg) {
+			m.serverName = "example.test"
+		})
+		rpkSetHook(t, &testingOnlyRPKModifyEncryptedExtensions, func(m *encryptedExtensionsMsg) {
+			if m.serverNameAck {
+				t.Error("RPK server acknowledged server_name")
+			}
+		})
+		res := rpkRun(t, cc, sc)
+		if res.clientErr != nil || res.serverErr != nil {
+			t.Fatalf("client %v, server %v", res.clientErr, res.serverErr)
+		}
+	})
+	t.Run("client rejects unsolicited acknowledgment", func(t *testing.T) {
+		rpkSetHook(t, &testingOnlyRPKModifyEncryptedExtensions, func(m *encryptedExtensionsMsg) {
+			m.serverNameAck = true
+		})
+		res := rpkRun(t, cc, sc)
+		rpkWantErr(t, "client", res.clientErr, "unexpected server_name acknowledgment")
+		rpkAssertOnlyHelloAndAlert(t, res.clientWrote)
 	})
 }

@@ -13,19 +13,21 @@ refused), never issues tickets, and QUICConn.SendSessionTicket does nothing
 (as with SessionTicketsDisabled). TLS-003 already fails any PSK handshake in
 RPK mode, as a second line.
 
+QUIC StoreSession also leaves the session cache untouched in RPK mode.
+
 Behaviour impact: only connections with Config.RawPublicKeys set.
 
 diff -ruN a/tls/handshake_client.go b/tls/handshake_client.go
 --- a/tls/handshake_client.go
 +++ b/tls/handshake_client.go
-@@ -395,7 +395,9 @@
+@@ -396,7 +396,9 @@
  
  func (c *Conn) loadSession(hello *clientHelloMsg) (
  	session *SessionState, earlySecret *tls13.EarlySecret, binderKey []byte, err error) {
 -	if c.config.SessionTicketsDisabled || c.config.ClientSessionCache == nil {
 +	// ed3k TLS-005: no resumption with raw public keys, so no PSK, no
 +	// psk_key_exchange_modes and no early_data are offered.
-+	if c.config.SessionTicketsDisabled || c.config.ClientSessionCache == nil || c.config.RawPublicKeys != nil {
++	if c.config.SessionTicketsDisabled || c.config.ClientSessionCache == nil || c.rpk != nil {
  		return nil, nil, nil, nil
  	}
  
@@ -37,7 +39,7 @@ diff -ruN a/tls/handshake_client_tls13.go b/tls/handshake_client_tls13.go
  	c.setWriteTrafficSecret(hs.suite, QUICEncryptionLevelApplication, hs.trafficSecret)
  
 -	if !c.config.SessionTicketsDisabled && c.config.ClientSessionCache != nil {
-+	if !c.config.SessionTicketsDisabled && c.config.ClientSessionCache != nil && c.config.RawPublicKeys == nil {
++	if !c.config.SessionTicketsDisabled && c.config.ClientSessionCache != nil && c.rpk == nil {
  		c.resumptionSecret = hs.masterSecret.ResumptionMasterSecret(hs.transcript)
  	}
  
@@ -47,7 +49,7 @@ diff -ruN a/tls/handshake_client_tls13.go b/tls/handshake_client_tls13.go
  
 -	if c.config.SessionTicketsDisabled || c.config.ClientSessionCache == nil {
 +	// ed3k TLS-005: tickets are ignored, never stored, with raw public keys.
-+	if c.config.SessionTicketsDisabled || c.config.ClientSessionCache == nil || c.config.RawPublicKeys != nil {
++	if c.config.SessionTicketsDisabled || c.config.ClientSessionCache == nil || c.rpk != nil {
  		return nil
  	}
  
@@ -61,16 +63,16 @@ diff -ruN a/tls/handshake_server_tls13.go b/tls/handshake_server_tls13.go
 -	if c.config.SessionTicketsDisabled {
 +	// ed3k TLS-005: with raw public keys the PSK offer is ignored before
 +	// anything of it is read (full handshake, 0-RTT refused).
-+	if c.config.SessionTicketsDisabled || c.config.RawPublicKeys != nil {
++	if c.config.SessionTicketsDisabled || c.rpk != nil {
  		return nil
  	}
  
-@@ -967,7 +969,7 @@
+@@ -969,7 +971,7 @@
  }
  
  func (hs *serverHandshakeStateTLS13) shouldSendSessionTickets() bool {
 -	if hs.c.config.SessionTicketsDisabled {
-+	if hs.c.config.SessionTicketsDisabled || hs.c.config.RawPublicKeys != nil { // ed3k TLS-005
++	if hs.c.config.SessionTicketsDisabled || hs.c.rpk != nil { // ed3k TLS-005
  		return false
  	}
  
@@ -82,14 +84,24 @@ diff -ruN a/tls/quic.go b/tls/quic.go
  func (q *QUICConn) SendSessionTicket(opts QUICSessionTicketOptions) error {
  	c := q.conn
 -	if c.config.SessionTicketsDisabled {
-+	if c.config.SessionTicketsDisabled || c.config.RawPublicKeys != nil { // ed3k TLS-005
++	if c.config.SessionTicketsDisabled || (c.rpk != nil || (!c.quic.started && c.config.RawPublicKeys != nil)) { // ed3k TLS-005
  		return nil
  	}
  	if !c.isHandshakeComplete.Load() {
+@@ -346,6 +346,9 @@
+ 	if !c.isClient {
+ 		return quicError(errors.New("tls: StoreSessionTicket called on the server"))
+ 	}
++	if c.rpk != nil || (!c.quic.started && c.config.RawPublicKeys != nil) { // ed3k TLS-005
++		return nil
++	}
+ 	cacheKey := c.clientSessionCacheKey()
+ 	if cacheKey == "" {
+ 		return nil
 diff -ruN a/tls/rpk_resumption_test.go b/tls/rpk_resumption_test.go
 --- a/tls/rpk_resumption_test.go
 +++ b/tls/rpk_resumption_test.go
-@@ -0,0 +1,151 @@
+@@ -0,0 +1,155 @@
 +// Added by the ed3k fork (not upstream Go); distributed under the same
 +// license as the rest of this package, found in the LICENSE file.
 +
@@ -208,6 +220,7 @@ diff -ruN a/tls/rpk_resumption_test.go b/tls/rpk_resumption_test.go
 +	cache := &rpkCountingCache{ClientSessionCache: NewLRUClientSessionCache(4)}
 +	clientConfig := &QUICConfig{TLSConfig: rpkTestConfig(ck, rpkExpect(sk.Public().(ed25519.PublicKey), &cn)), EnableSessionEvents: true}
 +	clientConfig.TLSConfig.ClientSessionCache = cache
++	clientConfig.TLSConfig.ServerName = "cache-key.example"
 +	serverConfig := &QUICConfig{TLSConfig: rpkTestConfig(sk, rpkExpect(ck.Public().(ed25519.PublicKey), &sn)), EnableSessionEvents: true}
 +	wraps, unwraps := rpkTicketCounters(serverConfig.TLSConfig)
 +
@@ -226,6 +239,9 @@ diff -ruN a/tls/rpk_resumption_test.go b/tls/rpk_resumption_test.go
 +		srv.ticketOpts.EarlyData = true
 +		if err := runTestQUICConnection(context.Background(), cli, srv, onEvent); err != nil {
 +			t.Fatalf("connection %d: %v", i, err)
++		}
++		if err := cli.conn.StoreSession(new(SessionState)); err != nil {
++			t.Fatalf("connection %d: storing a session in RPK mode: %v", i, err)
 +		}
 +		cs, ss := cli.conn.ConnectionState(), srv.conn.ConnectionState()
 +		if cs.DidResume || !cs.PeerRawPublicKey.Equal(sk.Public().(ed25519.PublicKey)) ||

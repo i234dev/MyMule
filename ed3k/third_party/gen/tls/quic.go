@@ -321,7 +321,7 @@ type QUICSessionTicketOptions struct {
 // Currently, it can only be called once.
 func (q *QUICConn) SendSessionTicket(opts QUICSessionTicketOptions) error {
 	c := q.conn
-	if c.config.SessionTicketsDisabled || c.config.RawPublicKeys != nil { // ed3k TLS-005
+	if c.config.SessionTicketsDisabled || (c.rpk != nil || (!c.quic.started && c.config.RawPublicKeys != nil)) { // ed3k TLS-005
 		return nil
 	}
 	if !c.isHandshakeComplete.Load() {
@@ -345,6 +345,9 @@ func (q *QUICConn) StoreSession(session *SessionState) error {
 	c := q.conn
 	if !c.isClient {
 		return quicError(errors.New("tls: StoreSessionTicket called on the server"))
+	}
+	if c.rpk != nil || (!c.quic.started && c.config.RawPublicKeys != nil) { // ed3k TLS-005
+		return nil
 	}
 	cacheKey := c.clientSessionCacheKey()
 	if cacheKey == "" {

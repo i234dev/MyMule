@@ -12,6 +12,8 @@ Cómo corregirlos: cada arreglo lleva un test de regresión que falle antes y pa
 cambios en quic-go van en sus parches, nunca a mano en `gen/`; al final, `-check` dos veces,
 `go vet`, todos los tests, el aislamiento y los tres workflows manuales en GitHub.
 
+Los resultados posteriores constan en el [seguimiento de las correcciones](#seguimiento-de-las-correcciones).
+
 ## Demostraciones
 
 Están en `ed3k/reviews/phase2/`, con extensión `.go.txt` para que no compilen dentro del
@@ -186,3 +188,44 @@ nil). Un nodo de producción con esa opción hablaría QUIC plano, reconocible, 
   como un timeout en el cliente.
 - Host ALPN y reanudación no están implementados, así que esas filas del §4.6 no se probaron.
 - `-race` no se ejecutó en la revisión, aunque sí en el CI de GitHub.
+
+---
+
+## Seguimiento de las correcciones
+
+Los cambios de código están en `cc045ab` y `f5b5510` de la rama `ed3k`.
+La revisión original queda como registro del estado en `d3d887d`.
+
+| ID | Resolución |
+|---|---|
+| M-A1 | Los tokens de QUIC conservan su función en el handshake y el socket aplica su propio límite hasta que QUIC valida la ruta. El binding omite la emisión de NEW_TOKEN. |
+| M-B1 | Un baneo activo conserva prioridad. Un host sin cupo recibe BUSY antes de cargar el contador del nodo. La tabla admite hasta 65.536 baneos activos. |
+| M-B2 | La ventana del host guarda solamente admisiones. Un rechazo deja expirar las marcas anteriores. |
+| M-B3 | Cada nodo y familia dispone de un solo hueco de drenaje. Tras el asentamiento se cierran las solicitudes de nuevos intercambios en ambos sentidos. Los intercambios en curso tienen 30 s adicionales para terminar. |
+| L-A1 y L-A3 | QUIC recibe el rol del datagrama y su tamaño en el cable. La dirección del binding tiene que coincidir con la perspectiva QUIC. El tráfico dirigido a una ruta validada deja de sumar crédito para salidas pendientes de validación. |
+| L-A2 | La tabla reclama primero entradas caducadas o de direcciones especulativas. Una dirección nueva no desplaza una entrada protegida que ha financiado una salida de conexión y sigue vigente. |
+| L-A4 | Solo un datagrama fragmentado que empezó a salir consume un intento. El respaldo a un datagrama entero devuelve el ID. Se mantiene la granularidad conservadora por datagrama emitido, permitida por el SHOULD de §4.4. |
+| L-A5 | Los datagramas próximos al máximo que podrían excederlo con la cabecera de fragmento salen enteros. |
+| L-B1 | Una conexión entrante puede sustituir una saliente antigua si la sonda de la saliente no recibe tráfico autenticado. |
+| L-B2 y L-B3 | La documentación recoge los baneos en memoria, el reloj del proceso y la agrupación de link-local sin zona hasta el descubrimiento LAN. |
+| L-B4 | Las negativas locales de Dial usan errores centinela. Un cierre remoto conserva su código QUIC. |
+| L-B5 | Si cae la ganadora durante el asentamiento, la perdedora recupera el papel principal y vuelve a admitir intercambios. |
+| L-B6 | Los diales pendientes se distinguen por nodo y endpoint. Dos intentos hacia el mismo endpoint comparten un solo hueco. |
+| QUIC plano | La API normal usa el binding y el presupuesto. El constructor de QUIC plano está disponible en builds con la etiqueta `ed3k_interop`. |
+
+Pasaron `go vet` y `go test` del módulo, con 1.360 pruebas correctas de primer nivel
+y seis omisiones, dos ejecuciones de `upstream-sync -check`, el aislamiento frente a
+`master` y `origin/master` y las pruebas del peer con la etiqueta `ed3k_interop`.
+
+Las pruebas del módulo raíz también pasaron. Se verificó la compilación cruzada
+para Linux arm64, Darwin amd64, FreeBSD amd64 y arm64 y Windows arm64.
+El fuzzing local del decodificador completó 1.044.068 ejecuciones en 30 s sin fallos.
+
+La [interoperabilidad manual](https://github.com/i234dev/MyMule/actions/runs/48887816672)
+conservó 13 casos con aserciones y dos de observación. Los dos artefactos contienen
+únicamente informes, logs y registros de versiones de la compilación etiquetada.
+La [vigilancia de dependencias](https://github.com/i234dev/MyMule/actions/runs/48887816902)
+quedó sin avisos.
+
+El [CI manual](https://github.com/i234dev/MyMule/actions/runs/48887816609) pasó en Linux, Windows y macOS.
+Pasaron también el detector de carreras, el aislamiento, la generación reproducible y 15 objetivos de fuzzing de 30 s.

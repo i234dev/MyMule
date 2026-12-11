@@ -8,6 +8,13 @@ Fecha del traspaso: 11/12/2026. Rama: `ed3k` (commit `39286c3`, también en GitH
 
 ---
 
+## Correcciones de la revisión de fase 2
+
+La revisión de fase 2 quedó atendida en `cc045ab` y `f5b5510`.
+El [seguimiento](reviews/phase2/REVISION-FASE-2.md#seguimiento-de-las-correcciones)
+registra los cambios de crédito UDP, admisión y drenaje, la etiqueta
+`ed3k_interop` y las comprobaciones manuales sobre `f5b5510`.
+
 ## Estado actualizado de las fases 0 a 2
 
 Las fases 0 y 1 se cerraron en `163ed2a`. El dueño del repositorio aprobó la fase 2
@@ -17,8 +24,8 @@ histórico de `39286c3`.
 
 - `transport.NewTransport` usa de forma predeterminada la capa UDP de
   `internal/obfs`. El códec sigue los vectores completos de `testdata/vectors-v1.md`.
-  `Config.NetworkName` selecciona la red. `Config.PlainQUICForInterop` conserva el
-  perfil independiente de QUIC y RPK de la fase 1.
+  `Config.NetworkName` selecciona la red. La etiqueta de compilación `ed3k_interop`
+  habilita el perfil independiente de QUIC y RPK de la fase 1.
 - Se aceptan handshakes enteros y fragmentados. El envío alterna a datagramas enteros
   tras dos intentos fragmentados por tipo de paquete largo. Los límites de
   reensamblado se aplican por origen y en el socket completo.

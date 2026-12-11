@@ -1,0 +1,309 @@
+package obfs
+
+import (
+	"bytes"
+	"encoding/hex"
+	"net"
+	"net/netip"
+	"os"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"mymule/ed3k/identity"
+)
+
+func decodeHex(t testing.TB, text string) []byte {
+	t.Helper()
+	data, err := hex.DecodeString(strings.Join(strings.Fields(text), ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func vectorID(t testing.TB) [identity.ObfIDSize]byte {
+	t.Helper()
+	return [identity.ObfIDSize]byte(decodeHex(t, "cf617f4479e97358c9d31741"))
+}
+
+func TestWholeDatagramVectors(t *testing.T) {
+	doc, err := os.ReadFile("../../testdata/vectors-v1.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, section, ok := strings.Cut(strings.ReplaceAll(string(doc), "\r\n", "\n"), "### Whole datagrams")
+	if !ok {
+		t.Fatal("whole datagram vectors missing")
+	}
+	section, _, _ = strings.Cut(section, "## Derived eD2K")
+	value := func(block, name string) []byte {
+		re := regexp.MustCompile(`(?m)^  ` + name + ` *= ([0-9a-f]+(?:\n {4,}[0-9a-f]+)*)$`)
+		match := re.FindStringSubmatch(block)
+		if len(match) != 2 {
+			t.Fatalf("missing %s in %q", name, block)
+		}
+		return decodeHex(t, match[1])
+	}
+	var blocks []string
+	for block := range strings.SplitSeq(section, "\n\n") {
+		if strings.Contains(block, "  datagram = ") {
+			blocks = append(blocks, block)
+		}
+	}
+	vectors := []struct {
+		name      string
+		kind      kind
+		direction byte
+	}{
+		{"handshake", handshake, toAcceptor},
+		{"first piece", fragment, toAcceptor},
+		{"last piece", fragment, toAcceptor},
+		{"data", data, fromAcceptor},
+		{"probe", probe, toAcceptor},
+	}
+	if len(blocks) != len(vectors) {
+		t.Fatalf("read %d official vectors, want %d", len(blocks), len(vectors))
+	}
+	c, _ := newCodec("")
+	source := netip.MustParseAddrPort("192.0.2.1:4662")
+	s := &Socket{codec: c, local: vectorID(t)}
+	var handshakeBody []byte
+	for index, tt := range vectors {
+		t.Run(tt.name, func(t *testing.T) {
+			wire := value(blocks[index], "datagram")
+			plain := value(blocks[index], "plain")
+			pad := int(plain[4] & maxPadding)
+			body := plain[headerSize+pad:]
+			prefix := [saltSize]byte(wire[:saltSize])
+			if k := c.key(s.local, tt.direction, prefix); !bytes.Equal(k[:], value(blocks[index], "key")) {
+				t.Errorf("key = %x", k)
+			}
+			got := c.seal(nil, s.local, tt.direction, prefix, tt.kind, plain[headerSize:headerSize+pad], body)
+			if !bytes.Equal(got, wire) {
+				t.Errorf("wire = %x, want %x", got, wire)
+			}
+			k, gotBody, ok := c.open(wire, s.local, tt.direction)
+			if !ok || k != tt.kind || !bytes.Equal(gotBody, body) {
+				t.Fatalf("open = %d, %x, %v", k, gotBody, ok)
+			}
+			switch index {
+			case 0:
+				handshakeBody = body
+			case 1:
+				if got, credit, _ := s.receive(source, wire, time.Now()); got != nil || credit != 0 {
+					t.Fatal("incomplete fragment was delivered or credited")
+				}
+			case 2:
+				if got, credit, _ := s.receive(source, wire, time.Now()); !bytes.Equal(got, handshakeBody) || credit <= len(got) {
+					t.Fatal("assembled packet or wire-byte credit is wrong")
+				}
+			case 4:
+				if got, credit, _ := s.receive(source, wire, time.Now()); got != nil || credit != 0 {
+					t.Fatal("PROBE reached QUIC or was credited")
+				}
+			}
+		})
+	}
+}
+
+func TestNetworkAndPacketValidation(t *testing.T) {
+	network, err := newCodec("ed3k test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if expected := decodeHex(t, "19f07e3be153aed603e15b7c7c50ee13"); !bytes.Equal(network.netID, expected) {
+		t.Fatalf("network ID = %x", network.netID)
+	}
+	id := vectorID(t)
+	salt := randomSalt()
+	if k := network.key(id, toAcceptor, [8]byte{1, 2, 3, 4, 5, 6, 7, 8}); !bytes.Equal(k[:], decodeHex(t, "cf09d12875ae26aa9753d30b2841f2114549a29eb7e82ea736bc60f223c5009a")) {
+		t.Fatalf("network key = %x", k)
+	}
+	for _, tt := range []struct {
+		k    kind
+		body []byte
+	}{
+		{data, nil}, {data, []byte{0xc3}}, {handshake, []byte{0x40}},
+		{fragment, []byte{0}}, {fragment, []byte{0, 0x22}}, {fragment, []byte{0, 1}},
+		{probe, make([]byte, 7)}, {probe, make([]byte, 9)},
+	} {
+		wire := network.seal(nil, id, toAcceptor, salt, tt.k, nil, tt.body)
+		if _, _, ok := network.open(wire, id, toAcceptor); ok {
+			t.Errorf("decoded invalid datagram kind=%d, body=%x", tt.k, tt.body)
+		}
+	}
+	wire := network.seal(nil, id, toAcceptor, salt, data, []byte{1, 2, 3}, []byte{0x40, 1})
+	if _, _, ok := network.open(wire[:overhead+2], id, toAcceptor); ok {
+		t.Error("decoded a datagram shorter than its padding")
+	}
+	if _, _, ok := (codec{}).open(wire, id, toAcceptor); ok {
+		t.Error("decoded in the public network")
+	}
+	if _, _, ok := network.open(wire, id, fromAcceptor); ok {
+		t.Error("decoded in the opposite direction")
+	}
+}
+
+func TestReassemblyLimits(t *testing.T) {
+	now := time.Now()
+	key := fragmentKey{source: netip.MustParseAddrPort("192.0.2.1:4662")}
+	var a assembly
+	a.add(key, 1, 2, []byte{7}, 20, now)
+	a.add(key, 1, 2, []byte{9}, 20, now)
+	a.add(key, 0, 3, []byte{0xc3}, 20, now)
+	body, n := a.add(key, 0, 2, []byte{0xc3}, 16, now)
+	if !bytes.Equal(body, []byte{0xc3, 7}) || n != 36 {
+		t.Fatalf("assembly = %x, %d", body, n)
+	}
+	a.add(key, 0, 2, []byte{0xc3}, 20, now)
+	if body, _ := a.add(key, 1, 2, []byte{7}, 20, now.Add(fragmentLifetime)); body != nil {
+		t.Fatal("completed an expired message")
+	}
+	for i := range maxPerSource + 1 {
+		key.id = byte(i + 1)
+		a.add(key, 0, 2, []byte{0xc3}, 20, now.Add(fragmentLifetime))
+	}
+	key.id = 1
+	if a.byKey[key] != nil || a.order.Len() != maxPerSource {
+		t.Fatal("per-source cap did not evict the oldest message")
+	}
+	key.id = 42
+	a.add(key, 0, 2, make([]byte, maxQUICSize), 1600, now.Add(fragmentLifetime))
+	if body, _ := a.add(key, 1, 2, []byte{7}, 20, now.Add(fragmentLifetime)); body != nil || a.byKey[key] != nil {
+		t.Fatal("retained an oversized message")
+	}
+}
+
+type recordedSocket struct {
+	net.PacketConn
+	out [][]byte
+}
+
+func (s *recordedSocket) WriteTo(p []byte, _ net.Addr) (int, error) {
+	s.out = append(s.out, bytes.Clone(p))
+	return len(p), nil
+}
+
+func TestWireAmplificationAcrossRoutes(t *testing.T) {
+	pc := &recordedSocket{}
+	s, err := Wrap(pc, [identity.NodeIDSize]byte{}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := s.Writer(false, [identity.NodeIDSize]byte{})
+	old := net.UDPAddrFromAddrPort(netip.MustParseAddrPort("192.0.2.1:4662"))
+	next := net.UDPAddrFromAddrPort(netip.MustParseAddrPort("192.0.2.1:5000"))
+	p := append([]byte{0xc3}, make([]byte, 1199)...)
+
+	if err := write(p, old, true); err != nil || len(pc.out) == 0 {
+		t.Fatalf("validated path: %v, %d records", err, len(pc.out))
+	}
+	pc.out = nil
+	if err := write(p, next, false); err != nil || len(pc.out) != 0 {
+		t.Fatalf("new route inherited validation: %v, %d records", err, len(pc.out))
+	}
+	route, _ := udpAddr(next)
+	const inbound = 500
+	s.addCredit(route, inbound, time.Now())
+	for range 3 {
+		if err := write(p, next, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	total := 0
+	for _, wire := range pc.out {
+		if len(wire) > InitialWireLimit {
+			t.Errorf("UDP payload = %d", len(wire))
+		}
+		total += len(wire)
+	}
+	if total < len(p)+overhead || total > 3*inbound {
+		t.Fatalf("wire bytes = %d after receiving %d", total, inbound)
+	}
+}
+
+func TestFragmentFallback(t *testing.T) {
+	s, _ := Wrap(&recordedSocket{}, [identity.NodeIDSize]byte{}, "")
+	w := sender{socket: s}
+	addr := netip.MustParseAddrPort("192.0.2.1:4662")
+	p := append([]byte{0xc3}, make([]byte, 1199)...)
+	now := time.Now()
+	ids := make(map[byte]bool)
+	for attempt := range 3 {
+		out := w.shape(p, addr, now)
+		if attempt == 2 {
+			if len(out) != 1 {
+				t.Fatal("third flight did not fall back to whole handshake")
+			}
+			k, body, ok := s.codec.open(out[0], w.id, w.direction)
+			if !ok || k != handshake || !bytes.Equal(body, p) {
+				t.Fatal("whole handshake changed the packet")
+			}
+			continue
+		}
+		if len(out) < 2 || len(out) > 4 {
+			t.Fatalf("%d pieces in attempt %d", len(out), attempt)
+		}
+		k, body, ok := s.codec.open(out[0], w.id, w.direction)
+		if !ok || k != fragment || ids[body[0]] {
+			t.Fatal("fragment ID reused within three seconds")
+		}
+		ids[body[0]] = true
+	}
+}
+
+func FuzzDatagramDecoder(f *testing.F) {
+	id := vectorID(f)
+	c, _ := newCodec("")
+	f.Add([]byte{})
+	f.Add(c.seal(nil, id, toAcceptor, [8]byte{}, data, nil, []byte{0x40}))
+	f.Add(c.seal(nil, id, toAcceptor, [8]byte{}, fragment, []byte{1, 2}, []byte{0, 2, 0xc3}))
+	f.Fuzz(func(t *testing.T, packet []byte) {
+		k, body, ok := c.open(packet, id, toAcceptor)
+		if !ok {
+			return
+		}
+		// Invariants follow the wire format independently of the parser's
+		// internal offsets.
+		switch k {
+		case data, handshake:
+			if len(body) == 0 || len(body) > 1500 || (body[0] >= 128) != (k == handshake) {
+				t.Fatalf("invalid QUIC body %x", body)
+			}
+		case fragment:
+			if len(body) < 2 || body[1]%16 < 2 || body[1]/16 >= body[1]%16 {
+				t.Fatalf("invalid fragment body %x", body)
+			}
+		case probe:
+			if len(body) != 8 {
+				t.Fatalf("invalid PROBE body %x", body)
+			}
+		}
+	})
+}
+
+func TestGlobalReassemblyCaps(t *testing.T) {
+	now := time.Now()
+	key := fragmentKey{source: netip.MustParseAddrPort("192.0.2.1:1")}
+	var a assembly
+	one := make([]byte, maxQUICSize)
+	for i := range maxIncompleteBytes/maxQUICSize + 1 {
+		key.source = netip.AddrPortFrom(key.source.Addr(), uint16(i+1))
+		a.add(key, 0, 2, one, maxQUICSize+15, now)
+	}
+	first := fragmentKey{source: netip.MustParseAddrPort("192.0.2.1:1")}
+	if a.bytes > maxIncompleteBytes || a.byKey[first] != nil {
+		t.Fatal("global byte limit did not evict the oldest incomplete message")
+	}
+	a = assembly{}
+	for i := range maxIncomplete + 1 {
+		key.source = netip.AddrPortFrom(key.source.Addr(), uint16(i%65535+1))
+		key.id = byte(i / 65535)
+		a.add(key, 0, 2, nil, overhead+2, now)
+	}
+	if a.order.Len() != maxIncomplete || a.byKey[first] != nil {
+		t.Fatal("global message limit did not bound empty pieces")
+	}
+}

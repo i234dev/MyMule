@@ -86,8 +86,10 @@ and 2 (other peer).
 
 ## Running
 
-CI: Actions tab, workflow "ed3k interop", Run workflow (manual only, CONTRACT Rule 6). Reports and
-logs are uploaded as `report-CASE` artifacts, versions as `image-*` artifacts.
+CI: Actions tab, workflow "ed3k interop", Run workflow on the `ed3k` branch
+(manual only, CONTRACT Rule 6). Each runner builds the Go peer and one
+independent peer locally. The `report-openssl` and `report-quinn` artifacts
+contain case reports, logs and recorded versions.
 
 Locally with Docker:
 

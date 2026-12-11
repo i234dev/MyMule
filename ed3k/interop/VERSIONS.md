@@ -1,7 +1,8 @@
 # Interop inputs (CONTRACT Rule 8)
 
-Looked up on 2026-12-10 against the registries. Every CI run also records what it used in the
-`versions-*.txt` files of the `image-*` artifacts.
+Looked up on 2026-12-10 against the registries. Every CI run records what it
+used in the `versions-*.txt` files of the `report-openssl` and
+`report-quinn` artifacts.
 
 ## Container images (pinned by digest, multi-arch index digests)
 

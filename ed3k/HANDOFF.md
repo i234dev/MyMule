@@ -57,6 +57,138 @@ Fecha del traspaso: 11/12/2026. Rama: `ed3k` (commit `39286c3`, también en GitH
 8. **Fases:** no empieces la fase 2 sin la aprobación del usuario (el dueño del repo). Al terminar la
    fase 1 hay que entregarle un informe (sección 7).
 
+## 2bis. La forma de trabajar, explicada (léelo aunque creas que ya lo sabes)
+
+### A. NO PUEDE HABER NINGÚN BINARIO PÚBLICO CON ed3k. Nunca, hasta que lo autorice el autor de eMuleQt
+
+**Por qué es tan grave.** No es una preferencia, es la condición con la que el autor de
+eMuleQt nos dejó implementar su protocolo: revisa el código antes de que se publique cualquier
+binario que lo lleve. Romperla rompe la relación con él y pone en la red un ed3k sin revisar.
+
+**Cómo se publica un binario en este repo (conócelo para no dispararlo sin querer):**
+
+1. **Una etiqueta `v*`** (`v1.3.17`, por ejemplo) dispara `.github/workflows/ci.yml`:
+   - El job `release` crea una release pública en GitHub con los binarios de todas las
+     plataformas, firmados (SHA256SUMS con clave Ed25519 y con cosign).
+   - El job `packages` actualiza Homebrew y Scoop.
+   - El job `docker` publica la imagen de contenedor.
+2. **MyMule se actualiza solo.** Las instalaciones de los usuarios consultan cada día las
+   releases de GitHub y ofrecen instalarlas con un botón. Un binario publicado llega a los
+   usuarios en horas.
+3. **Cualquier push a cualquier rama** también ejecuta `ci.yml`: compila binarios y los sube como
+   *artifacts* del workflow, que cualquiera con cuenta de GitHub puede descargar en un repo
+   público. Esos binarios son el `mymule` clásico. Gracias al aislamiento (regla 2) no llevan
+   nada de ed3k, pero no hay que tentar a la suerte.
+
+**Qué hacer, por lo tanto:**
+- **NUNCA crees una etiqueta** (`git tag`, `gh release create`, nada parecido), por ninguna
+  razón, aunque parezca inocente.
+- **NUNCA integres la rama `ed3k` en `master`** ni subas código de ed3k a `master`. En master
+  solo están los tres workflows manuales (`ed3k-ci.yml`, `ed3k-interop.yml`,
+  `ed3k-upstream-watch.yml`), porque GitHub exige que estén en la rama principal para poder
+  lanzarlos a mano. Son ficheros de configuración, no código de ed3k.
+- **NUNCA hagas que el módulo raíz importe `mymule/ed3k`.** Pasa
+  `ed3k/scripts/check-isolation.sh master` después de cualquier cambio que pueda afectar.
+- **Sube la rama `ed3k` siempre con `[skip ci]`** en el mensaje del último commit (ver C), para
+  que no se ejecute `ci.yml` ni se generen artifacts innecesarios.
+- Los workflows de ed3k compilan el peer de pruebas `ed3k-peer` dentro del runner y no lo
+  publican como release. No cambies eso: no añadas pasos que suban binarios de ed3k como
+  artifact descargable ni como release.
+- Si alguna vez dudas de si algo puede acabar publicando un binario, **no lo hagas y pregunta
+  al usuario.**
+
+### B. El papel del usuario y cómo comunicarse con él
+
+- El usuario es el dueño del repo (cuenta de GitHub `i234dev`). **Escribe en español y quiere
+  las respuestas SIEMPRE en español**; se enfada, con razón, si le contestas en inglés. Los
+  commits y el código van en inglés; las conversaciones y los informes, en español.
+- Decide él:
+  - el paso de una fase a otra;
+  - cualquier push a `master`;
+  - cualquier cosa que se publique fuera.
+- Pídele permiso antes de hacer push a `master` o de cualquier acción visible desde fuera,
+  salvo lo que ya tiene autorizado: subir la rama `ed3k` con `[skip ci]` y lanzar a mano los
+  workflows de ed3k.
+- Cuando quiere un informe suele pedirlo "por correo". Si en la máquina existe el comando
+  `agent-mail`, se usa siguiendo `~/MAIL-SENDING.md`, con
+  `--agent MyMule --subject "…" --html-file … --text-file …`. Cuando dice "un html" quiere un
+  correo HTML cuidado: tarjetas, colores, barras de progreso, todo con estilos en línea, y
+  versión de texto. Nada de secretos en los correos.
+- No publiques nada que contenga datos privados suyos (nombre real, correo personal, IPs de su
+  red, rutas de su máquina) en el repo, que es público.
+
+### C. Cómo se hacen los commits, paso a paso
+
+1. **Identidad.** Autor y committer, siempre:
+   `i234dev <352620420+i234dev@users.noreply.github.com>`.
+   - Es el correo *noreply* de GitHub de la cuenta: atribuye los commits sin exponer un correo
+     real. Todo el historial está ya con esa identidad.
+   - Está en el `.git/config` local del repo. Compruébalo con `git config user.name` y
+     `git config user.email`.
+   - Si no está, usa `git -c user.name=i234dev -c user.email=352620420+i234dev@users.noreply.github.com commit …`.
+   - Nunca uses otra identidad ni cambies la configuración global.
+2. **Mensaje.** En inglés:
+   - Asunto corto e imperativo, con prefijo de área (`ed3k: …`, `ed3k/identity: …`,
+     `ed3k/transport: …`, `ed3k interop: …`).
+   - Una línea en blanco, y un cuerpo breve que diga **por qué** (no qué líneas cambiaron).
+   - Termina con el trailer, en una línea:
+     `Co-Authored-By: <tu nombre de agente/modelo> <dirección noreply>`
+     (nosotros usamos `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`; tú pon el
+     tuyo).
+3. **Tamaño.** Commits pequeños y coherentes: un propósito por commit (un parche, un arreglo
+   con su test, un documento). Cada commit debe compilar, y en `third_party/` debe dejar
+   `-check` en verde.
+   - Si cambias un parche, el mismo commit incluye el `gen/` regenerado y `gen/GENERATED`.
+4. **Ramas.**
+   - Trabaja en `ed3k` o en ramas que salgan de ella, y fusiona en `ed3k` con
+     `git merge --no-ff` y un mensaje descriptivo.
+   - Nunca reescribas la historia ya subida (nada de `push --force` en `ed3k` ni en `master`).
+   - Antes de fusionar, pasa las comprobaciones de la sección 3.
+5. **Push.**
+   - Solo de la rama `ed3k`, y solo cuando haga falta (por ejemplo, para lanzar los workflows).
+   - El commit en la punta debe llevar `[skip ci]` en el mensaje (asunto o cuerpo). Si no hay
+     ninguno adecuado, añade un commit vacío:
+     `git commit --allow-empty -m "ed3k: … [skip ci]"`.
+   - Comprueba después con `gh run list --branch ed3k` que no se ha lanzado ningún workflow
+     por `push`.
+   - **Nunca** subas etiquetas. **Nunca** hagas push a `master` sin permiso explícito del
+     usuario.
+6. **Qué no se sube nunca:** secretos, ficheros `.env`, claves, configuraciones locales
+   (`.claude/` y similares), binarios, ni cachés.
+
+### D. Cómo hemos trabajado (y conviene mantener)
+
+- **Contrato primero.** `ed3k/CONTRACT.md` fija la estructura, el generador, los parches y las
+  reglas. Si algo del contrato cambia, se actualiza en un commit propio que diga por qué.
+  Ejemplo: cuando apareció TLS-007 se añadió al contrato.
+- **Upstream + parches mínimos.** Las copias de Go y quic-go son exactas y reproducibles.
+  Cada diferencia es un parche numerado con una cabecera que explica por qué, qué fichero de
+  upstream toca y qué efecto tiene.
+  - Numeración: 000x son cambios funcionales; 009x son adaptaciones de tests, que se listan
+    en `EXCLUSIONS.md`.
+  - Cuanto más pequeño el parche, mejor: el autor de eMuleQt los va a revisar.
+- **Probar contra lo que dice la especificación, no contra lo que hace el código.**
+  - Usa los vectores oficiales.
+  - Escribe tests negativos: lo que se debe rechazar, se rechaza, y con el motivo correcto.
+  - Analiza mensajes reales capturados (el ClientHello byte a byte, los parámetros QUIC en
+    qlog).
+  - Haz fuzzing contra oráculos independientes, no contra el mismo código que se prueba.
+- **Un test de regresión por cada fallo:** debe fallar antes del arreglo y pasar después.
+- **Revisiones independientes.** Cada pieza sensible (identity, parches RFC 7250) la revisó
+  alguien que no la había escrito, buscando fallos concretos con demostración. Se corrigió
+  todo lo encontrado; las desviaciones que se aceptan se documentan.
+- **Honestidad en los informes.**
+  - No afirmes nada que no hayas ejecutado.
+  - Distingue "probado", "compilado pero no ejecutado" e "inferido".
+  - Si una prueba no se puede hacer en local (race, Windows, macOS, Docker), se hace en
+    GitHub con los workflows manuales y se dice así.
+- **Paralelizar lo independiente.** Por ejemplo, TLS y quic-go se hicieron a la vez. Lo que
+  depende de otra pieza espera a que esa pieza esté integrada. Al trabajar en paralelo, cada
+  línea de trabajo toca ficheros distintos; los conflictos en `gen/` se resuelven regenerando,
+  nunca a mano.
+- **Disco y cachés.** La máquina tiene poco disco: usa cachés de Go temporales y bórralas al
+  terminar. Para compilar binarios "de verdad" se usa GitHub, no la máquina local.
+
 ## 3. Entorno y cómo ejecutar las cosas
 
 - Go 1.27.5 (lo marcan `ed3k/go.mod` y el `go.mod` raíz). Todo se ejecuta desde `ed3k/`.

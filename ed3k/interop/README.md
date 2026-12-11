@@ -108,11 +108,9 @@ docker run --rm --network host -v $PWD:/w ed3k-openssl -mode tls-client -addr 12
   -key /w/peer.seed -expect-pub <go public key> -report /w/openssl.json
 ```
 
-## Status of this code (see the commit messages and the final report)
+## Verified execution
 
-Written without a C compiler, Docker or the OpenSSL 3.5 library on the machine. Not executed:
-`rpkpeer.c` (never compiled; API names checked against the 3.5.0 headers, and its BLAKE3 was
-checked by a Python transcription against the spec vector `cf617f44...`), the container builds,
-`run-case.sh` end to end, the workflow. Done: `cargo check --locked` of the quinn crate passes
-(type check only, with `CC=true AR=true` so aws-lc-sys's build script does not need a compiler;
-nothing was linked or run).
+The [manual run on b077cc4](https://github.com/i234dev/MyMule/actions/runs/48857024083)
+built both independent peers and ran all 15 cases. Thirteen passed their
+assertions and the two extra-signature-algorithm cases recorded observations.
+The run retained only the two report artifacts described above.

@@ -16,8 +16,10 @@ used in the `versions-*.txt` files of the `report-openssl` and
 
 The Dockerfile installs `openssl-dev=~3.5` and `openssl=~3.5` from Alpine 3.23 (a prefix match, so
 the build keeps working when Alpine patches 3.5.x) and refuses to build unless `openssl version`
-says 3.5 or later. When the index was read, Alpine 3.23 `main` offered **OpenSSL 3.5.10-r0**; the
-exact version of a run is in its `versions-openssl.txt`. NOT yet confirmed by a real build.
+says 3.5 or later. The build in the
+[manual run on b077cc4](https://github.com/i234dev/MyMule/actions/runs/48857024083)
+used OpenSSL 3.5.10. The exact version of each run is in its
+`versions-openssl.txt`.
 
 APIs used (all present in the 3.5.0 headers, read from the `openssl-3.5.0` tag):
 `SSL_CTX_set1_server_cert_type`, `SSL_CTX_set1_client_cert_type`,

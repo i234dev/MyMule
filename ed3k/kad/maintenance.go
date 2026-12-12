@@ -1,0 +1,182 @@
+package kad
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	mathrand "math/rand/v2"
+	"net/netip"
+	"time"
+
+	"mymule/ed3k/internal/endpoint"
+	wire "mymule/ed3k/proto"
+	"mymule/ed3k/protocol"
+)
+
+func refreshAfter(now time.Time) time.Time { return now.Add(time.Hour + mathrand.N(time.Hour)) }
+
+func (t *Table) touched(target ID, now time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if i := bucketIndex(t.self, target); i < 128 {
+		t.refresh[i] = refreshAfter(now)
+	}
+}
+
+func (t *Table) report(c Contact, ok bool, now time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	i := t.find(c.ID)
+	if ok {
+		if i >= 0 && t.entries[i].contact == c {
+			e := &t.entries[i]
+			e.failed = time.Time{}
+			e.pending = false
+			e.due = refreshAfter(now)
+		}
+		t.activity(now)
+		return
+	}
+	if t.offline {
+		return
+	}
+	if len(t.failedSites) < 4 {
+		t.failedSites[groups(c.Endpoint.Addr()).site] = true
+	}
+	if t.checkOffline(now) {
+		return
+	}
+	if i < 0 || t.entries[i].contact != c {
+		return
+	}
+	e := &t.entries[i]
+	if e.failed.IsZero() {
+		e.failed = now
+		e.due = now.Add(5 * time.Minute)
+		return
+	}
+	if now.Sub(e.failed) < 5*time.Minute {
+		return
+	}
+	if !t.lastReply.After(e.failed) {
+		t.held = true
+		e.pending = true
+		e.due = now.Add(5 * time.Minute)
+		return
+	}
+	t.remove(i, now)
+}
+
+func (t *Table) dueWork(now time.Time) ([]Contact, []ID) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.lastSweep.IsZero() && now.Sub(t.lastSweep) > 135*time.Second {
+		t.lastReply = now
+		clear(t.failedSites)
+		t.reschedule(now)
+	}
+	t.lastSweep = now
+	t.checkOffline(now)
+	var contacts []Contact
+	var targets []ID
+	for i := range t.entries {
+		e := &t.entries[i]
+		if !now.Before(e.due) && len(contacts) < 3 {
+			contacts = append(contacts, e.contact)
+			e.due = now.Add(5 * time.Minute)
+		}
+		b := e.bucket
+		if t.refresh[b].IsZero() {
+			t.refresh[b] = refreshAfter(now)
+		}
+		if !now.Before(t.refresh[b]) && len(targets) < 1 {
+			target := t.self
+			j := b / 8
+			random := make([]byte, len(target)-j)
+			rand.Read(random)
+			bit := byte(128 >> (b % 8))
+			target[j] ^= bit | (random[0] & (bit - 1))
+			copy(target[j+1:], random[1:])
+			targets = append(targets, target)
+			t.refresh[b] = refreshAfter(now)
+		}
+	}
+	return contacts, targets
+}
+
+// Maintain performs a bounded batch of due probes and bucket refreshes.
+func (n *Node) Maintain(ctx context.Context, v6 bool, connect Connect) {
+	table := n.Table(v6)
+	contacts, targets := table.dueWork(time.Now())
+	for _, c := range contacts {
+		if ctx.Err() != nil {
+			return
+		}
+		n.query(ctx, &wire.KadRequest{Target: n.config.ID[:]}, c, connect)
+	}
+	for _, target := range targets {
+		n.Lookup(ctx, &wire.KadRequest{Target: target[:]}, v6, nil, connect)
+	}
+}
+
+func (t *Table) outcome(ctx context.Context, c Contact, answer *wire.KadAnswer, err error) {
+	var remote *protocol.RemoteError
+	if ctx.Err() == nil && !errors.As(err, &remote) {
+		t.report(c, answer != nil, time.Now())
+	}
+}
+
+// Activity records network liveness, never routing eligibility.
+func (t *Table) Activity(source netip.AddrPort, now time.Time) {
+	if source.Addr().Is6() != t.ipv6 || !endpoint.Allowed(source, t.named) {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.activity(now)
+}
+
+func (t *Table) activity(now time.Time) {
+	if now.Before(t.lastReply) {
+		return
+	}
+	t.checkOffline(now)
+	t.lastReply = now
+	clear(t.failedSites)
+	if t.offline {
+		t.offline = false
+		t.reschedule(now)
+	}
+	if t.held {
+		for i := len(t.entries) - 1; i >= 0; i-- {
+			if t.entries[i].pending {
+				t.remove(i, now)
+			}
+		}
+		t.held = false
+	}
+}
+
+func (t *Table) checkOffline(now time.Time) bool {
+	if !t.offline && len(t.failedSites) >= 4 && now.Sub(t.lastReply) >= 2*time.Minute {
+		t.offline = true
+		t.held = false
+		for i := range t.entries {
+			e := &t.entries[i]
+			if !e.failed.Before(t.lastReply) {
+				e.failed = time.Time{}
+				e.pending = false
+			}
+		}
+	}
+	return t.offline
+}
+
+func (t *Table) reschedule(now time.Time) {
+	for i := range t.entries {
+		t.entries[i].due = now.Add(mathrand.N(5 * time.Minute))
+	}
+	for i := range t.refresh {
+		t.refresh[i] = now.Add(mathrand.N(5 * time.Minute))
+	}
+}

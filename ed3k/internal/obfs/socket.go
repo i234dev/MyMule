@@ -176,6 +176,12 @@ func (s *Socket) receive(source netip.AddrPort, packet []byte, now time.Time) ([
 }
 
 func (s *Socket) complete(source netip.AddrPort, id [identity.ObfIDSize]byte, direction byte, k kind, body []byte, n int, now time.Time) ([]byte, int) {
+	// Network activity is not a contact or identity verification.
+	if listener, ok := s.PacketConn.(interface {
+		Unmasked(netip.AddrPort, time.Time)
+	}); ok {
+		listener.Unmasked(source, now)
+	}
 	switch k {
 	case fragment:
 		return s.incoming.add(fragmentKey{source, id, direction, body[0]}, int(body[1]>>4), int(body[1]&15), body[2:], n, now)

@@ -34,6 +34,9 @@ type State struct {
 }
 
 type family struct {
+	open, miss bool
+	first      netip.Prefix
+	since      time.Time
 	reports    map[netip.Prefix]observation
 	last       State
 	lastReport time.Time
@@ -105,7 +108,13 @@ func (o *Observer) record(peer, observed netip.AddrPort, now time.Time) bool {
 	if now.After(f.lastReport) {
 		f.lastReport = now
 	}
+	oldEndpoint := f.last.Endpoint
 	f.last = f.classify(now)
+	if oldEndpoint != f.last.Endpoint {
+		f.open = false
+		f.miss = false
+		f.first = netip.Prefix{}
+	}
 	return true
 }
 
@@ -117,10 +126,10 @@ func (o *Observer) State(ipv6 bool, now time.Time) State {
 		return State{Open, f.declared, f.declared.Addr()}
 	}
 	if !f.lastReport.IsZero() && now.Sub(f.lastReport) > observationLifetime {
-		return f.last
+		return f.current()
 	}
 	f.last = f.classify(now)
-	return f.last
+	return f.current()
 }
 
 func (f *family) classify(now time.Time) State {
@@ -153,4 +162,49 @@ func lead[T comparable](reports map[T]int) (T, bool) {
 		}
 	}
 	return winner, first >= 3 && first >= 2*second
+}
+
+func (f *family) current() State {
+	s := f.last
+	if f.open {
+		s.Class = Open
+	}
+	return s
+}
+
+// Probe records only completed tests with a prober requested. The caller
+// excludes sources with a recent outbound mapping before reporting success.
+func (o *Observer) Probe(peer netip.AddrPort, received bool, now time.Time) time.Duration {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	f := o.forFamily(peer.Addr().Is6())
+	bits := 24
+	if peer.Addr().Is6() {
+		bits = 48
+	}
+	site := netip.PrefixFrom(peer.Addr(), bits).Masked()
+	if received {
+		f.miss = false
+		if !f.open {
+			if !f.first.IsValid() || now.Sub(f.since) > time.Hour {
+				f.first = site
+				f.since = now
+				return 0
+			}
+			if site == f.first {
+				return 30 * time.Second
+			}
+			f.open = true
+		}
+	} else if f.open {
+		if !f.miss || site == f.first {
+			f.miss = true
+			f.first = site
+			return 5 * time.Minute
+		}
+		f.open = false
+		f.miss = false
+		f.first = netip.Prefix{}
+	}
+	return time.Hour
 }

@@ -13,9 +13,11 @@ import (
 const bucketSize = 10
 
 type tableEntry struct {
-	contact  Contact
-	bucket   int
-	dialedIn bool
+	contact     Contact
+	bucket      int
+	dialedIn    bool
+	due, failed time.Time
+	pending     bool
 }
 
 type retiredHost struct {
@@ -30,12 +32,18 @@ type Table struct {
 	self        ID
 	ipv6, named bool
 	entries     []tableEntry // Insertion order also defines re-bucketing priority.
+	lastReply   time.Time
+	failedSites map[netip.Prefix]bool
+	offline     bool
+	held        bool
+	lastSweep   time.Time
+	refresh     [128]time.Time
 	retired     map[netip.Prefix]retiredHost
 }
 
 // NewTable creates a routing table for one family, initially based on the node ID.
 func NewTable(id ID, ipv6, named bool) *Table {
-	return &Table{id: id, self: id, ipv6: ipv6, named: named, retired: make(map[netip.Prefix]retiredHost)}
+	return &Table{lastReply: time.Now(), failedSites: make(map[netip.Prefix]bool), id: id, self: id, ipv6: ipv6, named: named, retired: make(map[netip.Prefix]retiredHost)}
 }
 
 // SetAddress re-buckets contacts after adopting an address in this family.
@@ -48,6 +56,9 @@ func (t *Table) SetAddress(ep netip.AddrPort) bool {
 	next := RoutingID(t.id, ep.Addr(), t.named)
 	if next == t.self {
 		return true
+	}
+	if t.self != t.id {
+		t.reschedule(time.Now())
 	}
 	t.self = next
 	previous := t.entries
@@ -92,7 +103,7 @@ func (t *Table) ObserveOutbound(session *protocol.Session, dialedIn bool, now ti
 			return false
 		}
 	}
-	entry := tableEntry{contact: Contact{id, ep}, dialedIn: dialedIn}
+	entry := tableEntry{due: refreshAfter(now), contact: Contact{id, ep}, dialedIn: dialedIn}
 	if i < 0 {
 		return t.insert(entry)
 	}

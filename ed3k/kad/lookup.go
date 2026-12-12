@@ -52,6 +52,7 @@ func (n *Node) Lookup(ctx context.Context, request *wire.KadRequest, ipv6 bool, 
 		setSize, minimum = 8, 9
 	}
 	table := n.Table(ipv6)
+	table.touched(target, time.Now())
 	var candidates []*candidate
 	seen := make(map[Contact]bool)
 	add := func(c Contact) {
@@ -172,10 +173,11 @@ func closestAnswers(candidates []*candidate, n, block int, table *Table, kind wi
 	return out
 }
 
-func (n *Node) query(ctx context.Context, r *wire.KadRequest, c Contact, connect Connect) (*wire.KadAnswer, bool, []Contact) {
+func (n *Node) query(ctx context.Context, r *wire.KadRequest, c Contact, connect Connect) (result *wire.KadAnswer, isRouter bool, found []Contact) {
 	attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	session, release, err := connect(attempt, c)
+	defer func() { n.Table(c.Endpoint.Addr().Is6()).outcome(ctx, c, result, err) }()
 	if release != nil {
 		defer release()
 	}
@@ -280,4 +282,28 @@ func (n *Node) checkResults(request *wire.KadRequest, reply *wire.KadAnswer, raw
 	reply.Files = filter(reply.Files, raw.files, wire.Kind_KEYWORD)
 	reply.Notes = filter(reply.Notes, raw.notes, wire.Kind_NOTE)
 	return nil
+}
+
+// QueryIndex queries one explicitly configured index. Its results are
+// validated like a Kad reply and never confer routing eligibility.
+func (n *Node) QueryIndex(ctx context.Context, r *wire.KadRequest, c Contact, connect Connect) (*wire.KadAnswer, error) {
+	if r == nil || connect == nil || validateRequest(r) != nil {
+		return nil, protocol.ErrMalformed
+	}
+	var failure error
+	answer, _, _ := n.query(ctx, r, c, func(ctx context.Context, c Contact) (*protocol.Session, func(), error) {
+		session, release, err := connect(ctx, c)
+		if err == nil && (session == nil || session.PeerHello().Caps&4 == 0) {
+			err = protocol.ErrUnsupported
+		}
+		failure = err
+		return session, release, err
+	})
+	if failure != nil {
+		return nil, failure
+	}
+	if answer == nil || !answer.Responsible {
+		return nil, errors.New("ed3k: index did not answer")
+	}
+	return answer, nil
 }

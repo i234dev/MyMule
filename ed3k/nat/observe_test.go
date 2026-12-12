@@ -29,3 +29,25 @@ func TestObservedEndpointNeedsIndependentSites(t *testing.T) {
 		t.Fatalf("varying ports did not retain the observed address: %+v", state)
 	}
 }
+
+func TestProbeEvidence(t *testing.T) {
+	var o Observer
+	a, b := netip.MustParseAddrPort("8.8.8.1:42"), netip.MustParseAddrPort("1.1.1.1:43")
+	now := time.Now()
+	o.Probe(a, true, now)
+	o.Probe(a, true, now)
+	if o.State(false, now).Class == Open {
+		t.Fatal("one site opened node")
+	}
+	o.Probe(b, true, now)
+	if o.State(false, now).Class != Open {
+		t.Fatal("missing probe evidence")
+	}
+	if o.Probe(a, false, now) != 5*time.Minute {
+		t.Fatal("no retry")
+	}
+	o.Probe(b, false, now.Add(5*time.Minute))
+	if o.State(false, now).Class == Open {
+		t.Fatal("misses ignored")
+	}
+}

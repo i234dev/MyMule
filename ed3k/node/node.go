@@ -24,6 +24,7 @@ import (
 )
 
 type Config struct {
+	Indexes            []kad.Contact
 	NetworkName        string
 	Agent, Nick        string
 	Index              bool
@@ -41,6 +42,7 @@ type pendingDial struct {
 type Node struct {
 	ctx      context.Context
 	cancel   context.CancelFunc
+	socket   *trackedSocket
 	tr       *transport.Transport
 	listener *protocol.Listener
 	config   Config
@@ -57,18 +59,24 @@ type Node struct {
 }
 
 func Start(pc net.PacketConn, key *identity.NodeKey, config Config) (*Node, error) {
-	tr, err := transport.NewTransport(pc, key, transport.Config{NetworkName: config.NetworkName})
+	if pc == nil {
+		return nil, errors.New("ed3k node: nil UDP socket")
+	}
+	config.Indexes = append([]kad.Contact(nil), config.Indexes...)
+	socket := &trackedSocket{PacketConn: pc, sent: make(map[netip.Prefix]time.Time)}
+	tr, err := transport.NewTransport(socket, key, transport.Config{NetworkName: config.NetworkName})
 	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	n := &Node{ctx: ctx, cancel: cancel, tr: tr, config: config,
+	n := &Node{socket: socket, ctx: ctx, cancel: cancel, tr: tr, config: config,
 		id: key.NodeID(),
 		routing: kad.NewNode(kad.Config{ID: key.NodeID(), Named: config.NetworkName != "", Index: config.Index,
 			Address4: config.Address4, Address6: config.Address6}),
 		uploads: transfer.NewUploader(config.UploadSlots, config.NetworkName != ""),
 		live:    make(map[kad.Contact]*protocol.Session), pending: make(map[kad.Contact]*pendingDial),
 	}
+	socket.routing = n.routing
 	if config.Address4.Addr().Is4() {
 		n.observed.DeclareOpen(config.Address4, config.NetworkName != "")
 	}

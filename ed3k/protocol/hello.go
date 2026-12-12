@@ -2,16 +2,14 @@ package protocol
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
-	"net"
-	"net/netip"
 	"time"
 	"unicode/utf8"
 
 	"google.golang.org/protobuf/proto"
 
+	"mymule/ed3k/internal/endpoint"
 	wire "mymule/ed3k/proto"
 	"mymule/ed3k/transport"
 )
@@ -20,6 +18,12 @@ const (
 	helloTimeout = 30 * time.Second
 	knownCaps    = (1<<25 - 1) &^ (1<<5 | 1<<7 | 1<<8)
 )
+
+// ValidateHello checks a local Hello template without opening a connection.
+func ValidateHello(hello *wire.Hello) error {
+	_, err := prepareHello(hello)
+	return err
+}
 
 // prepareHello owns a copy of the user's configuration and clears fields
 // supplied by this binding or reserved in version 1.
@@ -60,21 +64,16 @@ func validEndpoint(body []byte, size int) bool {
 	if size != 0 && len(body) != size || len(body) != 6 && len(body) != 18 {
 		return false
 	}
-	addr, _ := netip.AddrFromSlice(body[:len(body)-2])
-	return !addr.Is4In6() && !(addr.Is6() && addr.IsLinkLocalUnicast()) &&
-		binary.BigEndian.Uint16(body[len(body)-2:]) != 0
+	_, err := endpoint.Parse(body)
+	return err == nil
 }
 
 func observedEndpoint(conn *transport.Conn) ([]byte, error) {
-	remote, ok := conn.RemoteAddr().(*net.UDPAddr)
-	if !ok {
-		return nil, errors.New("ed3k: expected a UDP peer address")
+	ep, err := endpoint.UDP(conn.RemoteAddr())
+	if err != nil {
+		return nil, err
 	}
-	addr, ok := netip.AddrFromSlice(remote.IP)
-	if !ok || remote.Port <= 0 || remote.Port > 65535 {
-		return nil, errors.New("ed3k: invalid UDP peer address")
-	}
-	return binary.BigEndian.AppendUint16(addr.Unmap().AsSlice(), uint16(remote.Port)), nil
+	return endpoint.Append(nil, ep), nil
 }
 
 func readHello(frame Frame, observed []byte) (*wire.Hello, error) {
@@ -173,5 +172,5 @@ func exchangeHello(ctx context.Context, conn *transport.Conn, template *wire.Hel
 	// The peer's Hello is already available. Finish the stream independently
 	// of the others, using the existing deadline if its FIN is still in flight.
 	go finishRead(stream)
-	return &Session{conn: conn, peer: peer}, nil
+	return &Session{conn: conn, peer: peer, initiated: initiator}, nil
 }

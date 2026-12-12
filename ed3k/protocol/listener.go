@@ -23,17 +23,32 @@ func Listen(t *transport.Transport, hello *wire.Hello) (*Listener, error) {
 	if err != nil {
 		return nil, err
 	}
+	return listen(t, func(net.Addr) (*wire.Hello, error) { return local, nil })
+}
+
+// ListenWithHello chooses the local Hello for each authenticated remote
+// address. The callback may run concurrently.
+func ListenWithHello(t *transport.Transport, hello func(net.Addr) *wire.Hello) (*Listener, error) {
+	if hello == nil {
+		return Listen(t, nil)
+	}
+	return listen(t, func(addr net.Addr) (*wire.Hello, error) {
+		return prepareHello(hello(addr))
+	})
+}
+
+func listen(t *transport.Transport, hello func(net.Addr) (*wire.Hello, error)) (*Listener, error) {
 	raw, err := t.Listen()
 	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancelCause(context.Background())
 	l := &Listener{raw: raw, ctx: ctx, cancel: cancel, ready: make(chan *Session)}
-	go l.accept(local)
+	go l.accept(hello)
 	return l, nil
 }
 
-func (l *Listener) accept(local *wire.Hello) {
+func (l *Listener) accept(hello func(net.Addr) (*wire.Hello, error)) {
 	for {
 		conn, err := l.raw.Accept(l.ctx)
 		if err != nil {
@@ -41,6 +56,11 @@ func (l *Listener) accept(local *wire.Hello) {
 			return
 		}
 		go func() {
+			local, err := hello(conn.RemoteAddr())
+			if err != nil {
+				_ = conn.Close(transport.CodeClosed, "")
+				return
+			}
 			session, err := exchangeHello(l.ctx, conn, local, false)
 			if err != nil {
 				return

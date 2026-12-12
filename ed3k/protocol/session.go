@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"io"
@@ -19,8 +20,9 @@ import (
 // Session is an authenticated ed3k connection after both sides exchanged
 // their Hello. Its request and accept operations may run concurrently.
 type Session struct {
-	conn *transport.Conn
-	peer *wire.Hello
+	conn      *transport.Conn
+	peer      *wire.Hello
+	initiated bool
 
 	mu        sync.Mutex
 	malformed [8]time.Time
@@ -44,14 +46,23 @@ func Dial(ctx context.Context, t *transport.Transport, addr *net.UDPAddr, expect
 // in the connection's family uses the observed peer IP and its advertised port.
 func (s *Session) PeerHello() *wire.Hello { return proto.CloneOf(s.peer) }
 
+// Initiated reports whether this node opened the authenticated session.
+func (s *Session) Initiated() bool { return s.initiated }
+
 // PeerNodeID returns the identity proven by the transport handshake.
 func (s *Session) PeerNodeID() [identity.NodeIDSize]byte { return s.conn.PeerNodeID() }
+
+// PeerKey returns the Ed25519 key authenticated by the transport.
+func (s *Session) PeerKey() ed25519.PublicKey { return s.conn.PeerKey() }
 
 // RemoteAddr returns the peer's transport address.
 func (s *Session) RemoteAddr() net.Addr { return s.conn.RemoteAddr() }
 
 // Context is done when the underlying connection closes.
 func (s *Session) Context() context.Context { return s.conn.Context() }
+
+// Ping sends a QUIC packet for a session that must remain alive.
+func (s *Session) Ping() { s.conn.Ping() }
 
 // Close ends the connection with CLOSED.
 func (s *Session) Close() error { return s.conn.Close(transport.CodeClosed, "") }
@@ -92,6 +103,11 @@ func decodeRemoteError(frame Frame) error {
 // answer. An Error answer is returned as *RemoteError. Set allowCompression
 // to false if the message carries secrets alongside third-party content.
 func (s *Session) Request(ctx context.Context, request, answer proto.Message, allowCompression bool) error {
+	return s.RequestChecked(ctx, request, answer, allowCompression, nil)
+}
+
+// RequestChecked passes the original answer bytes to check before accepting it.
+func (s *Session) RequestChecked(ctx context.Context, request, answer proto.Message, allowCompression bool, check func([]byte) error) error {
 	if !requestAnswerType(TypeOf(request)) || !requestAnswerType(TypeOf(answer)) {
 		return ErrUnsupported
 	}
@@ -118,7 +134,7 @@ func (s *Session) Request(ctx context.Context, request, answer proto.Message, al
 		case TypeHello:
 			err = ErrMalformed
 		default:
-			err = frame.Decode(answer)
+			err = frame.DecodeChecked(answer, check)
 		}
 	}
 	if err != nil {
@@ -140,13 +156,64 @@ const requestTimeout = 30 * time.Second
 // ServeOne accepts and handles one request/answer exchange. It discards bytes
 // following the request. Handlers should observe ctx during their work.
 func (s *Session) ServeOne(ctx context.Context, handler Handler) error {
+	return s.ServeExchange(ctx, handler, nil)
+}
+
+// FileHandler continues an exchange that opened with a FileRequest.
+type FileHandler func(context.Context, *transport.Stream, Frame) error
+
+// ServeExchange dispatches long-lived file streams and ordinary requests.
+func (s *Session) ServeExchange(ctx context.Context, handler Handler, files FileHandler) error {
 	stream, err := s.conn.AcceptStream(ctx)
 	if err != nil {
 		return err
 	}
+	return s.serveStream(ctx, stream, handler, files)
+}
+
+// Serve dispatches peer-initiated exchanges concurrently for the lifetime of
+// the session, up to the transport's bidirectional stream limit.
+func (s *Session) Serve(ctx context.Context, handler Handler, files FileHandler) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	pending := make(chan struct{}, 64)
+	for {
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case pending <- struct{}{}:
+		}
+		stream, err := s.conn.AcceptStream(ctx)
+		if err != nil {
+			return err
+		}
+		go func() {
+			defer func() { <-pending }()
+			_ = s.serveStream(ctx, stream, handler, files)
+		}()
+	}
+}
+
+func (s *Session) serveStream(ctx context.Context, stream *transport.Stream, handler Handler, files FileHandler) error {
 	stop := setStreamDeadline(ctx, stream, stream.OpenedAt().Add(requestTimeout))
 	defer stop()
 	frame, err := ReadFrame(stream)
+	if err == nil && frame.Type == TypeFileRequest && files != nil {
+		deadline, _ := ctx.Deadline()
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		_ = stream.SetReadDeadline(deadline)
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		err := files(ctx, stream, frame)
+		if err != nil {
+			s.recordReadError(err)
+			reset(stream)
+		}
+		return err
+	}
 	if err == nil && frame.Type == TypeError {
 		err := decodeRemoteError(frame)
 		reset(stream)
@@ -196,6 +263,22 @@ func (s *Session) ServeOne(ctx context.Context, handler Handler) error {
 	}
 	finishRead(stream)
 	return nil
+}
+
+// OpenFile starts a file exchange after Hello and leaves both halves open.
+// The caller owns the returned stream.
+func (s *Session) OpenFile(ctx context.Context, request *wire.FileRequest) (*transport.Stream, error) {
+	stream, err := s.conn.OpenStream(ctx)
+	if err != nil {
+		return nil, err
+	}
+	stop := setStreamDeadline(ctx, stream, time.Time{})
+	defer stop()
+	if err := WriteFrame(stream, request, true); err != nil {
+		reset(stream)
+		return nil, err
+	}
+	return stream, nil
 }
 
 // Stream-specific messages followed by raw data use their own layouts.

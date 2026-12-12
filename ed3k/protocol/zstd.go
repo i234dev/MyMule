@@ -42,12 +42,30 @@ func compressBody(body []byte) ([]byte, error) {
 }
 
 func decompressBody(body []byte) ([]byte, error) {
+	return decompressBounded(body, MaxBodySize)
+}
+
+// DecodeBlock decodes a single magicless compressed file block of the given
+// plain length. File blocks never carry a dictionary.
+func DecodeBlock(body []byte, plain int) ([]byte, error) {
+	const maxBlock = 256 << 10
+	if plain < 1 || plain > maxBlock || len(body) > maxBlock {
+		return nil, ErrMalformed
+	}
+	raw, err := decompressBounded(body, plain)
+	if err != nil || len(raw) != plain {
+		return nil, ErrMalformed
+	}
+	return raw, nil
+}
+
+func decompressBounded(body []byte, limit int) ([]byte, error) {
 	if len(body) > MaxBodySize {
 		return nil, ErrMalformed
 	}
 	encoded := append([]byte(zstdMagic), body...)
 	var h zstd.Header
-	if err := h.Decode(encoded); err != nil || h.WindowSize > MaxBodySize || h.FrameContentSize > MaxBodySize {
+	if err := h.Decode(encoded); err != nil || h.WindowSize > MaxBodySize || h.FrameContentSize > uint64(limit) {
 		return nil, ErrMalformed
 	}
 	if !oneZstdFrame(encoded[h.HeaderSize:], h.HasCheckSum) {
@@ -71,11 +89,11 @@ func decompressBody(body []byte) ([]byte, error) {
 	if err := dec.Reset(bytes.NewReader(encoded)); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrMalformed, err)
 	}
-	out, err := io.ReadAll(io.LimitReader(dec, MaxBodySize+1))
+	out, err := io.ReadAll(io.LimitReader(dec, int64(limit)+1))
 	if err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("%w: %v", ErrMalformed, err)
 	}
-	if len(out) > MaxBodySize || h.HasFCS && uint64(len(out)) != h.FrameContentSize {
+	if len(out) > limit || h.HasFCS && uint64(len(out)) != h.FrameContentSize {
 		return nil, ErrMalformed
 	}
 	return out, nil

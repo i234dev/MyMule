@@ -3,6 +3,7 @@ package obfs
 import (
 	"container/list"
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"io"
 	mathrand "math/rand/v2"
@@ -42,6 +43,13 @@ type Socket struct {
 	activeCredit  list.List
 	ids           map[datagramID]*list.Element
 	idExpiry      list.List
+	probes        chan Probe
+}
+
+// Probe is a decoded reachability datagram, not an authenticated peer.
+type Probe struct {
+	Source netip.AddrPort
+	Nonce  uint64
 }
 
 type addressCredit struct {
@@ -72,6 +80,7 @@ func Wrap(pc net.PacketConn, node [identity.NodeIDSize]byte, name string) (*Sock
 		outbound: make(map[netip.AddrPort]map[[identity.ObfIDSize]byte]int),
 		credit:   make(map[netip.AddrPort]*list.Element),
 		ids:      make(map[datagramID]*list.Element),
+		probes:   make(chan Probe, 32),
 	}, nil
 }
 
@@ -111,8 +120,7 @@ func (s *Socket) Register(addr *net.UDPAddr, peer [identity.NodeIDSize]byte) fun
 }
 
 // ReadFrom drops unrecognized traffic and incomplete handshake fragments.
-// PROBE is consumed here. The discovery and hole-punching layer will use it
-// without writing a response to the socket.
+// PROBE is dispatched separately and does not enter QUIC.
 func (s *Socket) ReadFrom(dst []byte) (int, net.Addr, error) {
 	for {
 		n, addr, err := s.PacketConn.ReadFrom(s.readBuffer[:])
@@ -172,10 +180,33 @@ func (s *Socket) complete(source netip.AddrPort, id [identity.ObfIDSize]byte, di
 	case fragment:
 		return s.incoming.add(fragmentKey{source, id, direction, body[0]}, int(body[1]>>4), int(body[1]&15), body[2:], n, now)
 	case probe:
+		select {
+		case s.probes <- Probe{Source: source, Nonce: binary.BigEndian.Uint64(body)}:
+		default:
+		}
 		return nil, 0
 	default:
 		return body, n
 	}
+}
+
+func (s *Socket) Probes() <-chan Probe { return s.probes }
+
+// SendProbe sends one PROBE keyed to its recipient. The caller applies
+// reachability and NAT traversal authorization and rate limits.
+func (s *Socket) SendProbe(to netip.AddrPort, peer [identity.NodeIDSize]byte, nonce uint64) error {
+	if !to.IsValid() || to.Port() == 0 {
+		return errors.New("ed3k: invalid PROBE destination")
+	}
+	var body [8]byte
+	binary.BigEndian.PutUint64(body[:], nonce)
+	w := sender{socket: s, id: identity.ObfID(peer), direction: toAcceptor}
+	packet := w.packet(probe, body[:])
+	n, err := s.PacketConn.WriteTo(packet, net.UDPAddrFromAddrPort(to))
+	if err == nil && n != len(packet) {
+		return io.ErrShortWrite
+	}
+	return err
 }
 
 func (s *Socket) addCredit(addr netip.AddrPort, n int, now time.Time) {

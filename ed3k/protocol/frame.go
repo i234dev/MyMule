@@ -88,6 +88,13 @@ func readVarint(r io.Reader) (value uint64, err error) {
 
 // Decode verifies the frame body and decodes it as the supplied message type.
 func (f Frame) Decode(m proto.Message) error {
+	return f.DecodeChecked(m, nil)
+}
+
+// DecodeChecked also lets a caller inspect the original, decompressed protobuf
+// bytes for rules that depend on the wire encoding. The callback must treat
+// the bytes as read-only.
+func (f Frame) DecodeChecked(m proto.Message, check func([]byte) error) error {
 	if t := TypeOf(m); t == 0 || f.Type != t {
 		return fmt.Errorf("%w: frame type %d", ErrUnsupported, f.Type)
 	}
@@ -108,6 +115,9 @@ func (f Frame) Decode(m proto.Message) error {
 		if err := checkCommonUint32(f.Type, body); err != nil {
 			return err
 		}
+	}
+	if check != nil {
+		return check(body)
 	}
 	return nil
 }

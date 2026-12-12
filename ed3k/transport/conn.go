@@ -56,6 +56,9 @@ func (c *Conn) HandshakeTime() time.Time { return c.handshakeAt }
 // Call the returned function once the peer's Hello has been verified.
 func (c *Conn) ExpectHello() func() { return c.qc.CloseOnIdleTimeout(CodeProtocol) }
 
+// Ping sends a transport liveness probe, for example to keep a reserved relay.
+func (c *Conn) Ping() { c.qc.Ping() }
+
 // OpenStream opens an exchange, waiting while the peer's limit of open
 // exchanges is reached.
 func (c *Conn) OpenStream(ctx context.Context) (*Stream, error) {

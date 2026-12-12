@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -86,6 +87,26 @@ func (t *Transport) Close() error {
 
 // LocalAddr is the address of the socket.
 func (t *Transport) LocalAddr() net.Addr { return t.qt.Conn.LocalAddr() }
+
+// Probe is a reachability datagram. Match its nonce to a pending operation
+// before using its source address.
+type Probe = obfs.Probe
+
+// Probes receives reachability datagrams from the ed3k UDP binding.
+func (t *Transport) Probes() <-chan Probe {
+	if t.udp == nil {
+		return nil
+	}
+	return t.udp.Probes()
+}
+
+// SendProbe sends one reachability datagram for an authorized NAT operation.
+func (t *Transport) SendProbe(to netip.AddrPort, peer [identity.NodeIDSize]byte, nonce uint64) error {
+	if t.udp == nil {
+		return errors.New("ed3k transport: reachability requires the UDP binding")
+	}
+	return t.udp.SendProbe(to, peer, nonce)
+}
 
 // attempt tracks one incoming connection between its first Initial and
 // Accept, for Config.OnRejected.

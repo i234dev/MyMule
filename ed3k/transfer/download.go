@@ -29,6 +29,10 @@ func (*Queued) Error() string { return "ed3k transfer: uploader has queued this 
 // Download writes only verified data to dst. The caller supplies the expected
 // root and size. An error may leave a prefix of verified blocks in dst.
 func Download(ctx context.Context, session *protocol.Session, root filehash.Digest, size uint64, dst io.Writer) error {
+	return download(ctx, session, root, size, dst, nil)
+}
+
+func download(ctx context.Context, session *protocol.Session, root filehash.Digest, size uint64, dst io.Writer, job *assembly) error {
 	stream, err := session.OpenFile(ctx, &wire.FileRequest{Root: root[:]})
 	if err != nil {
 		return err
@@ -40,6 +44,7 @@ func Download(ctx context.Context, session *protocol.Session, root filehash.Dige
 			stream.CancelWrite(0)
 		}
 	}()
+	_ = stream.SetDeadline(time.Now().Add(time.Minute))
 	stop := context.AfterFunc(ctx, func() { _ = stream.SetDeadline(time.Now()) })
 	defer stop()
 	status := new(wire.FileStatus)
@@ -51,6 +56,33 @@ func Download(ctx context.Context, session *protocol.Session, root filehash.Dige
 	}
 	if status.Rank == nil || status.Have == nil || status.Recheck == nil {
 		return ErrBlockLayout
+	}
+	for *status.Rank != 0 && *status.Recheck == 0 {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		_ = stream.SetDeadline(time.Now().Add(31 * time.Minute))
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		update := new(wire.FileStatus)
+		if err := readMessage(stream, update); err != nil {
+			return err
+		}
+		if update.Ping {
+			if err := protocol.WriteFrame(stream, &wire.FileRequest{}, false); err != nil {
+				return err
+			}
+		}
+		if update.Have != nil {
+			status.Have = update.Have
+		}
+		if update.Recheck != nil {
+			status.Recheck = update.Recheck
+		}
+		if update.Rank != nil {
+			status.Rank = update.Rank
+		}
 	}
 	if *status.Rank != 0 {
 		recheck := *status.Recheck
@@ -70,7 +102,7 @@ func Download(ctx context.Context, session *protocol.Session, root filehash.Dige
 		if err := filehash.VerifySmall(root, size, nil); err != nil {
 			return err
 		}
-	} else if err := downloadBlocks(stream, root, size, status.Have, dst); err != nil {
+	} else if err := downloadBlocks(ctx, stream, root, size, status.Have, dst, job); err != nil {
 		var bad *badBlock
 		if errors.As(err, &bad) {
 			if writeErr := protocol.WriteFrame(stream, &wire.BadBlock{Offset: bad.offset}, false); writeErr == nil {
@@ -109,10 +141,17 @@ type badBlock struct {
 func (b *badBlock) Error() string { return b.cause.Error() }
 func (b *badBlock) Unwrap() error { return b.cause }
 
-func downloadBlocks(stream *transport.Stream, root filehash.Digest, size uint64, bitmap []byte, dst io.Writer) error {
+func downloadBlocks(ctx context.Context, stream *transport.Stream, root filehash.Digest, size uint64, bitmap []byte, dst io.Writer, job *assembly) error {
 	total := 1 + (size-1)/filehash.BlockSize
 	var verified *filehash.VerifiedRange
 	for pos := uint64(0); pos < total; pos++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		_ = stream.SetDeadline(time.Now().Add(time.Minute))
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if total > 1 && pos%filehash.MaxHashCount == 0 {
 			count := uint32(min(total-pos, filehash.MaxHashCount))
 			if err := protocol.WriteFrame(stream, &wire.HashRequest{First: pos, Count: count}, false); err != nil {
@@ -129,53 +168,101 @@ func downloadBlocks(stream *transport.Stream, root filehash.Digest, size uint64,
 			}
 		}
 		offset := pos * filehash.BlockSize
-		piece := offset / filehash.PieceSize
-		if piece/8 < uint64(len(bitmap)) && bitmap[piece/8]&(1<<(piece%8)) == 0 {
-			return ErrBlockLayout
-		}
-		length := uint32(min(size-offset, filehash.BlockSize))
-		if err := protocol.WriteFrame(stream, &wire.BlockRequest{Offset: []uint64{offset}, Length: []uint32{length}}, false); err != nil {
-			return err
-		}
-		msg := new(wire.Block)
-		if err := readMessage(stream, msg); err != nil {
-			return err
-		}
-		if msg.Offset != offset || msg.Size == 0 || msg.Size > filehash.BlockSize ||
-			(msg.Plain == 0 && msg.Size != length || msg.Plain != 0 && msg.Plain != length) {
-			return ErrBlockLayout
-		}
-		block := make([]byte, msg.Size)
-		if _, err := io.ReadFull(stream, block); err != nil {
-			return err
-		}
-		if msg.Plain != 0 {
-			var err error
-			block, err = protocol.DecodeBlock(block, int(msg.Plain))
-			if err != nil {
-				return ErrBlockLayout
+		if !hasPiece(bitmap, offset) {
+			if job != nil {
+				continue
 			}
+			return ErrBlockLayout
 		}
-		var verifyErr error
-		if verified == nil {
-			verifyErr = filehash.VerifySmall(root, size, block)
-		} else {
-			verifyErr = verified.VerifyBlock(pos, block)
+		if job != nil && !job.claim(pos) {
+			continue
 		}
-		if verifyErr != nil {
-			return &badBlock{offset, verifyErr}
+		err := readBlock(stream, root, size, pos, verified, dst, job)
+		if job != nil {
+			job.finish(pos, err == nil)
 		}
-		if err := writeBlock(dst, block); err != nil {
+		if err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+func hasPiece(bitmap []byte, offset uint64) bool {
+	piece := offset / filehash.PieceSize
+	return piece/8 >= uint64(len(bitmap)) || bitmap[piece/8]&(1<<(piece%8)) != 0
+}
+
+func readBlock(stream *transport.Stream, root filehash.Digest, size, pos uint64, verified *filehash.VerifiedRange, dst io.Writer, job *assembly) error {
+	offset := pos * filehash.BlockSize
+	verify := func(data []byte) error {
+		if verified == nil {
+			return filehash.VerifySmall(root, size, data)
+		}
+		return verified.VerifyBlock(pos, data)
+	}
+	length := uint32(min(size-offset, filehash.BlockSize))
+	if job != nil {
+		buf := make([]byte, length)
+		if n, _ := job.dst.ReadAt(buf, int64(offset)); n == len(buf) && verify(buf) == nil {
+			return nil
+		}
+		if job.legacy != nil {
+			if n, _ := job.legacy.ReadAt(buf, int64(offset)); n == len(buf) && verify(buf) == nil {
+				return job.write(buf, offset)
+			}
+		}
+	}
+	if err := protocol.WriteFrame(stream, &wire.BlockRequest{Offset: []uint64{offset}, Length: []uint32{length}}, false); err != nil {
+		return err
+	}
+	msg := new(wire.Block)
+	if err := readMessage(stream, msg); err != nil {
+		return err
+	}
+	if msg.Offset != offset || msg.Size == 0 || msg.Size > filehash.BlockSize ||
+		(msg.Plain == 0 && msg.Size != length || msg.Plain != 0 && msg.Plain != length) {
+		return ErrBlockLayout
+	}
+	block := make([]byte, msg.Size)
+	if _, err := io.ReadFull(stream, block); err != nil {
+		return err
+	}
+	if msg.Plain != 0 {
+		var err error
+		block, err = protocol.DecodeBlock(block, int(msg.Plain))
+		if err != nil {
+			return ErrBlockLayout
+		}
+	}
+	if err := verify(block); err != nil {
+		return &badBlock{offset, err}
+	}
+	if job != nil {
+		return job.write(block, offset)
+	}
+	return writeBlock(dst, block)
+}
+
 func readMessage(stream io.Reader, want proto.Message) error {
 	frame, err := protocol.ReadFrame(stream)
 	if err != nil {
 		return err
+	}
+	if frame.Type == protocol.TypeFileStatus {
+		if _, ok := want.(*wire.FileStatus); !ok {
+			status := new(wire.FileStatus)
+			if err := frame.Decode(status); err != nil {
+				return err
+			}
+			if status.GetRank() > 0 && status.GetRecheck() > 0 {
+				return &Queued{Rank: status.GetRank(), Recheck: time.Duration(min(max(status.GetRecheck(), 1800), 14400)) * time.Second}
+			}
+			if status.Have != nil {
+				return ErrIncomplete
+			}
+			return ErrBlockLayout
+		}
 	}
 	if frame.Type != protocol.TypeError {
 		return frame.Decode(want)

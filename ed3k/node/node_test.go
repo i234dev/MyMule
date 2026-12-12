@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"net"
+	"os"
 	"testing"
 	"time"
 
@@ -100,5 +101,84 @@ func TestBootstrapKeepsOnlyAuthenticatedSeed(t *testing.T) {
 	results, err := client.Bootstrap(ctx, []kad.Contact{self, seed, seed})
 	if err != nil || len(results[0].Seeds) != 1 || results[0].Seeds[0] != seed || len(results[1].Seeds) != 0 {
 		t.Fatalf("bootstrap v4 %+v v6 %+v: %v", results[0], results[1], err)
+	}
+}
+
+func TestResumeMixedSources(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	client, _ := testNode(t, false)
+	a, first := testNode(t, false)
+	b, second := testNode(t, false)
+	data := bytes.Repeat([]byte("abcd"), filehash.PieceSize/4+100)
+	full, err := transfer.IndexFile(bytes.NewReader(data), int64(len(data)), "file")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The first two blocks can only be obtained from the staging file
+	// and the legacy reader. Their network copies are deliberately corrupt.
+	remote := bytes.Clone(data)
+	clear(remote[:2*filehash.BlockSize])
+	part, err := full.Partial(bytes.NewReader(remote), []byte{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Share(part)
+	part, err = full.Partial(bytes.NewReader(remote), []byte{2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Share(part)
+	dst, err := os.CreateTemp(t.TempDir(), "resume")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	if _, err = dst.Write(data[:filehash.BlockSize]); err != nil {
+		t.Fatal(err)
+	}
+	legacy := bytes.Clone(data[:3*filehash.BlockSize])
+	clear(legacy[2*filehash.BlockSize:])
+	if err := client.Resume(ctx, []kad.Contact{first, second}, full.Root(), full.Size(), dst, bytes.NewReader(legacy)); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, len(data))
+	if _, err := dst.ReadAt(got, 0); err != nil || !bytes.Equal(got, data) {
+		t.Fatal("wrong file", err)
+	}
+}
+
+func TestSourceDiscoveryByIndex(t *testing.T) {
+	_, index := testNode(t, true)
+	client, _ := testNode(t, false)
+	sender, source := testNode(t, false)
+	sender.config.Indexes = []kad.Contact{index}
+	client.config.Indexes = []kad.Contact{index}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	data := []byte("file from index")
+	file, err := transfer.IndexFile(bytes.NewReader(data), int64(len(data)), "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender.Share(file)
+	if err = sender.Announce(ctx, file.Root()); err != nil {
+		t.Fatal(err)
+	}
+	contacts, err := client.Sources(ctx, file.Root())
+	if err != nil || len(contacts) != 1 || contacts[0] != source {
+		t.Fatal(contacts, err)
+	}
+	dst, err := os.CreateTemp(t.TempDir(), "file")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	if err = client.Resume(ctx, nil, file.Root(), file.Size(), dst, nil); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, len(data))
+	if _, err = dst.ReadAt(got, 0); err != nil || !bytes.Equal(got, data) {
+		t.Fatal(err)
 	}
 }

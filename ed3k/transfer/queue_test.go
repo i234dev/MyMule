@@ -1,0 +1,99 @@
+package transfer
+
+import (
+	"bytes"
+	"context"
+	"net"
+	"net/netip"
+	"testing"
+	"time"
+
+	wire "mymule/ed3k/proto"
+	"mymule/ed3k/protocol"
+)
+
+func TestQueueRotationAndIdentity(t *testing.T) {
+	u := NewUploader(1, false)
+	file, err := IndexFile(bytes.NewReader([]byte("x")), 1, "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.Share(file)
+	a := uploadID{root: file.Root()}
+	b := a
+	b.peer[0] = 1
+	host := netip.MustParseAddr("8.8.8.8")
+	now := time.Now()
+	if _, rank, code := u.assign(a, host, now); rank != 0 || code != 0 {
+		t.Fatal(rank, code)
+	}
+	if _, rank, code := u.assign(b, host, now); rank != 1 || code != 0 {
+		t.Fatal(rank, code)
+	}
+	if u.turnOver(time.Second, 17<<20) || u.turnOver(time.Minute, 15<<20) || !u.turnOver(time.Minute, 16<<20) || !u.turnOver(time.Hour, 0) {
+		t.Fatal("turn boundaries")
+	}
+	delete(u.active, a.peer)
+	if _, _, code := u.assign(b, netip.MustParseAddr("1.1.1.1"), now); code != wire.Error_BUSY {
+		t.Fatal("address switched without validating queue limits")
+	}
+	if _, rank, code := u.assign(b, host, now.Add(30*time.Minute)); rank != 0 || code != 0 || len(u.waiting) != 0 {
+		t.Fatal(rank, code)
+	}
+}
+
+func TestConnectedWaiterReceivesReleasedSlot(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	server, key := transferTransport(t)
+	client, _ := transferTransport(t)
+	listener, err := protocol.Listen(server, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	dialed, err := protocol.Dial(ctx, client, listener.Addr().(*net.UDPAddr), key.NodeID(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	incoming, err := listener.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err := IndexFile(bytes.NewReader([]byte("next")), 4, "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := NewUploader(1, false)
+	u.Share(file)
+	id := uploadID{root: file.Root()}
+	u.active[id.peer] = true
+	served := make(chan error, 1)
+	go func() { served <- incoming.ServeExchange(ctx, nil, u.Handler(incoming)) }()
+	stream, err := dialed.OpenFile(ctx, &wire.FileRequest{Root: id.root[:]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline, _ := ctx.Deadline()
+	stream.SetDeadline(deadline)
+	status := new(wire.FileStatus)
+	if err = readMessage(stream, status); err != nil || status.GetRank() != 1 || status.GetRecheck() != 0 {
+		t.Fatal(status, err)
+	}
+	u.release(id)
+	if err = readMessage(stream, status); err != nil || status.Rank == nil || status.GetRank() != 0 {
+		t.Fatal(status, err)
+	}
+	if err = protocol.WriteFrame(stream, &wire.FileRequest{Done: true}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err = stream.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = readEnd(stream); err != nil {
+		t.Fatal(err)
+	}
+	if err = <-served; err != nil {
+		t.Fatal(err)
+	}
+}

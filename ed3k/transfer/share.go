@@ -17,6 +17,7 @@ const ed2kPartSize = 9728000
 // SharedFile binds the contents of a local reader to its computed file identity.
 type SharedFile struct {
 	reader io.ReaderAt
+	have   []byte
 	tree   *filehash.Tree
 	name   string
 	alias  [16]byte

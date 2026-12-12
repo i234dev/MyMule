@@ -32,12 +32,27 @@ de binarios con ed3k.
 El estado sigue siendo parcial. Quedan por completar el mantenimiento y la
 persistencia de Kad, los tipos obligatorios de registro que faltan para
 anunciarse como router, la obtención y renovación automática de listas de
-bootstrap, y la validación del punching
-entre NAT reales. En transferencias faltan las fuentes parciales, los turnos
+bootstrap, la clasificación automática a partir de `ReachTest` y la
+validación del punching entre NAT reales. En transferencias faltan las fuentes
+parciales, los turnos
 de cola completos, la recuperación y la descarga de varias fuentes.
 La integración con MyMule, su web y API y la descarga híbrida corresponden
 a la siguiente entrega. La auditoría independiente sigue después de esos
 cambios.
+
+La verificación local pasó con `go vet ./...`, `go test -count=1 ./...`,
+`go mod verify`, la comprobación del generador y el aislamiento de MyMule.
+Se comprobaron los vectores de routing, registros firmados, listas de nodos y
+árboles BLAKE3. La prueba de relay y transferencia directa también se repitió
+en loopback IPv6. Los workflows agrupan la interoperabilidad de QUIC/RPK
+y la vigilancia de dependencias del commit `5c8a1af`.
+[Interoperabilidad](https://github.com/i234dev/MyMule/actions/runs/48907157555) ·
+[Vigilancia upstream](https://github.com/i234dev/MyMule/actions/runs/48907157830).
+El CI manual de `4138078` pasó en Linux, Windows y macOS, junto con
+el detector de carreras, el aislamiento, el generador y el fuzzing de 5 s
+por objetivo. Las ejecuciones de interoperabilidad archivaron informes de
+texto.
+[CI del código entregado](https://github.com/i234dev/MyMule/actions/runs/48907381093).
 
 ## Fase 3. Mensajes y sesiones
 

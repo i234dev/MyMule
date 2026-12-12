@@ -8,7 +8,16 @@ Actualizado el 12/12/2026. La rama de trabajo y verificación es `ed3k`.
 
 ---
 
-## Continuación de las fases 4 a 7
+## Estado de las fases 4 a 7 tras las pruebas privadas
+
+El informe [Revisión privada](REVISION-PRIVADA.md) recoge los casos reproducibles
+y las limitaciones vigentes. Se han añadido mantenimiento y caché de contactos,
+bootstrap HTTPS firmado, clasificación con sondas, búsqueda por índice, descargas
+multifuente reanudables y una web y API de prueba. La integración usa rangos de
+la API de MyMule. El punto de entrada separado requiere la etiqueta de compilación
+`ed3k_review` y una red con nombre. No hay autorización para distribuir binarios.
+
+## Historial de la primera entrega de las fases 4 a 7
 
 El dueño autorizó la implementación de todas las fases restantes y dejó la
 revisión independiente para después. Sigue vigente el embargo de publicación

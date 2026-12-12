@@ -1,0 +1,283 @@
+package kad
+
+import (
+	"context"
+	"crypto/ed25519"
+	"errors"
+	"slices"
+	"time"
+
+	"google.golang.org/protobuf/proto"
+
+	"mymule/ed3k/internal/endpoint"
+	wire "mymule/ed3k/proto"
+	"mymule/ed3k/protocol"
+)
+
+// Connect authenticates a candidate at its endpoint. The caller provides
+// connection reuse and returns a release function for the borrowed session.
+type Connect func(context.Context, Contact) (*protocol.Session, func(), error)
+
+type Result struct {
+	Contact Contact
+	Answer  *wire.KadAnswer
+}
+
+type candidate struct {
+	contact  Contact
+	position ID
+	asked    bool
+	result   *wire.KadAnswer
+	router   bool
+}
+
+// Lookup walks one family using table contacts and supplied bootstrap peers.
+func (n *Node) Lookup(ctx context.Context, request *wire.KadRequest, ipv6 bool, seeds []Contact, connect Connect) ([]Result, error) {
+	if request == nil || connect == nil {
+		return nil, protocol.ErrMalformed
+	}
+	if err := validateRequest(request); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	target := ID(request.Target)
+	r := proto.CloneOf(request)
+	r.Want = 1
+	if ipv6 {
+		r.Want = 2
+	}
+	setSize, minimum := 4, 5
+	if request.Store != nil {
+		setSize, minimum = 8, 9
+	}
+	table := n.Table(ipv6)
+	var candidates []*candidate
+	seen := make(map[Contact]bool)
+	add := func(c Contact) {
+		if len(candidates) >= 1024 || c.ID == n.config.ID || seen[c] || c.Endpoint.Addr().Is6() != ipv6 || !endpoint.Allowed(c.Endpoint, n.config.Named) {
+			return
+		}
+		seen[c] = true
+		candidates = append(candidates, &candidate{contact: c, position: RoutingID(c.ID, c.Endpoint.Addr(), n.config.Named)})
+	}
+	for _, c := range table.Closest(target, 64) {
+		add(c)
+	}
+	for _, c := range seeds {
+		add(c)
+	}
+	answered := make(map[ID]bool)
+walk:
+	for ctx.Err() == nil {
+		slices.SortStableFunc(candidates, func(a, b *candidate) int {
+			if closer(a.position, b.position, target) {
+				return -1
+			}
+			if a.position == b.position {
+				return 0
+			}
+			return 1
+		})
+		closest := closestAnswers(candidates, setSize, setSize/2, table, r.Kind)
+		var queue []*candidate
+		var limits diversity
+		var picked = make(map[ID]bool)
+		for _, c := range candidates {
+			if picked[c.contact.ID] {
+				continue
+			}
+			if c.asked && !slices.Contains(closest, c) {
+				continue
+			}
+			if !table.exempt(c.contact.Endpoint) && !limits.add(groups(c.contact.Endpoint.Addr()), 2, setSize/2) {
+				continue
+			}
+			picked[c.contact.ID] = true
+			if c.asked || answered[c.contact.ID] {
+				continue
+			}
+			if len(closest) == setSize && !closer(c.position, closest[len(closest)-1].position, target) {
+				if len(answered) < minimum && len(queue) == 0 {
+					queue = append(queue, c)
+				}
+				break
+			}
+			queue = append(queue, c)
+			if len(queue) == 3 {
+				break
+			}
+		}
+		if len(queue) == 0 {
+			break
+		}
+		type reply struct {
+			source   *candidate
+			answer   *wire.KadAnswer
+			router   bool
+			contacts []Contact
+		}
+		results := make(chan reply, len(queue))
+		for _, c := range queue {
+			c.asked = true
+			go func() {
+				answer, router, contacts := n.query(ctx, r, c.contact, connect)
+				results <- reply{c, answer, router, contacts}
+			}()
+		}
+		for range queue {
+			var response reply
+			select {
+			case response = <-results:
+			case <-ctx.Done():
+				break walk
+			}
+			if response.answer == nil {
+				continue
+			}
+			response.source.result, response.source.router = response.answer, response.router
+			answered[response.source.contact.ID] = true
+			for _, c := range response.contacts {
+				add(c)
+			}
+		}
+	}
+	selected := closestAnswers(candidates, setSize, setSize/2, table, r.Kind)
+	var results []Result
+	for _, c := range selected {
+		results = append(results, Result{c.contact, c.result})
+	}
+	return results, ctx.Err()
+}
+
+func closestAnswers(candidates []*candidate, n, block int, table *Table, kind wire.Kind) []*candidate {
+	// Candidate order already follows distance. At most one authenticated
+	// endpoint from a given node ID enters this family's closest set.
+	seen := make(map[ID]bool)
+	var limits diversity
+	var out []*candidate
+	for _, c := range candidates {
+		if c.result == nil || !c.router || kind != wire.Kind_NONE && !c.result.Responsible || seen[c.contact.ID] {
+			continue
+		}
+		if !table.exempt(c.contact.Endpoint) && !limits.add(groups(c.contact.Endpoint.Addr()), 2, block) {
+			continue
+		}
+		seen[c.contact.ID] = true
+		out = append(out, c)
+		if len(out) == n {
+			break
+		}
+	}
+	return out
+}
+
+func (n *Node) query(ctx context.Context, r *wire.KadRequest, c Contact, connect Connect) (*wire.KadAnswer, bool, []Contact) {
+	attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	session, release, err := connect(attempt, c)
+	if release != nil {
+		defer release()
+	}
+	if err != nil || session == nil || session.PeerNodeID() != c.ID {
+		return nil, false, nil
+	}
+	observed, err := endpoint.UDP(session.RemoteAddr())
+	if err != nil || observed != c.Endpoint {
+		return nil, false, nil
+	}
+	table := n.Table(observed.Addr().Is6())
+	if session.Initiated() {
+		table.ObserveOutbound(session, false, time.Now())
+	}
+	reply := new(wire.KadAnswer)
+	var signed signedEncodings
+	err = session.RequestChecked(attempt, r, reply, true, func(raw []byte) error {
+		for field := range byteFields(raw) {
+			switch field.number {
+			case 6:
+				signed.files = append(signed.files, field.value)
+			case 7:
+				signed.notes = append(signed.notes, field.value)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, false, nil
+	}
+	target := ID(r.Target)
+	from := RoutingID(c.ID, observed.Addr(), n.config.Named)
+	var contacts []Contact
+	for i, raw := range [][]byte{reply.Nodes4, reply.Nodes6} {
+		candidates, err := DecodeContacts(raw, i == 1, n.config.Named)
+		if err != nil {
+			return nil, false, nil
+		}
+		if r.Want&(1<<i) == 0 {
+			continue
+		}
+		var limits diversity
+		for _, possible := range candidates {
+			if !closer(RoutingID(possible.ID, possible.Endpoint.Addr(), n.config.Named), from, target) {
+				continue
+			}
+			if !(n.config.Named && endpoint.Private(possible.Endpoint.Addr())) {
+				g := groups(possible.Endpoint.Addr())
+				if g.host == groups(observed.Addr()).host || !limits.add(g, 2, 4) {
+					continue
+				}
+			}
+			contacts = append(contacts, possible)
+		}
+	}
+	if !reply.Responsible {
+		reply = &wire.KadAnswer{}
+	} else if err := n.checkResults(r, reply, signed); err != nil {
+		return nil, false, nil
+	}
+	hello := session.PeerHello()
+	return reply, hello.Caps&1 != 0 && hello.Nat == 1, contacts
+}
+
+func (n *Node) checkResults(request *wire.KadRequest, reply *wire.KadAnswer, raw signedEncodings) error {
+	if len(reply.Notes) > 100 || len(reply.Files) > 100 || len(reply.Sources) > 100 || len(reply.FileNames) > len(reply.Sources) {
+		return errors.New("ed3k kad: invalid result count")
+	}
+	if request.Search == nil {
+		return nil
+	}
+	var sources []*wire.Peer
+	var names []string
+	for i, source := range reply.Sources {
+		if !n.validSource(source) {
+			continue
+		}
+		name := ""
+		if i < len(reply.FileNames) && len(reply.FileNames[i]) <= 255 {
+			name = reply.FileNames[i]
+		}
+		sources = append(sources, source)
+		names = append(names, name)
+	}
+	reply.Sources, reply.FileNames = sources, names
+	now := time.Now()
+	filter := func(records []*wire.Signed, encoded [][]byte, kind wire.Kind) []*wire.Signed {
+		out := records[:0]
+		for i, record := range records {
+			if record == nil || uint64(record.Key) >= uint64(len(reply.Keys)) || len(reply.Keys[record.Key]) != ed25519.PublicKeySize ||
+				i >= len(encoded) || CheckSignedWire(encoded[i]) != nil {
+				continue
+			}
+			body, _, err := VerifyRecord(reply.Keys[record.Key], kind, ID(request.Target), uint8(request.Level), record, now, false)
+			if err != nil || kind == wire.Kind_KEYWORD && !matchesQuery(request.Search, body.File) {
+				continue
+			}
+			out = append(out, record)
+		}
+		return out
+	}
+	reply.Files = filter(reply.Files, raw.files, wire.Kind_KEYWORD)
+	reply.Notes = filter(reply.Notes, raw.notes, wire.Kind_NOTE)
+	return nil
+}

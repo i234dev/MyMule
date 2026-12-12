@@ -44,7 +44,7 @@
       "version": "v1.5.3",
       "h1": "h1:q4Ru9Zisjt/knP3KQYuk63VDPnREbSOA6cuL6UwrDlI=",
       "license": "MIT",
-      "use": "H(ctx, data) = BLAKE3 derive_key, keyed XOF"
+      "use": "H(ctx, data) = BLAKE3 derive_key, keyed XOF; unkeyed file roots and block chaining values (§7, §12.4)"
     },
     "github.com/klauspost/cpuid/v2": {
       "version": "v2.0.9",
@@ -71,7 +71,7 @@
       "version": "v0.61.0",
       "h1": "h1:+NM0C+V6ik1W6g+IfnOCluS/oMe9xRcsUPWL5QRmLqU=",
       "license": "BSD-3-Clause",
-      "use": "cryptobyte, chacha20poly1305 (gen/tls, gen/quic), chacha20 (gen/quic header protection)"
+      "use": "cryptobyte, chacha20poly1305 (gen/tls, gen/quic), chacha20 (gen/quic header protection); MD4 for verified local eD2K file aliases (§7.4)"
     },
     "golang.org/x/net": {
       "version": "v0.65.0",
@@ -84,6 +84,12 @@
       "h1": "h1:GiQbI5SIsPK6ijvHbEJTccHfVpu1NeUOzk2I0ojkU/s=",
       "license": "BSD-3-Clause",
       "use": "cpu (shim/cpu), unix and windows (gen/quic sockets)"
+    },
+    "golang.org/x/text": {
+      "version": "v0.45.0",
+      "h1": "h1:cld7bVBlRl50y3P0xk8sJHwwJGrV9w1Nl2dBJV9SHvs=",
+      "license": "BSD-3-Clause",
+      "use": "Unicode 17 normalization and full case folding for Kad keyword targets (§10.1)"
     }
   },
   "references": {

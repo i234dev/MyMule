@@ -12,7 +12,8 @@ raw Ed25519 public keys, conforming to Protocol.md §4.1. The repository owner h
 phase 2 as proposed in the phase 0 and 1 closeout report: the datagram binding and connection budget
 of Protocol.md §§4.3–4.6. The owner has also approved phase 3, covering message
 framing, Hello, protobuf and zstd in Protocol.md §5 on the admitted connections.
-Phase 4 and later require separate approval.
+The owner has approved implementing all remaining phases before the next
+independent review. The embargo on publishing ed3k binaries stays in force.
 
 ## Isolation (hard rule)
 

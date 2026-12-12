@@ -8,11 +8,39 @@ Actualizado el 12/12/2026. La rama de trabajo y verificación es `ed3k`.
 
 ---
 
+## Continuación de las fases 4 a 7
+
+El dueño autorizó la implementación de todas las fases restantes y dejó la
+revisión independiente para después. Sigue vigente el embargo de publicación
+de binarios con ed3k.
+
+- `kad/` implementa IDs de enrutamiento, diversidad de contactos, búsqueda
+  por familia, lectura de listas de bootstrap firmadas y almacenamiento
+  de `SOURCE`, `KEYWORD` y `NOTE` para el modo índice. El contacto anunciado
+  solo entra en la tabla tras un dial autenticado y un `Hello` apto.
+- `nat/` observa endpoints por sitio e implementa `ReachTest`, reservas de
+  relay y reenvío de `Punch`. El transporte entrega `PROBE` por un canal
+  acotado y separado de QUIC. La prueba con tres nodos comprueba que la
+  transferencia usa una conexión autenticada directa al destino.
+- `filehash/` implementa las raíces y pruebas BLAKE3 por bloque. `transfer/`
+  indexa archivos completos, calcula su alias eD2K, verifica cada bloque al
+  descargar y aplica límites de cola, slots y respuestas de hashes.
+- `link/` lee enlaces de archivo y nodo. `node/` une las sesiones, Kad, NAT
+  y transferencias en un servicio Go dentro del módulo aislado.
+
+El estado sigue siendo parcial. Quedan por completar el mantenimiento y la
+persistencia de Kad, los tipos obligatorios de registro que faltan para
+anunciarse como router, el bootstrap automático, y la validación del punching
+entre NAT reales. En transferencias faltan las fuentes parciales, los turnos
+de cola completos, la recuperación y la descarga de varias fuentes.
+La integración con MyMule, su web y API y la descarga híbrida corresponden
+a la siguiente entrega. La auditoría independiente sigue después de esos
+cambios.
+
 ## Fase 3. Mensajes y sesiones
 
 El dueño aprobó la fase 3. Los commits `b998033` y `bc12a2d` contienen la
-implementación sobre el transporte de la fase 2. La fase 4 queda pendiente de
-aprobación.
+implementación sobre el transporte de la fase 2.
 
 - `protocol.Listen` y `protocol.Dial` entregan sesiones después de autenticar
   al peer con RPK e intercambiar `Hello` en el stream 0. Cada conexión admitida

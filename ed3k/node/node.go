@@ -1,0 +1,273 @@
+// Package node composes authenticated sessions, Kad and verified transfers.
+package node
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/netip"
+	"sync"
+	"time"
+
+	"google.golang.org/protobuf/proto"
+
+	"mymule/ed3k/filehash"
+	"mymule/ed3k/identity"
+	"mymule/ed3k/internal/endpoint"
+	"mymule/ed3k/kad"
+	"mymule/ed3k/nat"
+	wire "mymule/ed3k/proto"
+	"mymule/ed3k/protocol"
+	"mymule/ed3k/transfer"
+	"mymule/ed3k/transport"
+)
+
+type Config struct {
+	NetworkName        string
+	Agent, Nick        string
+	Index              bool
+	Address4, Address6 netip.AddrPort
+	UploadSlots        int
+}
+
+type pendingDial struct {
+	done    chan struct{}
+	session *protocol.Session
+	err     error
+}
+
+// Node runs one ed3k transport over a caller-owned UDP socket.
+type Node struct {
+	ctx      context.Context
+	cancel   context.CancelFunc
+	tr       *transport.Transport
+	listener *protocol.Listener
+	config   Config
+	routing  *kad.Node
+	uploads  *transfer.Uploader
+	observed nat.Observer
+	reach    *nat.ReachTester
+	relays   *nat.RelayService
+
+	mu      sync.Mutex
+	live    map[kad.Contact]*protocol.Session
+	pending map[kad.Contact]*pendingDial
+}
+
+func Start(pc net.PacketConn, key *identity.NodeKey, config Config) (*Node, error) {
+	tr, err := transport.NewTransport(pc, key, transport.Config{NetworkName: config.NetworkName})
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	n := &Node{ctx: ctx, cancel: cancel, tr: tr, config: config,
+		routing: kad.NewNode(kad.Config{ID: key.NodeID(), Named: config.NetworkName != "", Index: config.Index,
+			Address4: config.Address4, Address6: config.Address6}),
+		uploads: transfer.NewUploader(config.UploadSlots, config.NetworkName != ""),
+		live:    make(map[kad.Contact]*protocol.Session), pending: make(map[kad.Contact]*pendingDial),
+	}
+	if config.Address4.Addr().Is4() {
+		n.observed.DeclareOpen(config.Address4, config.NetworkName != "")
+	}
+	if config.Address6.Addr().Is6() {
+		n.observed.DeclareOpen(config.Address6, config.NetworkName != "")
+	}
+	n.relays = nat.NewRelayService(n.tr, &n.observed, config.NetworkName != "", config.Index)
+	if err := protocol.ValidateHello(n.hello(false)); err != nil {
+		cancel()
+		tr.Close()
+		return nil, err
+	}
+	ln, err := protocol.ListenWithHello(tr, func(addr net.Addr) *wire.Hello {
+		ep, _ := endpoint.UDP(addr)
+		return n.hello(ep.Addr().Is6())
+	})
+	if err != nil {
+		cancel()
+		tr.Close()
+		return nil, err
+	}
+	n.listener = ln
+	n.reach = nat.NewReachTester(n.ctx, n.tr, config.NetworkName != "", n.routing.Table, n.Connect)
+	go n.accept()
+	return n, nil
+}
+
+func (n *Node) hello(ipv6 bool) *wire.Hello {
+	now := time.Now()
+	v4, v6 := n.observed.State(false, now), n.observed.State(true, now)
+	local := &wire.Hello{Agent: n.config.Agent, Nick: n.config.Nick, Nat: uint32(v4.Class)}
+	if v4.Endpoint.IsValid() {
+		local.Ep4 = endpoint.Append(nil, v4.Endpoint)
+	}
+	if v6.Endpoint.IsValid() {
+		local.Ep6 = endpoint.Append(nil, v6.Endpoint)
+	}
+	if ipv6 {
+		local.Nat = uint32(v6.Class)
+	}
+	if n.config.Index {
+		local.Caps |= 1 << 2
+	}
+	if n.relays.Available() {
+		local.Caps |= 1 << 1
+	}
+	return local
+}
+
+func (n *Node) accept() {
+	for {
+		session, err := n.listener.Accept(n.ctx)
+		if err != nil {
+			return
+		}
+		go n.serve(session)
+	}
+}
+
+func (n *Node) serve(session *protocol.Session) {
+	kadHandler := n.routing.Handler(session)
+	handler := func(ctx context.Context, frame protocol.Frame) (proto.Message, error) {
+		switch frame.Type {
+		case protocol.TypeReachTest:
+			return n.reach.Handle(ctx, session, frame)
+		case protocol.TypeRelay, protocol.TypePunch:
+			return n.relays.Handle(ctx, session, frame)
+		default:
+			return kadHandler(ctx, frame)
+		}
+	}
+	_ = session.Serve(n.ctx, handler, n.uploads.Handler(session))
+}
+
+func (n *Node) Addr() net.Addr                  { return n.listener.Addr() }
+func (n *Node) Share(file *transfer.SharedFile) { n.uploads.Share(file) }
+func (n *Node) Unshare(root filehash.Digest)    { n.uploads.Unshare(root) }
+func (n *Node) Observed(ipv6 bool) nat.State    { return n.observed.State(ipv6, time.Now()) }
+
+func (n *Node) Close() error {
+	n.cancel()
+	return errors.Join(n.listener.Close(), n.tr.Close())
+}
+
+// Connect dials an explicitly supplied address and requires its expected node ID.
+func (n *Node) Connect(ctx context.Context, contact kad.Contact) (*protocol.Session, error) {
+	if !endpoint.Allowed(contact.Endpoint, n.config.NetworkName != "") {
+		return nil, endpoint.ErrEndpoint
+	}
+	n.mu.Lock()
+	if old := n.live[contact]; old != nil && old.Context().Err() == nil {
+		n.mu.Unlock()
+		return old, nil
+	}
+	if dial := n.pending[contact]; dial != nil {
+		n.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, context.Cause(ctx)
+		case <-dial.done:
+			return dial.session, dial.err
+		}
+	}
+	dial := &pendingDial{done: make(chan struct{})}
+	n.pending[contact] = dial
+	n.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(n.ctx, cancel)
+	dial.session, dial.err = protocol.Dial(ctx, n.tr, net.UDPAddrFromAddrPort(contact.Endpoint),
+		contact.ID, n.hello(contact.Endpoint.Addr().Is6()))
+	stop()
+	cancel()
+	if dial.err == nil {
+		now := time.Now()
+		if n.observed.Observe(dial.session, now) {
+			status := n.observed.State(contact.Endpoint.Addr().Is6(), now)
+			if status.Endpoint.IsValid() {
+				n.routing.Table(contact.Endpoint.Addr().Is6()).SetAddress(status.Endpoint)
+			}
+		}
+		n.routing.Table(contact.Endpoint.Addr().Is6()).ObserveOutbound(dial.session, false, now)
+	}
+	n.mu.Lock()
+	delete(n.pending, contact)
+	if dial.err == nil {
+		n.live[contact] = dial.session
+		context.AfterFunc(dial.session.Context(), func() {
+			n.mu.Lock()
+			defer n.mu.Unlock()
+			if n.live[contact] == dial.session {
+				delete(n.live, contact)
+			}
+		})
+		go n.serve(dial.session)
+	}
+	close(dial.done)
+	n.mu.Unlock()
+	return dial.session, dial.err
+}
+
+// Lookup walks one address family, starting with configured or learned peers.
+func (n *Node) Lookup(ctx context.Context, request *wire.KadRequest, ipv6 bool, seeds []kad.Contact) ([]kad.Result, error) {
+	return n.routing.Lookup(ctx, request, ipv6, seeds, func(ctx context.Context, contact kad.Contact) (*protocol.Session, func(), error) {
+		session, err := n.Connect(ctx, contact)
+		return session, nil, err
+	})
+}
+
+// Download verifies a file block by block over an authenticated session.
+func (n *Node) Download(ctx context.Context, contact kad.Contact, root filehash.Digest, size uint64, dst io.Writer) error {
+	session, err := n.Connect(ctx, contact)
+	if err != nil {
+		return err
+	}
+	return transfer.Download(ctx, session, root, size, dst)
+}
+
+// Reach asks a directly connected peer to arrange a reachability probe.
+func (n *Node) Reach(ctx context.Context, contact kad.Contact) (bool, netip.AddrPort, error) {
+	session, err := n.Connect(ctx, contact)
+	if err != nil {
+		return false, netip.AddrPort{}, err
+	}
+	return n.reach.Ask(ctx, session)
+}
+
+// ReserveRelay reserves signalling capacity on a directly verified relay.
+func (n *Node) ReserveRelay(ctx context.Context, contact kad.Contact) error {
+	session, err := n.Connect(ctx, contact)
+	if err != nil {
+		return err
+	}
+	return n.relays.Reserve(ctx, session)
+}
+
+// Punch asks a verified relay to introduce target, then authenticates target
+// directly at the endpoints returned by the relay.
+func (n *Node) Punch(ctx context.Context, relay kad.Contact, target kad.ID) (*protocol.Session, error) {
+	session, err := n.Connect(ctx, relay)
+	if err != nil {
+		return nil, err
+	}
+	endpoints, err := n.relays.Punch(ctx, session, target)
+	if err != nil {
+		return nil, err
+	}
+	wait, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	var failed []error
+	for _, address := range endpoints {
+		try, stop := context.WithTimeout(wait, 4*time.Second)
+		direct, err := n.Connect(try, kad.Contact{ID: target, Endpoint: address})
+		stop()
+		if err == nil {
+			return direct, nil
+		}
+		failed = append(failed, err)
+	}
+	if len(failed) == 0 {
+		return nil, &protocol.RemoteError{Code: wire.Error_NOT_FOUND}
+	}
+	return nil, errors.Join(failed...)
+}

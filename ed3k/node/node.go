@@ -44,6 +44,7 @@ type Node struct {
 	tr       *transport.Transport
 	listener *protocol.Listener
 	config   Config
+	id       kad.ID
 	routing  *kad.Node
 	uploads  *transfer.Uploader
 	observed nat.Observer
@@ -62,6 +63,7 @@ func Start(pc net.PacketConn, key *identity.NodeKey, config Config) (*Node, erro
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	n := &Node{ctx: ctx, cancel: cancel, tr: tr, config: config,
+		id: key.NodeID(),
 		routing: kad.NewNode(kad.Config{ID: key.NodeID(), Named: config.NetworkName != "", Index: config.Index,
 			Address4: config.Address4, Address6: config.Address6}),
 		uploads: transfer.NewUploader(config.UploadSlots, config.NetworkName != ""),

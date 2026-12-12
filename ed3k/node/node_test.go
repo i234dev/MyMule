@@ -91,3 +91,14 @@ func TestNodeReusesDialForCoreKad(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestBootstrapKeepsOnlyAuthenticatedSeed(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, seed := testNode(t, true)
+	client, self := testNode(t, false)
+	results, err := client.Bootstrap(ctx, []kad.Contact{self, seed, seed})
+	if err != nil || len(results[0].Seeds) != 1 || results[0].Seeds[0] != seed || len(results[1].Seeds) != 0 {
+		t.Fatalf("bootstrap v4 %+v v6 %+v: %v", results[0], results[1], err)
+	}
+}

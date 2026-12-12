@@ -26,11 +26,13 @@ de binarios con ed3k.
   indexa archivos completos, calcula su alias eD2K, verifica cada bloque al
   descargar y aplica límites de cola, slots y respuestas de hashes.
 - `link/` lee enlaces de archivo y nodo. `node/` une las sesiones, Kad, NAT
-  y transferencias en un servicio Go dentro del módulo aislado.
+  y transferencias en un servicio Go dentro del módulo aislado. Su arranque
+  acepta listas de semillas proporcionadas por el operador.
 
 El estado sigue siendo parcial. Quedan por completar el mantenimiento y la
 persistencia de Kad, los tipos obligatorios de registro que faltan para
-anunciarse como router, el bootstrap automático, y la validación del punching
+anunciarse como router, la obtención y renovación automática de listas de
+bootstrap, y la validación del punching
 entre NAT reales. En transferencias faltan las fuentes parciales, los turnos
 de cola completos, la recuperación y la descarga de varias fuentes.
 La integración con MyMule, su web y API y la descarga híbrida corresponden

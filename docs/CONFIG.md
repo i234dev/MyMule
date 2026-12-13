@@ -19,6 +19,7 @@ kad = true             # Kad network (no servers needed): true or false
 kad_port = 4672        # UDP port for Kad; forward it in your router (UDP) too
 upnp = true            # open port and kad_port on the router (UPnP / NAT-PMP); false = by hand
 kad_nodes_url = https://upd.emule-security.org/nodes.dat  # first Kad nodes; empty = only from other clients
+emule_security_only = false  # restrict eD2K servers to the eMule Security list
 server =               # ip:port, or empty to choose automatically
 nick = MyMule
 temp_dir = temp        # partial downloads (relative or absolute path)
@@ -72,6 +73,25 @@ for example when the binary is installed in a read-only location.
 
 Most of these settings can also be changed from the web interface
 (**Settings** → **Advanced settings**); see the [web interface guide](WEBUI.md).
+
+## Only use servers from eMule Security
+
+Enable **Only use servers from eMule Security** in Advanced settings under
+Network, or set `emule_security_only = true` in mymule.conf
+(`MYMULE_EMULE_SECURITY_ONLY=true` in Docker), then restart MyMule.
+
+The daemon refreshes [server.met](https://upd.emule-security.org/server.met)
+over HTTPS on startup and every 24 hours. You can also refresh from the
+Servers tab or with `mymule servers update`. Each successful refresh replaces
+the separate list in `server-emule-security.met`. A failed, empty or invalid
+response leaves the previous snapshot in place. Until the first successful
+refresh MyMule uses no eD2K servers. Turning the option off restores the
+ordinary list.
+
+This applies to connections, global searches and source requests. The IP
+filter still applies and Kad works independently. A preferred server that
+leaves the list is skipped. Manual additions, other list URLs, redirects
+and direct connections to unlisted servers are refused.
 
 ## HighID
 

@@ -552,6 +552,16 @@ func (m *Manager) serverLoop(ctx context.Context) {
 	}
 }
 
+// ServerAddr returns the connected server without sampling download speeds.
+func (m *Manager) ServerAddr() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.srv == nil {
+		return ""
+	}
+	return m.srv.Info().Addr()
+}
+
 // Reconnect drops the current server connection and connects again at
 // once; Config.Connect decides which server (e.g. the one just chosen).
 func (m *Manager) Reconnect() {

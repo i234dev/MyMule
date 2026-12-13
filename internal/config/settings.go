@@ -36,12 +36,13 @@ type Settings struct {
 	UPnP bool
 	// IPFilterURL is an IP filter list downloaded weekly into
 	// ipfilter.dat; empty = only a list put there by hand.
-	IPFilterURL string
-	Server      string // ip:port to connect to; empty = pick from the server list
-	Nick        string
-	TempDir     string // absolute after Load
-	DownloadDir string // absolute after Load
-	MaxConns    int
+	IPFilterURL       string
+	EMuleSecurityOnly bool   // restrict eD2K servers to the eMule Security list
+	Server            string // ip:port to connect to; empty = pick from the server list
+	Nick              string
+	TempDir           string // absolute after Load
+	DownloadDir       string // absolute after Load
+	MaxConns          int
 	// Obfuscation of peer connections: "true" (when the peer supports
 	// it), "required" (only obfuscated connections) or "false".
 	Obfuscation string
@@ -187,6 +188,8 @@ var settingsDoc = []setting{
 		func(s Settings) string { return strconv.FormatBool(s.UPnP) }},
 	{"ip_filter_url", "An IP filter list to download every week into ipfilter.dat in the data\nfolder, as http:// or https:// URL: eMule's ipfilter.dat or the P2P\nformat, plain, gzip or zip. MyMule neither connects to nor takes\nconnections from the addresses in it. Empty = only use an ipfilter.dat\nyou put in the data folder yourself (none by default).",
 		func(s Settings) string { return s.IPFilterURL }},
+	{"emule_security_only", "Use only servers from https://upd.emule-security.org/server.met.\nKeep a separate list and replace it on each successful update.",
+		func(s Settings) string { return strconv.FormatBool(s.EMuleSecurityOnly) }},
 	{"server", "Server to connect to, as ip:port. Leave empty to pick automatically\nfrom the server list ('mymule servers list'), preferring HighID.",
 		func(s Settings) string { return s.Server }},
 	{"nick", "Nickname shown to other users.", func(s Settings) string { return s.Nick }},
@@ -456,6 +459,12 @@ func parseSettings(text string, s *Settings) (map[string]bool, error) {
 				}
 			}
 			s.IPFilterURL = val
+		case "emule_security_only":
+			b, err := strconv.ParseBool(val)
+			if err != nil {
+				return present, fmt.Errorf("line %d: emule_security_only must be true or false", line)
+			}
+			s.EMuleSecurityOnly = b
 		case "server":
 			s.Server = val
 		case "nick":

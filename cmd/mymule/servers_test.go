@@ -1,6 +1,10 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"flag"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -164,4 +168,86 @@ func TestSilentServerPolicy(t *testing.T) {
 	if e.next != "11.0.0.1:4661" {
 		t.Fatalf("switched to %q, want the other server", e.next)
 	}
+}
+
+type listTransport func(*http.Request) (*http.Response, error)
+
+func (f listTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestExclusiveServerList(t *testing.T) {
+	t.Setenv("MYMULE_HOME", t.TempDir())
+	old, client := settings, serverListClient
+	defer func() { settings, serverListClient = old, client }()
+	a, b, c := info("11.0.0.1", 4661), info("11.0.0.2", 4661), info("11.0.0.3", 4661)
+	if err := saveServers([]server.Info{a}); err != nil {
+		t.Fatal(err)
+	}
+	settings.EMuleSecurityOnly = true
+	check := func(want ...server.Info) {
+		t.Helper()
+		got, err := loadServers()
+		if err != nil || len(got) != len(want) {
+			t.Fatalf("got %v, %v; want %v", got, err, want)
+		}
+		for i, s := range want {
+			if s.Addr() != got[i].Addr() || s.Fails != got[i].Fails {
+				t.Fatalf("unexpected server %v (%d failures)", got[i], got[i].Fails)
+			}
+		}
+	}
+	check()
+	if err := cmdServers([]string{"add", a.Addr()}); err == nil {
+		t.Fatal("manual addition allowed")
+	}
+	data := serverMet(a, b)
+	redirect := false
+	serverListClient = &http.Client{CheckRedirect: client.CheckRedirect, Transport: listTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.String() != securityListURL {
+			t.Fatalf("unexpected URL %s", req.URL)
+		}
+		r := &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(data))}
+		if redirect {
+			r.StatusCode = 302
+			r.Header = http.Header{"Location": {"https://example.org/server.met"}}
+		}
+		return r, nil
+	})}
+	if err := cmdServers([]string{"update", "https://example.org/server.met"}); err == nil {
+		t.Fatal("other source allowed")
+	}
+	refresh := func(want int) {
+		t.Helper()
+		total, added, err := updateServerList(defaultServerMetURLs, t.Logf)
+		if want < 0 {
+			if err == nil {
+				t.Fatal("expected update failure")
+			}
+		} else if err != nil || added != want || total != 2 {
+			t.Fatalf("update: %d total, %d added, %v", total, added, err)
+		}
+	}
+	redirect = true
+	refresh(-1)
+	check()
+	redirect = false
+	refresh(2)
+	check(a, b)
+	updateServerStats(b, false)
+	b.Fails++
+	data = serverMet(b, c)
+	refresh(1)
+	check(b, c)
+	for _, data = range [][]byte{nil, serverMet(), serverMet(info("127.0.0.1", 4661)), serverMet(a, c)[:16]} {
+		refresh(-1)
+		check(b, c)
+	}
+	var fs flag.FlagSet
+	flags := addConnFlags(&fs)
+	for _, addr := range []string{a.Addr(), "11.0.0.2:4662"} {
+		if _, err := flags.connectTo(context.Background(), server.Config{}, addr, false); err == nil || !strings.Contains(err.Error(), "not on") {
+			t.Fatalf("direct connection: %v", err)
+		}
+	}
+	settings.EMuleSecurityOnly = false
+	check(a)
 }

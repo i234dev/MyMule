@@ -169,6 +169,7 @@ const STRINGS = {
     "router.ok": "Router · {m}", "router.bad": "Router: ports by hand", "router.trying": "Router…",
     "key.port": "TCP port", "key.kad": "Kad network", "key.kad_port": "Kad UDP port", "key.kad_nodes_url": "Kad nodes.dat URL",
     "key.upnp": "Open the ports on the router (UPnP / NAT-PMP)", "key.ip_filter_url": "IP filter list URL",
+    "key.emule_security_only": "Only use servers from eMule Security",
     "key.server": "Server (ip:port, empty = automatic)", "key.nick": "Nickname", "key.temp_dir": "Folder for partial downloads",
     "key.download_dir": "Folder for completed downloads", "key.max_conns": "Maximum connections",
     "key.obfuscation": "Protocol obfuscation", "key.sharing": "Share files", "key.share_downloads": "Share the downloads folder",
@@ -433,6 +434,7 @@ const STRINGS = {
     "router.ok": "Router · {m}", "router.bad": "Router: puertos a mano", "router.trying": "Router…",
     "key.port": "Puerto TCP", "key.kad": "Red Kad", "key.kad_port": "Puerto UDP de Kad", "key.kad_nodes_url": "URL del nodes.dat de Kad",
     "key.upnp": "Abrir los puertos en el router (UPnP / NAT-PMP)", "key.ip_filter_url": "URL de la lista de filtro de IPs",
+    "key.emule_security_only": "Usar solo servidores de eMule Security",
     "key.server": "Servidor (ip:puerto, vacío = automático)", "key.nick": "Apodo", "key.temp_dir": "Carpeta de descargas a medias",
     "key.download_dir": "Carpeta de descargas terminadas", "key.max_conns": "Conexiones máximas",
     "key.obfuscation": "Ofuscación del protocolo", "key.sharing": "Compartir archivos", "key.share_downloads": "Compartir la carpeta de descargas",
@@ -2416,7 +2418,7 @@ if ("serviceWorker" in navigator && window.isSecureContext) {
 
 // ---------- Advanced settings (mymule.conf) ----------
 const ADV_GROUPS = [
-  ["net", ["port", "kad", "kad_port", "upnp", "obfuscation", "max_conns", "server", "kad_nodes_url", "ip_filter_url"]],
+  ["net", ["port", "kad", "kad_port", "upnp", "obfuscation", "max_conns", "emule_security_only", "server", "kad_nodes_url", "ip_filter_url"]],
   ["dirs", ["temp_dir", "download_dir", "sharing", "share_downloads", "shared_dirs"]],
   ["speed", ["upload_slots", "upload_limit", "download_limit", "schedule_from", "schedule_to", "schedule_upload_limit", "schedule_download_limit"]],
   ["notify", ["notify_urls", "notify_on", "media_server", "media_server_url", "media_server_token"]],

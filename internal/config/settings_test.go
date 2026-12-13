@@ -318,3 +318,19 @@ func TestMediaServerSettings(t *testing.T) {
 		t.Fatalf("%+v %v", s, err)
 	}
 }
+
+func TestEMuleSecurityOnly(t *testing.T) {
+	s := Defaults()
+	if s.EMuleSecurityOnly {
+		t.Fatal("should be opt-in")
+	}
+	if _, err := parseSettings("emule_security_only = true", &s); err != nil || !s.EMuleSecurityOnly {
+		t.Fatal(s.EMuleSecurityOnly, err)
+	}
+	if _, err := parseSettings("emule_security_only = invalid", &s); err == nil {
+		t.Fatal("accepted invalid setting")
+	}
+	if err := applyEnv(&s, func(k string) (string, bool) { return "false", k == "MYMULE_EMULE_SECURITY_ONLY" }); err != nil || s.EMuleSecurityOnly {
+		t.Fatal(s.EMuleSecurityOnly, err)
+	}
+}

@@ -23,9 +23,9 @@ import (
 // HTTPS, and never a fallback to plain HTTP: on an open Wi-Fi or a
 // tampered connection the list could otherwise be swapped for servers
 // run by an attacker, who would see every search and the user's IP.
-var defaultServerMetURLs = []string{
-	"https://upd.emule-security.org/server.met",
-}
+const securityListURL = "https://upd.emule-security.org/server.met"
+
+var defaultServerMetURLs = []string{securityListURL}
 
 // maxFetchedServers caps how many servers one downloaded list may add.
 const maxFetchedServers = 1000
@@ -34,6 +34,9 @@ const maxFetchedServers = 1000
 // from HTTPS to plain HTTP, which would undo the point of using HTTPS.
 var serverListClient = &http.Client{
 	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if settings.EMuleSecurityOnly {
+			return errors.New("emule_security_only refuses redirects")
+		}
 		if len(via) >= 5 {
 			return errors.New("too many redirects")
 		}
@@ -64,7 +67,23 @@ func usableServers(in []server.Info) []server.Info {
 	return out
 }
 
-func serverMetPath() (string, error) { return config.Path("server.met") }
+// Never bootstrap the restricted list from a previously merged server.met.
+// Turning the option off restores the original list.
+func serverMetPath() (string, error) {
+	if settings.EMuleSecurityOnly {
+		return config.Path("server-emule-security.met")
+	}
+	return config.Path("server.met")
+}
+
+func listedServer(list []server.Info, addr string) bool {
+	for _, s := range list {
+		if s.Addr() == addr {
+			return true
+		}
+	}
+	return false
+}
 
 func loadServers() ([]server.Info, error) {
 	p, err := serverMetPath()
@@ -75,7 +94,10 @@ func loadServers() ([]server.Info, error) {
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
-	return list, err
+	if err != nil {
+		return nil, err // never use a partially parsed snapshot
+	}
+	return list, nil
 }
 
 // serversMu serialises the changes to server.met made by this process
@@ -145,6 +167,9 @@ func cmdServers(args []string) error {
 		return err
 
 	case "add":
+		if settings.EMuleSecurityOnly {
+			return errors.New("emule_security_only disables manual server additions")
+		}
 		if len(args) < 2 {
 			return fmt.Errorf("usage: mymule servers add <ip:port>")
 		}
@@ -171,28 +196,36 @@ var autoFetch struct {
 	last time.Time
 }
 
-// fetchServersIfNone fetches a server list, as 'mymule servers update'
-// does, when none is known: on the first run the daemon then finds a
-// server by itself. It tries at most every 10 minutes.
-func fetchServersIfNone(report func(format string, a ...any)) {
-	if list, err := loadServers(); err != nil || len(list) > 0 {
-		return
-	}
+// ensureServerList bootstraps the daemon. In exclusive mode refresh once
+// on startup too, even if a snapshot from the last run is available.
+func ensureServerList(report func(format string, a ...any)) {
 	autoFetch.Lock()
 	defer autoFetch.Unlock()
-	if !autoFetch.last.IsZero() && time.Since(autoFetch.last) < 10*time.Minute {
+	list, err := loadServers()
+	if settings.EMuleSecurityOnly {
+		if len(list) > 0 && !autoFetch.last.IsZero() {
+			return
+		}
+	} else if err != nil || len(list) > 0 {
+		return
+	}
+	if time.Since(autoFetch.last) < 10*time.Minute {
 		return
 	}
 	autoFetch.last = time.Now()
-	report("no servers known yet: fetching a server list")
+	report("fetching a server list")
 	if total, _, err := updateServerList(defaultServerMetURLs, report); err == nil {
 		report("%d servers known", total)
+	} else {
+		report("server list: %v", err)
 	}
 }
 
-// updateServerList downloads server.met files and merges them into the
-// known list. It returns the number of servers and how many are new.
+// updateServerList returns the number of servers and how many are new.
 func updateServerList(urls []string, report func(format string, a ...any)) (total, added int, err error) {
+	if settings.EMuleSecurityOnly && (len(urls) != 1 || urls[0] != securityListURL) {
+		return 0, 0, fmt.Errorf("emule_security_only requires %s", securityListURL)
+	}
 	var fetchedAll [][]server.Info
 	var lastErr error
 	for _, u := range urls {
@@ -205,11 +238,36 @@ func updateServerList(urls []string, report func(format string, a ...any)) (tota
 		fetchedAll = append(fetchedAll, fetched)
 		report("%s: %d servers", u, len(fetched))
 	}
+	if settings.EMuleSecurityOnly {
+		if lastErr != nil {
+			return 0, 0, lastErr
+		}
+		if len(fetchedAll[0]) == 0 {
+			return 0, 0, errors.New("no usable servers in eMule Security list")
+		}
+	}
 	// Read, merge and save at once, after the downloads: the list must
 	// not change in between (see updateServerStats).
 	serversMu.Lock()
 	defer serversMu.Unlock()
 	list, err := loadServers()
+	if settings.EMuleSecurityOnly {
+		// A fresh snapshot can repair a corrupt cache. Only our local
+		// failure counters carry over, never removed addresses.
+		fails := make(map[string]uint32)
+		for _, s := range list {
+			fails[s.Addr()] = s.Fails
+		}
+		next := fetchedAll[0]
+		for i, s := range next {
+			n, known := fails[s.Addr()]
+			if !known {
+				added++
+			}
+			next[i].Fails = n
+		}
+		return len(next), added, saveServers(next)
+	}
 	if err != nil {
 		return 0, 0, err
 	}

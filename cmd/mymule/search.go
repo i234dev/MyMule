@@ -71,6 +71,13 @@ func (f connFlags) connectTo(ctx context.Context, cfg server.Config, addr string
 	if err != nil {
 		return nil, err
 	}
+	if settings.EMuleSecurityOnly && addr != "" && !listedServer(list, addr) {
+		if !tryOthers {
+			return nil, fmt.Errorf("server %q is not on the eMule Security list", addr)
+		}
+		// A saved preference may predate the current snapshot.
+		addr = ""
+	}
 	if addr != "" {
 		info, err := parseServerAddr(addr)
 		if err != nil {
@@ -106,6 +113,13 @@ func (f connFlags) connectTo(ctx context.Context, cfg server.Config, addr string
 	var fallback *server.Conn
 	extraTries := 0
 	for _, info := range candidates {
+		if settings.EMuleSecurityOnly {
+			// A refresh may have retired this candidate during previous attempts.
+			current, err := loadServers()
+			if err != nil || !listedServer(current, info.Addr()) {
+				continue
+			}
+		}
 		if fallback != nil {
 			if extraTries >= maxHighIDTries {
 				break

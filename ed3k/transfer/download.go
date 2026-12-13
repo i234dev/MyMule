@@ -168,6 +168,11 @@ func downloadBlocks(ctx context.Context, stream *transport.Stream, root filehash
 	// Random-access jobs verify the final block first when possible. This
 	// establishes the size before attributing corruption to any sender.
 	var first uint64
+	batch := uint64(filehash.MaxHashCount)
+	if len(bitmap) > 0 {
+		batch = filehash.PieceSize / filehash.BlockSize
+	}
+	var tail *filehash.VerifiedRange
 	for step := uint64(0); step < total; step++ {
 		pos := step
 		if job != nil {
@@ -180,36 +185,44 @@ func downloadBlocks(ctx context.Context, stream *transport.Stream, root filehash
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if total > 1 && (verified == nil || pos < first || pos-first >= filehash.MaxHashCount) {
-			first = pos / filehash.MaxHashCount * filehash.MaxHashCount
-			_ = stream.SetDeadline(time.Now().Add(30 * time.Second))
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			count := uint32(min(total-first, filehash.MaxHashCount))
-			if err := protocol.WriteFrame(stream, &wire.HashRequest{First: first, Count: count}, false); err != nil {
-				return err
-			}
-			proof := new(wire.HashAnswer)
-			if err := readMessage(stream, proof); err != nil {
-				return err
-			}
-			var err error
-			verified, err = filehash.VerifyProof(root, size, first, count, proof)
-			if err != nil {
-				return err
-			}
-		}
-		_ = stream.SetDeadline(time.Now().Add(time.Minute))
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
 		offset := pos * filehash.BlockSize
 		if !hasPiece(bitmap, offset) {
 			if job != nil {
 				continue
 			}
-			return ErrBlockLayout
+			return ErrIncomplete
+		}
+		if total > 1 && (verified == nil || pos < first || pos-first >= batch) {
+			if tail != nil && pos/batch == (total-1)/batch {
+				verified = tail
+				first = pos / batch * batch
+			} else {
+				first = pos / batch * batch
+				_ = stream.SetDeadline(time.Now().Add(30 * time.Second))
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				count := uint32(min(total-first, batch))
+				if err := protocol.WriteFrame(stream, &wire.HashRequest{First: first, Count: count}, false); err != nil {
+					return err
+				}
+				proof := new(wire.HashAnswer)
+				if err := readMessage(stream, proof); err != nil {
+					return err
+				}
+				var err error
+				verified, err = filehash.VerifyProof(root, size, first, count, proof)
+				if err != nil {
+					return err
+				}
+				if job != nil && step == 0 {
+					tail = verified
+				}
+			}
+		}
+		_ = stream.SetDeadline(time.Now().Add(time.Minute))
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 		if job != nil && !job.claim(pos) {
 			continue

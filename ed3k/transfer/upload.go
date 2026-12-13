@@ -243,6 +243,12 @@ func (u *Uploader) serveFile(ctx context.Context, stream *transport.Stream, file
 				continue
 			}
 			proof, err := file.tree.Proof(request.First, request.Count)
+			if errors.Is(err, filehash.ErrUnavailable) {
+				if err := protocol.WriteFrame(stream, &wire.Error{Code: wire.Error_NOT_FOUND}, false); err != nil {
+					return err
+				}
+				continue
+			}
 			if err != nil {
 				return finishError(stream, wire.Error_MALFORMED)
 			}

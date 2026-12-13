@@ -10,6 +10,7 @@ import (
 	"golang.org/x/crypto/md4"
 
 	"mymule/ed3k/filehash"
+	wire "mymule/ed3k/proto"
 )
 
 const ed2kPartSize = 9728000
@@ -18,9 +19,14 @@ const ed2kPartSize = 9728000
 type SharedFile struct {
 	reader io.ReaderAt
 	have   []byte
-	tree   *filehash.Tree
-	name   string
-	alias  [16]byte
+	tree   interface {
+		Root() filehash.Digest
+		Size() uint64
+		Proof(uint64, uint32) (*wire.HashAnswer, error)
+		VerifyBlock(uint64, []byte) error
+	}
+	name  string
+	alias [16]byte
 }
 
 // IndexFile indexes a complete local file. The reader must stay open while shared.
@@ -70,4 +76,37 @@ func (w *ed2kWriter) sum() [16]byte {
 	}
 	w.root.Write(part) // Includes the empty part on exact multiples.
 	return [16]byte(w.root.Sum(nil))
+}
+
+// PartialFromProofs checks each supplied piece against a separate root-bound
+// proof. It requires neither the complete file nor a precomputed full tree.
+func PartialFromProofs(reader io.ReaderAt, root filehash.Digest, size uint64, name string, pieces map[uint64]*wire.HashAnswer) (*SharedFile, error) {
+	if reader == nil || size <= filehash.BlockSize || size > 1<<44 || len(pieces) == 0 || len(name) > 255 || !utf8.ValidString(name) {
+		return nil, filehash.ErrRange
+	}
+	tree := filehash.NewSparse(root, size)
+	n := 1 + (size-1)/filehash.BlockSize
+	total := 1 + (size-1)/filehash.PieceSize
+	have := make([]byte, (total+7)/8)
+	buf := make([]byte, filehash.BlockSize)
+	const per = filehash.PieceSize / filehash.BlockSize
+	for piece, answer := range pieces {
+		if piece >= total {
+			return nil, filehash.ErrRange
+		}
+		first := piece * per
+		count := min(per, n-first)
+		if err := tree.Add(first, uint32(count), answer); err != nil {
+			return nil, err
+		}
+		for i := first; i < first+count; i++ {
+			offset := i * filehash.BlockSize
+			b := buf[:min(filehash.BlockSize, size-offset)]
+			if got, _ := reader.ReadAt(b, int64(offset)); got != len(b) || tree.VerifyBlock(i, b) != nil {
+				return nil, filehash.ErrBlock
+			}
+		}
+		have[piece/8] |= 1 << (piece % 8)
+	}
+	return &SharedFile{reader: reader, tree: tree, name: name, have: have}, nil
 }

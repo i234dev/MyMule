@@ -236,3 +236,49 @@ func TestSearchSignedName(t *testing.T) {
 		t.Fatal(hits, err)
 	}
 }
+
+func TestResumeWithSparseProofsOnly(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	client, _ := testNode(t, false)
+	left, c1 := testNode(t, false)
+	right, c2 := testNode(t, false)
+	data := bytes.Repeat([]byte{123}, filehash.PieceSize+4097)
+	size := uint64(len(data))
+	tree, err := filehash.Build(bytes.NewReader(data), size)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, err := tree.Proof(0, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tail, err := tree.Proof(16, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := transfer.PartialFromProofs(bytes.NewReader(data[:filehash.PieceSize]), tree.Root(), size, "head", map[uint64]*wire.HashAnswer{0: head})
+	if err != nil {
+		t.Fatal(err)
+	}
+	left.Share(f)
+	last := bytes.Clone(data)
+	clear(last[:filehash.PieceSize])
+	f, err = transfer.PartialFromProofs(bytes.NewReader(last), tree.Root(), size, "tail", map[uint64]*wire.HashAnswer{1: tail})
+	if err != nil {
+		t.Fatal(err)
+	}
+	right.Share(f)
+	dst, err := os.CreateTemp(t.TempDir(), "dst")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	if err := client.Resume(ctx, []kad.Contact{c1, c2}, tree.Root(), size, dst, nil); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, size)
+	if _, err := dst.ReadAt(got, 0); err != nil || !bytes.Equal(got, data) {
+		t.Fatal(err)
+	}
+}

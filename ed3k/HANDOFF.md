@@ -4,11 +4,17 @@ Documento para el agente que continúa el trabajo. Explica qué se ha hecho, en 
 qué falta, con el detalle suficiente para seguir sin contexto previo. Léelo entero junto con
 `ed3k/CONTRACT.md` (las reglas obligatorias) antes de tocar nada.
 
-Actualizado el 12/12/2026. La rama de trabajo y verificación es `ed3k`.
+Actualizado el 13/12/2026. La rama de trabajo y verificación es `ed3k`.
 
 ---
 
-## Estado de las fases 4 a 7 tras las pruebas privadas
+## Revisión actual para el autor
+
+El código comprobado está en `ecd1039`. El estado vigente de las fases 4 a 7, sus pruebas y sus límites están en [REVISION-PRIVADA.md](REVISION-PRIVADA.md). El [guion para el autor](PARA-EL-AUTOR.md) propone un ensayo privado en ambos sentidos. La prueba `go test -count=1 -v -run '^TestPrivateReview$' ./review` desde `ed3k/` reproduce la búsqueda y descarga tras reiniciar el índice. No publicar ejecutables, etiquetas, imágenes ni artefactos binarios. La revisión independiente y la validación del creador siguen pendientes.
+
+Las secciones siguientes describen entregas anteriores y conservan las reglas de trabajo. Los pendientes históricos ya atendidos se identifican en el informe vigente.
+
+## Estado de las fases 4 a 7 el 12/12/2026
 
 El informe [Revisión privada](REVISION-PRIVADA.md) recoge los casos reproducibles
 y las limitaciones vigentes. Se han añadido mantenimiento y caché de contactos,

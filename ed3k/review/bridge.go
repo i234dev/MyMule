@@ -185,6 +185,11 @@ func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, page)
 		return
 	}
+	if r.Method == "GET" && r.URL.Path == "/app.css" {
+		w.Header().Set("Content-Type", "text/css")
+		io.WriteString(w, styles)
+		return
+	}
 	if r.Method == "GET" && r.URL.Path == "/app.js" {
 		w.Header().Set("Content-Type", "text/javascript")
 		io.WriteString(w, script)
@@ -196,6 +201,9 @@ func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	switch {
+	case r.Method == "GET" && r.URL.Path == "/api/search":
+		b.search(w, r)
+
 	case r.Method == "GET" && r.URL.Path == "/api/downloads":
 		b.mu.Lock()
 		ids := make([]string, 0, len(b.running))

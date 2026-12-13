@@ -331,3 +331,18 @@ func (u *Uploader) rotate(stream *transport.Stream, id uploadID, address netip.A
 	}
 	return stream.Close()
 }
+
+// Info snapshots the metadata that may be published for a share.
+func (u *Uploader) Info(root filehash.Digest) *wire.FileInfo {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	f := u.files[root]
+	if f == nil {
+		return nil
+	}
+	info := &wire.FileInfo{Name: f.name, Root: root[:], Size: f.Size(), Sources: 1}
+	if len(f.have) == 0 {
+		info.Ed2K = slices.Clone(f.alias[:])
+	}
+	return info
+}

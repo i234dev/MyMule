@@ -26,6 +26,7 @@ import (
 )
 
 type Config struct {
+	PublishNames       bool
 	IndexPath          string
 	Indexes            []kad.Contact
 	NetworkName        string

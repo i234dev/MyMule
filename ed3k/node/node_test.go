@@ -205,3 +205,34 @@ func TestVerifiedRelayInSourceRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSearchSignedName(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, index := testNode(t, true)
+	client, _ := testNode(t, false)
+	sender, _ := testNode(t, false)
+	sender.config.Indexes = []kad.Contact{index}
+	client.config.Indexes = []kad.Contact{index}
+	file, err := transfer.IndexFile(bytes.NewReader([]byte("abcd")), 4, "Straße.ﬁnal.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender.Share(file)
+	if err = sender.Announce(ctx, file.Root()); err != nil {
+		t.Fatal(err)
+	}
+	if hits, err := client.Search(ctx, "strasse"); err != nil || len(hits) != 0 {
+		t.Fatal("unrequested name announcement", err)
+	}
+	if err = sender.PublishName(ctx, file.Root()); err != nil {
+		t.Fatal(err)
+	}
+	hits, err := client.Search(ctx, "STRASSE final")
+	if err != nil || len(hits) != 1 || filehash.Digest(hits[0].Root) != file.Root() || [16]byte(hits[0].Ed2K) != file.ED2K() {
+		t.Fatal(hits, err)
+	}
+	if hits, err = client.Search(ctx, "strasse otro"); err != nil || len(hits) != 0 {
+		t.Fatal(hits, err)
+	}
+}

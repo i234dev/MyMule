@@ -40,12 +40,20 @@ func (n *Node) Advertise(ctx context.Context, roots []filehash.Digest, report fu
 	if len(n.config.Indexes) == 0 || len(roots) == 0 {
 		return
 	}
+	nextName := make(map[filehash.Digest]time.Time)
 	ticker := time.NewTicker(4 * time.Hour)
 	defer ticker.Stop()
 	for {
 		for _, root := range roots {
 			if ctx.Err() != nil || n.ctx.Err() != nil {
 				return
+			}
+			if n.config.PublishNames && !time.Now().Before(nextName[root]) {
+				if err := n.PublishName(ctx, root); err == nil {
+					nextName[root] = time.Now().Add(20 * time.Hour)
+				} else if report != nil {
+					report(err)
+				}
 			}
 			if err := n.Announce(ctx, root); err != nil && report != nil {
 				report(err)

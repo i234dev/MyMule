@@ -46,6 +46,7 @@ type pendingDial struct {
 
 // Node runs one ed3k transport over a caller-owned UDP socket.
 type Node struct {
+	refresh      chan struct{}
 	downloads    *transfer.Downloader
 	reservations []kad.Contact
 	key          *identity.NodeKey
@@ -81,7 +82,7 @@ func Start(pc net.PacketConn, key *identity.NodeKey, config Config) (*Node, erro
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	n := &Node{key: key, socket: socket, ctx: ctx, cancel: cancel, tr: tr, config: config,
+	n := &Node{refresh: make(chan struct{}, 1), key: key, socket: socket, ctx: ctx, cancel: cancel, tr: tr, config: config,
 		id: key.NodeID(),
 		routing: kad.NewNode(kad.Config{ID: key.NodeID(), Named: config.NetworkName != "", Index: config.Index,
 			Address4: config.Address4, Address6: config.Address6}),
@@ -262,7 +263,10 @@ func (n *Node) Connect(ctx context.Context, contact kad.Contact) (*protocol.Sess
 			if n.live[contact] == dial.session {
 				delete(n.live, contact)
 
-				n.reservations = slices.DeleteFunc(n.reservations, func(c kad.Contact) bool { return c == contact })
+				if slices.Contains(n.reservations, contact) {
+					n.reservations = slices.DeleteFunc(n.reservations, func(c kad.Contact) bool { return c == contact })
+					n.refreshShares()
+				}
 			}
 		})
 		go n.serve(dial.session)

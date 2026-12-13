@@ -3,7 +3,6 @@ package node
 import (
 	"context"
 	"errors"
-
 	"slices"
 	"time"
 
@@ -111,6 +110,7 @@ func (n *Node) rememberRelay(c kad.Contact, s *protocol.Session) {
 	}
 	n.reservations = slices.DeleteFunc(n.reservations, func(old kad.Contact) bool { return old == c || n.live[old] == nil })
 	n.reservations = append([]kad.Contact{c}, n.reservations...)
+	n.refreshShares()
 }
 
 type relayRoute struct {

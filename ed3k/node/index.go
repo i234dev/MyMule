@@ -35,6 +35,14 @@ func (n *Node) Announce(ctx context.Context, root filehash.Digest) error {
 	return errors.Join(failures...)
 }
 
+// Coalesce address and reservation changes without blocking the network loop.
+func (n *Node) refreshShares() {
+	select {
+	case n.refresh <- struct{}{}:
+	default:
+	}
+}
+
 // Advertise refreshes shares for the lifetime of the supplied context.
 func (n *Node) Advertise(ctx context.Context, roots []filehash.Digest, report func(error)) {
 	if len(n.config.Indexes) == 0 || len(roots) == 0 {
@@ -47,6 +55,9 @@ func (n *Node) Advertise(ctx context.Context, roots []filehash.Digest, report fu
 		for _, root := range roots {
 			if ctx.Err() != nil || n.ctx.Err() != nil {
 				return
+			}
+			if n.uploads.Info(root) == nil {
+				continue
 			}
 			if n.config.PublishNames && !time.Now().Before(nextName[root]) {
 				if err := n.PublishName(ctx, root); err == nil {
@@ -65,6 +76,18 @@ func (n *Node) Advertise(ctx context.Context, roots []filehash.Digest, report fu
 		case <-n.ctx.Done():
 			return
 		case <-ticker.C:
+		case <-n.refresh:
+			select {
+			case <-ctx.Done():
+				return
+			case <-n.ctx.Done():
+				return
+			case <-time.After(5 * time.Second):
+			}
+			select {
+			case <-n.refresh:
+			default:
+			}
 		}
 	}
 }

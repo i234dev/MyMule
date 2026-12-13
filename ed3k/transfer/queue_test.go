@@ -5,6 +5,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"os"
 	"testing"
 	"time"
 
@@ -187,5 +188,72 @@ func TestQueuedSwitchBudget(t *testing.T) {
 	}
 	if len(u.waiting) != 1 || u.waiting[0].id.root != b.Root() {
 		t.Fatal("request altered queue")
+	}
+}
+
+func TestSlotOfferContinuesAsFileStream(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	server, key := transferTransport(t)
+	client, _ := transferTransport(t)
+	listener, err := protocol.Listen(server, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	dialed, err := protocol.Dial(ctx, client, listener.Addr().(*net.UDPAddr), key.NodeID(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	incoming, err := listener.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := NewUploader(1, true)
+	f, _ := IndexFile(bytes.NewReader([]byte("abcd")), 4, "file")
+	u.Share(f)
+	u.active[nodeID{77}] = true
+	for i := range 16 {
+		u.waiting = append(u.waiting, waitingUpload{id: uploadID{nodeID{byte(i)}, f.Root()}, last: time.Now()})
+	}
+	d := new(Downloader)
+	go incoming.Serve(ctx, nil, u.Handler(incoming))
+	go dialed.Serve(ctx, nil, func(ctx context.Context, s *transport.Stream, frame protocol.Frame) error {
+		return d.Offer(ctx, dialed, s, frame)
+	})
+	go u.RunOffers(ctx, func(context.Context, nodeID, netip.AddrPort) (*protocol.Session, error) { return nil, context.Canceled })
+	dst, err := os.CreateTemp(t.TempDir(), "dst")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	done := make(chan error, 1)
+	go func() { done <- d.Assemble(ctx, []*protocol.Session{dialed}, f.Root(), 4, dst, nil) }()
+	for {
+		d.mu.Lock()
+		pending := len(d.waiting) > 0
+		d.mu.Unlock()
+		if pending {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("not queued")
+		case err := <-done:
+			t.Fatal("premature return", err)
+		case <-time.After(time.Millisecond):
+		}
+	}
+	u.mu.Lock()
+	u.waiting = u.waiting[16:]
+	delete(u.active, nodeID{77})
+	u.notify()
+	u.mu.Unlock()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, 4)
+	if _, err := dst.ReadAt(got, 0); err != nil || string(got) != "abcd" {
+		t.Fatal(err, string(got))
 	}
 }

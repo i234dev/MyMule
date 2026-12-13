@@ -130,6 +130,9 @@ func Start(pc net.PacketConn, key *identity.NodeKey, config Config) (*Node, erro
 	}
 	n.listener = ln
 	n.reach = nat.NewReachTester(n.ctx, n.tr, config.NetworkName != "", n.routing.Table, n.Connect)
+	go n.uploads.RunOffers(n.ctx, func(ctx context.Context, id kad.ID, ep netip.AddrPort) (*protocol.Session, error) {
+		return n.Connect(ctx, kad.Contact{ID: id, Endpoint: ep})
+	})
 	go n.accept()
 	return n, nil
 }
@@ -178,7 +181,13 @@ func (n *Node) serve(session *protocol.Session) {
 			return kadHandler(ctx, frame)
 		}
 	}
-	_ = session.Serve(n.ctx, handler, n.uploads.Handler(session))
+	upload := n.uploads.Handler(session)
+	_ = session.Serve(n.ctx, handler, func(ctx context.Context, stream *transport.Stream, frame protocol.Frame) error {
+		if frame.Type == protocol.TypeSlotOffer {
+			return n.downloads.Offer(ctx, session, stream, frame)
+		}
+		return upload(ctx, stream, frame)
+	})
 }
 
 func (n *Node) Addr() net.Addr                  { return n.listener.Addr() }

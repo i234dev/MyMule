@@ -44,6 +44,15 @@ func (d *Downloader) download(ctx context.Context, session *protocol.Session, ro
 	if err != nil {
 		return err
 	}
+	err = d.receive(ctx, session, stream, root, size, dst, job)
+	var q *Queued
+	if d != nil && job != nil && errors.As(err, &q) && q.Recheck > 0 {
+		return d.await(ctx, uploadID{session.PeerNodeID(), root}, q, size, job)
+	}
+	return err
+}
+
+func (d *Downloader) receive(ctx context.Context, session *protocol.Session, stream *transport.Stream, root filehash.Digest, size uint64, dst io.Writer, job *assembly) error {
 	defer stream.CancelRead(0)
 	closed := false
 	defer func() {

@@ -159,7 +159,7 @@ func (s *Session) ServeOne(ctx context.Context, handler Handler) error {
 	return s.ServeExchange(ctx, handler, nil)
 }
 
-// FileHandler continues an exchange that opened with a FileRequest.
+// FileHandler continues an exchange that opened with a FileRequest or SlotOffer.
 type FileHandler func(context.Context, *transport.Stream, Frame) error
 
 // ServeExchange dispatches long-lived file streams and ordinary requests.
@@ -198,7 +198,7 @@ func (s *Session) serveStream(ctx context.Context, stream *transport.Stream, han
 	stop := setStreamDeadline(ctx, stream, stream.OpenedAt().Add(requestTimeout))
 	defer stop()
 	frame, err := ReadFrame(stream)
-	if err == nil && frame.Type == TypeFileRequest && files != nil {
+	if err == nil && (frame.Type == TypeFileRequest || frame.Type == TypeSlotOffer) && files != nil {
 		deadline, _ := ctx.Deadline()
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
@@ -268,6 +268,15 @@ func (s *Session) serveStream(ctx context.Context, stream *transport.Stream, han
 // OpenFile starts a file exchange after Hello and leaves both halves open.
 // The caller owns the returned stream.
 func (s *Session) OpenFile(ctx context.Context, request *wire.FileRequest) (*transport.Stream, error) {
+	return s.openLongStream(ctx, request)
+}
+
+// OpenOffer reverses the initiator of an exchange for a disconnected waiter.
+func (s *Session) OpenOffer(ctx context.Context, request *wire.SlotOffer) (*transport.Stream, error) {
+	return s.openLongStream(ctx, request)
+}
+
+func (s *Session) openLongStream(ctx context.Context, request proto.Message) (*transport.Stream, error) {
 	stream, err := s.conn.OpenStream(ctx)
 	if err != nil {
 		return nil, err

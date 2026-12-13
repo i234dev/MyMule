@@ -126,7 +126,7 @@ func (n *Node) Resume(ctx context.Context, sources []kad.Contact, root filehash.
 		}
 		err := n.downloads.Assemble(ctx, sessions, root, size, dst, legacy)
 		var q *transfer.Queued
-		if !errors.As(err, &q) || q.Recheck <= 0 {
+		if !errors.As(err, &q) {
 			return err
 		}
 		select {

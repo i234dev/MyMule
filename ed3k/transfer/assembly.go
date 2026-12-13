@@ -88,7 +88,7 @@ func (d *Downloader) Assemble(ctx context.Context, sessions []*protocol.Session,
 		round, stop := context.WithCancel(ctx)
 		for s := range ready {
 			go func() {
-				child, cancel := context.WithTimeout(round, 2*time.Hour)
+				child, cancel := context.WithTimeout(round, 5*time.Hour)
 				defer cancel()
 				ch <- result{s, d.download(child, s, root, size, nil, a)}
 			}()

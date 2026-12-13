@@ -31,6 +31,7 @@ type uploadID struct {
 }
 
 type waitingUpload struct {
+	offering bool
 	session  *protocol.Session
 	endpoint netip.AddrPort
 	switched time.Time

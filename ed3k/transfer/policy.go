@@ -29,6 +29,7 @@ type penalty struct {
 // Downloader keeps local §12.3 evidence. Transport enforcement happens outside
 // the lock and only after the BadBlock write has been attempted.
 type Downloader struct {
+	waiting map[uploadID]chan offer
 	mu      sync.Mutex
 	records []penalty
 	file    checkpoint.File

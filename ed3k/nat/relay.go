@@ -187,7 +187,7 @@ func (r *RelayService) Reserve(ctx context.Context, s *protocol.Session) error {
 	r.mu.Unlock()
 	reply := new(wire.Relay)
 	err := s.Request(ctx, &wire.Relay{Reserve: true}, reply, false)
-	if err == nil && (reply.Ttl == 0 || reply.Ttl > 30) {
+	if err == nil && (reply.Ttl == 0 || reply.Ttl > 300 || reply.Ttl > 30 && hello.Caps&4 == 0) {
 		err = protocol.ErrMalformed
 	}
 	if err != nil {
@@ -198,7 +198,13 @@ func (r *RelayService) Reserve(ctx context.Context, s *protocol.Session) error {
 		return err
 	}
 	go func() {
-		ticker := time.NewTicker(20 * time.Second)
+		interval := func() time.Duration {
+			if hello.Caps&4 != 0 && reply.Ttl >= 120 {
+				return time.Duration(54000+mathrand.IntN(12001)) * time.Millisecond
+			}
+			return 20 * time.Second
+		}
+		ticker := time.NewTicker(interval())
 		defer ticker.Stop()
 		defer func() { r.mu.Lock(); delete(r.reserved, s); r.mu.Unlock(); stop() }()
 		for {
@@ -207,6 +213,7 @@ func (r *RelayService) Reserve(ctx context.Context, s *protocol.Session) error {
 				return
 			case <-ticker.C:
 				s.Ping()
+				ticker.Reset(interval())
 			}
 		}
 	}()

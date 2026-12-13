@@ -18,6 +18,10 @@ import (
 
 // Config holds the options of a Transport. The zero value is valid.
 type Config struct {
+	// Index and KnownIndex select the extended idle timeout of §11.
+	Index      bool
+	KnownIndex func([identity.NodeIDSize]byte) bool
+
 	// NetworkName selects an ed3k network. An empty name selects the
 	// public network. A configured name may contain secret bytes.
 	NetworkName string
@@ -145,6 +149,9 @@ func (t *Transport) Listen() (*Listener, error) {
 		return nil, errors.New("ed3k transport: already listening")
 	}
 	config := quicConfigFor(false)
+	if t.cfg.Index {
+		config.MaxIdleTimeout = 300 * time.Second
+	}
 	if t.udp != nil {
 		config.NewDatagramWriter = func() quic.DatagramWriter {
 			return t.udp.Writer(false, t.key.NodeID())
@@ -286,6 +293,9 @@ func checkDialAddr(addr *net.UDPAddr) error {
 
 func (t *Transport) dialTLS(ctx context.Context, addr *net.UDPAddr, expected [identity.NodeIDSize]byte, tlsConf *tls.Config) (*Conn, error) {
 	config := quicConfigFor(true)
+	if t.cfg.Index || t.cfg.KnownIndex != nil && t.cfg.KnownIndex(expected) {
+		config.MaxIdleTimeout = 300 * time.Second
+	}
 	var release func()
 	if t.udp != nil {
 		release = t.udp.Register(addr, expected)

@@ -182,3 +182,26 @@ func TestSourceDiscoveryByIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestVerifiedRelayInSourceRecord(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, index := testNode(t, true)
+	client, _ := testNode(t, false)
+	sender, source := testNode(t, false)
+	sender.config.Indexes = []kad.Contact{index}
+	client.config.Indexes = []kad.Contact{index}
+	sender.maintainRelays(ctx, make(map[kad.Contact]time.Time))
+	root := filehash.Digest{1}
+	if err := sender.Announce(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	_, routes, err := client.discover(ctx, root)
+	if err != nil || len(routes) != 1 || routes[0].target != source.ID || routes[0].via != index {
+		t.Fatal(routes, err)
+	}
+	s, err := client.Punch(ctx, routes[0].via, routes[0].target)
+	if err != nil || s.PeerNodeID() != source.ID {
+		t.Fatal(err)
+	}
+}

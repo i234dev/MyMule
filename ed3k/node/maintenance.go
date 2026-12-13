@@ -160,6 +160,7 @@ func (n *Node) Maintain(ctx context.Context, d Discovery) {
 	var nextFetch, nextJoin, nextSave, nextIndex time.Time
 	var fetched [][]kad.Contact
 	delay := 5 * time.Minute
+	retry := make(map[kad.Contact]time.Time)
 	var probes [2]probeSchedule
 	tick := time.NewTicker(15 * time.Second)
 	defer tick.Stop()
@@ -169,6 +170,7 @@ func (n *Node) Maintain(ctx context.Context, d Discovery) {
 			warn(n.saveIndex())
 			nextIndex = now.Add(time.Minute)
 		}
+		n.maintainRelays(ctx, retry)
 		count := 0
 		for i, v6 := range []bool{false, true} {
 			n.probe(ctx, v6, &probes[i])

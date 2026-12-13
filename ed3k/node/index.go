@@ -23,9 +23,9 @@ func (n *Node) index(ctx context.Context, c kad.Contact, r *wire.KadRequest) (*w
 func (n *Node) Announce(ctx context.Context, root filehash.Digest) error {
 	var failures []error
 	for _, c := range n.config.Indexes {
-		r := &wire.KadRequest{Kind: wire.Kind_SOURCE, Target: root[:16], Store: &wire.Store{Source: &wire.Peer{}}}
+		r := &wire.KadRequest{Kind: wire.Kind_SOURCE, Target: root[:16], Store: &wire.Store{Source: n.sourcePeer()}}
 		answer, err := n.index(ctx, c, r)
-		if err == nil && (len(answer.Results) != 1 || answer.Results[0] != wire.StoreResult_STORED) {
+		if err == nil && (len(answer.Results) > 1 || len(answer.Results) == 1 && answer.Results[0] != wire.StoreResult_STORED) {
 			err = errors.New("ed3k: source declined")
 		}
 		if err != nil {

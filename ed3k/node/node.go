@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -42,20 +43,21 @@ type pendingDial struct {
 
 // Node runs one ed3k transport over a caller-owned UDP socket.
 type Node struct {
-	key      *identity.NodeKey
-	saveMu   sync.Mutex
-	ctx      context.Context
-	cancel   context.CancelFunc
-	socket   *trackedSocket
-	tr       *transport.Transport
-	listener *protocol.Listener
-	config   Config
-	id       kad.ID
-	routing  *kad.Node
-	uploads  *transfer.Uploader
-	observed nat.Observer
-	reach    *nat.ReachTester
-	relays   *nat.RelayService
+	reservations []kad.Contact
+	key          *identity.NodeKey
+	saveMu       sync.Mutex
+	ctx          context.Context
+	cancel       context.CancelFunc
+	socket       *trackedSocket
+	tr           *transport.Transport
+	listener     *protocol.Listener
+	config       Config
+	id           kad.ID
+	routing      *kad.Node
+	uploads      *transfer.Uploader
+	observed     nat.Observer
+	reach        *nat.ReachTester
+	relays       *nat.RelayService
 
 	mu      sync.Mutex
 	live    map[kad.Contact]*protocol.Session
@@ -68,7 +70,9 @@ func Start(pc net.PacketConn, key *identity.NodeKey, config Config) (*Node, erro
 	}
 	config.Indexes = append([]kad.Contact(nil), config.Indexes...)
 	socket := &trackedSocket{PacketConn: pc, sent: make(map[netip.Prefix]time.Time)}
-	tr, err := transport.NewTransport(socket, key, transport.Config{NetworkName: config.NetworkName})
+	tr, err := transport.NewTransport(socket, key, transport.Config{NetworkName: config.NetworkName, Index: config.Index, KnownIndex: func(id kad.ID) bool {
+		return slices.ContainsFunc(config.Indexes, func(c kad.Contact) bool { return c.ID == id })
+	}})
 	if err != nil {
 		return nil, err
 	}
@@ -237,6 +241,8 @@ func (n *Node) Connect(ctx context.Context, contact kad.Contact) (*protocol.Sess
 			defer n.mu.Unlock()
 			if n.live[contact] == dial.session {
 				delete(n.live, contact)
+
+				n.reservations = slices.DeleteFunc(n.reservations, func(c kad.Contact) bool { return c == contact })
 			}
 		})
 		go n.serve(dial.session)
@@ -278,7 +284,11 @@ func (n *Node) ReserveRelay(ctx context.Context, contact kad.Contact) error {
 	if err != nil {
 		return err
 	}
-	return n.relays.Reserve(ctx, session)
+	if err := n.relays.Reserve(ctx, session); err != nil {
+		return err
+	}
+	n.rememberRelay(contact, session)
+	return nil
 }
 
 // Punch asks a verified relay to introduce target, then authenticates target

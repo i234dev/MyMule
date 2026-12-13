@@ -17,6 +17,12 @@ import (
 // Sources asks both routing tables for direct sources. Every resulting
 // candidate still has to authenticate before any data is requested.
 func (n *Node) Sources(ctx context.Context, root filehash.Digest) ([]kad.Contact, error) {
+	contacts, _, err := n.discover(ctx, root)
+	return contacts, err
+}
+
+func (n *Node) discover(ctx context.Context, root filehash.Digest) ([]kad.Contact, []relayRoute, error) {
+	var routes []relayRoute
 	seen := map[kad.Contact]bool{}
 	var out []kad.Contact
 	var errs []error
@@ -41,7 +47,10 @@ func (n *Node) Sources(ctx context.Context, root filehash.Digest) ([]kad.Contact
 				if len(p.Id) != 16 || kad.ID(p.Id) == n.id {
 					continue
 				}
-				for _, raw := range [][]byte{p.Ep4, p.Ep6} {
+				if len(routes) < 48 {
+					routes = append(routes, n.routes(p)...)
+				}
+				for _, raw := range [][]byte{p.Ep6, p.Ep4} {
 					ep, err := endpoint.Parse(raw)
 					if err != nil || !endpoint.Allowed(ep, n.config.NetworkName != "") {
 						continue
@@ -55,7 +64,7 @@ func (n *Node) Sources(ctx context.Context, root filehash.Digest) ([]kad.Contact
 			}
 		}
 	}
-	return out, errors.Join(errs...)
+	return out, routes, errors.Join(errs...)
 }
 
 // Resume reopens the staging file's missing ranges from authenticated sources.
@@ -65,10 +74,11 @@ func (n *Node) Resume(ctx context.Context, sources []kad.Contact, root filehash.
 	defer cancel()
 	stop := context.AfterFunc(n.ctx, cancel)
 	defer stop()
-	if len(sources) == 0 {
+	var routes []relayRoute
+	if len(sources) == 0 && size > 0 {
 		var err error
-		sources, err = n.Sources(ctx, root)
-		if err != nil && len(sources) == 0 {
+		sources, routes, err = n.discover(ctx, root)
+		if err != nil && len(sources) == 0 && len(routes) == 0 {
 			return err
 		}
 	}
@@ -91,6 +101,24 @@ func (n *Node) Resume(ctx context.Context, sources []kad.Contact, root filehash.
 			}
 			if len(sessions) == 16 {
 				break
+			}
+		}
+		for _, r := range routes {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if len(sessions) >= 16 {
+				break
+			}
+			if seen[r.target] {
+				continue
+			}
+			trial, end := context.WithTimeout(ctx, 15*time.Second)
+			s, err := n.Punch(trial, r.via, r.target)
+			end()
+			if err == nil {
+				sessions = append(sessions, s)
+				seen[r.target] = true
 			}
 		}
 		if len(sessions) == 0 && size > 0 {

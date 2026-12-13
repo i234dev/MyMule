@@ -82,3 +82,27 @@ func TestAddressQuotaAcrossTargets(t *testing.T) {
 		t.Fatal("expired quota")
 	}
 }
+
+func TestFullNotesAndSpillLifetime(t *testing.T) {
+	n := NewNode(Config{Index: true})
+	now := time.Now()
+	target := recordTarget{ID{1}, wire.Kind_NOTE}
+	for i := range 65 {
+		pub := [32]byte{byte(i)}
+		ip := netip.AddrFrom4([4]byte{8, 8, byte(i), 1})
+		body := &wire.Record{Expires: uint64(now.Add(time.Hour).Unix()), Note: &wire.Note{}}
+		result := n.records.putSigned(target, pub, ip, &wire.Signed{}, body, 0, false, now)
+		if i < 64 && result != wire.StoreResult_STORED || i == 64 && result != wire.StoreResult_FULL {
+			t.Fatal(i, result)
+		}
+	}
+	a := new(wire.KadAnswer)
+	n.records.status(target, a, now.Add(24*time.Hour))
+	if !a.Spill {
+		t.Fatal("missing spill")
+	}
+	n.records.status(target, a, now.Add(7*24*time.Hour))
+	if a.Spill {
+		t.Fatal("stale spill")
+	}
+}

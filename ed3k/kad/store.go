@@ -35,6 +35,7 @@ type storedRecord struct {
 	file       *wire.FileInfo
 }
 type recordStore struct {
+	spill  map[recordTarget]time.Time
 	usage  map[netip.Prefix]int
 	mu     sync.Mutex
 	sets   map[recordTarget]map[recordKey]storedRecord
@@ -125,8 +126,8 @@ func (s *recordStore) putSource(target recordTarget, source *wire.Peer, name str
 	if hostCount >= 8 || siteCount >= 32 {
 		return wire.StoreResult_REJECTED
 	}
-	if _, held := set[key]; !held && len(set) >= 1000 {
-		return wire.StoreResult_FULL
+	if _, held := set[key]; !held && len(set) >= 10000 {
+		return s.full(target, now)
 	}
 	return s.insert(target, key, storedRecord{pub: key.pub, host: origin.host, site: origin.site, source: source, name: name, expires: now.Add(5 * time.Hour)}, set, now)
 }
@@ -141,29 +142,55 @@ func (s *recordStore) putSigned(target recordTarget, pub [32]byte, ip netip.Addr
 	set := s.set(target, now)
 	origin := groups(ip)
 	expiry := time.Unix(int64(body.Expires), 0)
-	if old, held := set[key]; held {
-		if old.expires.After(expiry) || old.expires.Equal(expiry) && (!old.forwarded || forwarded) {
-			return wire.StoreResult_OLDER
-		}
-	} else {
-		hostCount, siteCount, fileCount := 0, 0, 0
-		for other, record := range set {
-			if other.root != key.root {
+	old, held := set[key]
+	if held && (old.expires.After(expiry) || old.expires.Equal(expiry) && (!old.forwarded || forwarded)) {
+		return wire.StoreResult_OLDER
+	}
+	if target.kind == wire.Kind_NOTE {
+		hosts, sites := 0, 0
+		for other, r := range set {
+			if other == key {
 				continue
 			}
-			fileCount++
-			if record.host == origin.host {
-				hostCount++
+			if r.host == origin.host {
+				hosts++
 			}
-			if record.site == origin.site {
-				siteCount++
+			if r.site == origin.site {
+				sites++
 			}
 		}
-		if target.kind == wire.Kind_NOTE && (hostCount >= 4 || siteCount >= 8) {
+		if hosts >= 4 || sites >= 8 {
 			return wire.StoreResult_REJECTED
 		}
-		if target.kind == wire.Kind_KEYWORD && (fileCount >= 3 || siteCount >= 1) {
+		if !held && len(set) >= 64 {
+			return s.full(target, now)
+		}
+	} else {
+		files := make(map[[32]byte]bool)
+		publisherFiles, sameFile := 0, 0
+		for other, r := range set {
+			if other == key {
+				continue
+			}
+			files[other.root] = true
+			if other.pub == pub {
+				publisherFiles++
+			}
+			if other.root == key.root {
+				sameFile++
+				if r.site == origin.site {
+					return wire.StoreResult_DECLINED
+				}
+			}
+		}
+		if publisherFiles >= 1000 {
+			return wire.StoreResult_REJECTED
+		}
+		if sameFile >= 3 {
 			return wire.StoreResult_DECLINED
+		}
+		if !held && sameFile == 0 && len(files) >= levelSize {
+			return s.full(target, now)
 		}
 	}
 	return s.insert(target, key, storedRecord{pub: pub, root: key.root, host: origin.host, site: origin.site,
@@ -246,4 +273,44 @@ func matchesQuery(q *wire.Query, f *wire.FileInfo) bool {
 		}
 	}
 	return true
+}
+
+// An index may use a smaller keyword level (§11). The node-wide budget
+// remains separate: global exhaustion is BUSY, never a hint to change levels.
+const levelSize = 1024
+
+func (s *recordStore) full(target recordTarget, now time.Time) wire.StoreResult {
+	if s.spill == nil {
+		s.spill = make(map[recordTarget]time.Time)
+	}
+	lifetime := 7 * 24 * time.Hour
+	if target.kind == wire.Kind_SOURCE {
+		lifetime = 5 * time.Hour
+	}
+	if len(s.spill) >= maxStoredRecords {
+		for t, end := range s.spill {
+			if !now.Before(end) {
+				delete(s.spill, t)
+			}
+		}
+		if len(s.spill) >= maxStoredRecords {
+			return wire.StoreResult_BUSY
+		}
+	}
+	s.spill[target] = now.Add(lifetime)
+	return wire.StoreResult_FULL
+}
+
+func (s *recordStore) status(target recordTarget, a *wire.KadAnswer, now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a.Spill = now.Before(s.spill[target])
+	if target.kind != wire.Kind_KEYWORD {
+		return
+	}
+	roots := make(map[[32]byte]bool)
+	for key := range s.set(target, now) {
+		roots[key.root] = true
+	}
+	a.Load = uint32(len(roots) * 100 / levelSize)
 }

@@ -138,6 +138,7 @@ func (n *Node) answer(session *protocol.Session, r *wire.KadRequest, encoded sig
 	if !answer.Responsible || r.Kind == wire.Kind_NONE {
 		return answer, nil
 	}
+	defer n.records.status(recordTarget{target, r.Kind}, answer, now)
 	switch {
 	case r.Store != nil:
 		switch r.Kind {

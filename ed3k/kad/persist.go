@@ -26,6 +26,16 @@ type savedRecord struct {
 	Forwarded bool
 }
 
+type savedSpill struct {
+	Target ID
+	Kind   wire.Kind
+	Until  time.Time
+}
+type savedIndex struct {
+	Records []savedRecord
+	Spill   []savedSpill
+}
+
 func (n *Node) SaveIndex(file checkpoint.File, now time.Time) error {
 	s := &n.records
 	s.mu.Lock()
@@ -44,24 +54,30 @@ func (n *Node) SaveIndex(file checkpoint.File, now time.Time) error {
 			rows = append(rows, savedRecord{target.target, target.kind, r.pub, r.host.Addr(), r.expires, r.name, data, r.level, r.forwarded})
 		}
 	}
+	state := savedIndex{Records: rows}
+	for t, until := range s.spill {
+		if now.Before(until) {
+			state.Spill = append(state.Spill, savedSpill{t.target, t.kind, until})
+		}
+	}
 	s.mu.Unlock()
-	return file.Save(rows)
+	return file.Save(state)
 }
 
 // LoadIndex runs before Listen. Rebuild through admission, preserving original
 // expiry even when the remaining lifetime is less than a full refresh period.
 func (n *Node) LoadIndex(file checkpoint.File, now time.Time) error {
-	var rows []savedRecord
-	if err := file.Load(&rows); errors.Is(err, os.ErrNotExist) {
+	var state savedIndex
+	if err := file.Load(&state); errors.Is(err, os.ErrNotExist) {
 		return nil
 	} else if err != nil {
 		return err
 	}
-	if len(rows) > maxStoredRecords {
+	if len(state.Records) > maxStoredRecords || len(state.Spill) > maxStoredRecords {
 		return checkpoint.ErrInvalid
 	}
 	tmp := NewNode(n.config)
-	for _, r := range rows {
+	for _, r := range state.Records {
 		if !r.Expires.After(now) {
 			continue
 		}
@@ -93,6 +109,12 @@ func (n *Node) LoadIndex(file checkpoint.File, now time.Time) error {
 			if err != nil || !r.Expires.Equal(time.Unix(int64(body.Expires), 0)) || tmp.records.putSigned(target, r.Publisher, r.Host, clean, body, r.Level, r.Forwarded, now) != wire.StoreResult_STORED {
 				return checkpoint.ErrInvalid
 			}
+		}
+	}
+	n.records.spill = make(map[recordTarget]time.Time)
+	for _, x := range state.Spill {
+		if now.Before(x.Until) {
+			n.records.spill[recordTarget{x.Target, x.Kind}] = x.Until
 		}
 	}
 	n.records.sets, n.records.count, n.records.usage = tmp.records.sets, tmp.records.count, tmp.records.usage

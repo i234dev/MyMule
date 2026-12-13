@@ -19,6 +19,20 @@ const (
 	mularrMagnet = "magnet:?xt=urn:btih:" + mularrID + "&dn=ed2k%3A%2F%2F%7Cfile%7CPrueba%20%C3%B1%20%2B%20100%252525%20%25252520.mkv%7C123456%7C0123456789ABCDEF0123456789ABCDEF%7C%2F"
 )
 
+func TestHispashareOffByDefault(t *testing.T) {
+	fx := newFixture(t)
+	base := fx.srv.URL + "/api/v2/torrents/add?apikey=" + testKey
+	for _, raw := range []string{amuMagnet, mularrMagnet} {
+		code, body := post(t, http.DefaultClient, base, url.Values{"urls": {raw}})
+		if code != http.StatusUnsupportedMediaType || body != "Fails." {
+			t.Fatalf("unexpected response %d %q", code, body)
+		}
+	}
+	if _, files := fx.m.Status(); len(files) != 0 {
+		t.Fatal("added a magnet without opting in")
+	}
+}
+
 func TestHispashare(t *testing.T) {
 	for _, tc := range []struct{ name, raw, id, other string }{
 		{"aMuTorrent", amuMagnet, amuID, mularrMagnet},
@@ -26,6 +40,7 @@ func TestHispashare(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fx := newFixture(t)
+			fx.a.cfg.Hispashare = true
 			jar, _ := cookiejar.New(nil)
 			c := &http.Client{Jar: jar}
 			login := func(host string) string {

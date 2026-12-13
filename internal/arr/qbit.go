@@ -454,6 +454,10 @@ func (a *Adapter) qAdd(w http.ResponseWriter, r *http.Request) {
 		var item submission
 		var err error
 		if strings.HasPrefix(strings.ToLower(u), "magnet:") {
+			if !a.cfg.Hispashare {
+				problems = append(problems, "eD2K magnets require arr_hispashare")
+				continue
+			}
 			item.link, item.magnetHash, err = parseMagnet(u)
 		} else {
 			item.link, err = linkFromURL(u)

@@ -1157,6 +1157,7 @@ func publicRoutes(e *engine, downloadDir string) http.Handler {
 		store, _ := config.Path("arr.json")
 		signKey, _ := config.SigningKey(settings.APIKey)
 		arr.New(arr.Config{Manager: m, REST: rest, Key: settings.APIKey, SignKey: signKey, DownloadDir: downloadDir,
+			Hispashare:     settings.ArrHispashare,
 			SharesFinished: settings.Sharing && settings.ShareDownloads,
 			ShareFor:       time.Duration(settings.ArrShareDays) * 24 * time.Hour,
 			StorePath:      store, Log: logf, Languages: settings.SearchLanguages,

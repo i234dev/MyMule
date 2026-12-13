@@ -27,6 +27,7 @@ type Config struct {
 	// (config.SigningKey); nil = the API key.
 	SignKey     []byte
 	DownloadDir string // where finished files end up
+	Hispashare  bool   // accept eD2K magnets from hispashare-torznab
 	// SharesFinished: finished files stay shared with other eD2K users
 	// (sharing and share_downloads on). When false, the apps are told
 	// that finished downloads have reached their seeding goal, so they

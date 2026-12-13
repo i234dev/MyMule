@@ -88,6 +88,8 @@ type Settings struct {
 	// ArrSupport turns on the Torznab indexer and the qBittorrent-
 	// compatible API for Radarr, Sonarr and the like. Off by default.
 	ArrSupport bool
+	// ArrHispashare allows synthetic eD2K magnets on the *arr API.
+	ArrHispashare bool
 
 	// ArrShareDays is how many days a finished download of Radarr, Sonarr
 	// and the like stays shared before the app may remove it (it then
@@ -238,6 +240,8 @@ var settingsDoc = []setting{
 		func(s Settings) string { return s.TMDBKey }},
 	{"arr_support", "Radarr, Sonarr, Lidarr, Readarr and Prowlarr support (see docs/ARR.md):\ntrue serves a Torznab indexer and a qBittorrent-compatible API on\napi_listen. false = off.",
 		func(s Settings) string { return strconv.FormatBool(s.ArrSupport) }},
+	{"arr_hispashare", "Accept eD2K magnets from hispashare-torznab via the qBittorrent API.\nRequires arr_support. MyMule does not contact Hispashare.",
+		func(s Settings) string { return strconv.FormatBool(s.ArrHispashare) }},
 	{"notify_urls", "Notifications when a download finishes, the wish list finds something,\nor something fails. Where to send them, separated by spaces:\nntfy://topic (ntfy.sh) or ntfy://your-server/topic, tgram://BOT_TOKEN/CHAT_ID\n(Telegram), discord://WEBHOOK_ID/WEBHOOK_TOKEN, or any https:// address\n(gets a JSON POST). Empty = no notifications.",
 		func(s Settings) string { return s.NotifyURLs }},
 	{"telegram_control", "Control MyMule from Telegram: BOT_TOKEN/CHAT_ID (the bot's token from\n@BotFather, and your chat ID). Write the bot what you are looking for and\nit answers with the best files to download; send it ed2k:// links;\n/status lists the downloads. It answers that chat only, and only\nmymule.conf can set this. Empty = off.",
@@ -607,6 +611,12 @@ func parseSettings(text string, s *Settings) (map[string]bool, error) {
 				return present, fmt.Errorf("line %d: arr_support must be true or false", line)
 			}
 			s.ArrSupport = b
+		case "arr_hispashare":
+			b, err := strconv.ParseBool(val)
+			if err != nil {
+				return present, fmt.Errorf("line %d: arr_hispashare must be true or false", line)
+			}
+			s.ArrHispashare = b
 		case "update_check":
 			b, err := strconv.ParseBool(val)
 			if err != nil {

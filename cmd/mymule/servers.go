@@ -94,10 +94,10 @@ func loadServers() ([]server.Info, error) {
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
-	if err != nil {
+	if settings.EMuleSecurityOnly && err != nil {
 		return nil, err // never use a partially parsed snapshot
 	}
-	return list, nil
+	return list, err
 }
 
 // serversMu serialises the changes to server.met made by this process

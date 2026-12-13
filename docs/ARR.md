@@ -93,6 +93,11 @@ time limits have no effect.
 
 ### Optional Hispashare indexer
 
+This feature is off by default, including on existing Radarr/Sonarr setups.
+Set `arr_support = true` and `arr_hispashare = true` in mymule.conf, then
+restart MyMule. In Docker set `MYMULE_ARR_SUPPORT=true` and
+`MYMULE_ARR_HISPASHARE=true` and recreate the container.
+
 Keep MyMule as the qBittorrent download client above, with URL Base empty.
 Add [hispashare-torznab](https://github.com/ahhhv/hispashare-torznab)
 as a separate Generic Torznab indexer in Prowlarr or directly in Sonarr

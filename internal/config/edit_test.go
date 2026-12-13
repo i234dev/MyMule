@@ -306,3 +306,43 @@ func TestAPILocked(t *testing.T) {
 		t.Fatal("a misspelt setting was taken")
 	}
 }
+
+// Upgrading with an existing *arr setup should leave both new features off.
+func TestOptionalIntegrationsUpgrade(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("MYMULE_HOME", home)
+	if err := os.WriteFile(filepath.Join(home, SettingsFile), []byte("arr_support = true\nserver = 11.0.0.1:4661\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := LoadSettings()
+	if err != nil || !s.ArrSupport || s.ArrHispashare || s.EMuleSecurityOnly || s.Server != "11.0.0.1:4661" {
+		t.Fatalf("upgrade changed server or integration defaults: %v", err)
+	}
+	fields, err := ReadSettingsForEdit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := 0
+	for _, f := range fields {
+		if f.Key == "emule_security_only" || f.Key == "arr_hispashare" {
+			found++
+			if f.Kind != "bool" || f.Default != "false" || f.Value != "false" || f.Locked {
+				t.Fatalf("wrong web setting: %+v", f)
+			}
+		}
+	}
+	if found != 2 {
+		t.Fatal("missing option")
+	}
+	if err := UpdateSettings(map[string]string{"arr_hispashare": "true"}, okFolder); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := LoadSettings(); err != nil || !s.ArrHispashare || s.EMuleSecurityOnly {
+		t.Fatalf("independent opt-in failed: %v", err)
+	}
+	t.Setenv("MYMULE_ARR_HISPASHARE", "false")
+	t.Setenv("MYMULE_EMULE_SECURITY_ONLY", "true")
+	if s, err := LoadSettings(); err != nil || s.ArrHispashare || !s.EMuleSecurityOnly {
+		t.Fatalf("container overrides failed: %v", err)
+	}
+}

@@ -229,7 +229,9 @@ func TestSlotOfferContinuesAsFileStream(t *testing.T) {
 	go dialed.Serve(ctx, nil, func(ctx context.Context, s *transport.Stream, frame protocol.Frame) error {
 		return d.Offer(ctx, dialed, s, frame)
 	})
-	go u.RunOffers(ctx, func(context.Context, nodeID, netip.AddrPort) (*protocol.Session, error) { return nil, context.Canceled })
+	go u.RunOffers(ctx, func(context.Context, nodeID, netip.AddrPort, []byte, []byte) (*protocol.Session, error) {
+		return nil, context.Canceled
+	})
 	dst, err := os.CreateTemp(t.TempDir(), "dst")
 	if err != nil {
 		t.Fatal(err)
@@ -263,5 +265,19 @@ func TestSlotOfferContinuesAsFileStream(t *testing.T) {
 	got := make([]byte, 4)
 	if _, err := dst.ReadAt(got, 0); err != nil || string(got) != "abcd" {
 		t.Fatal(err, string(got))
+	}
+}
+
+func TestQueueRelayBounds(t *testing.T) {
+	o := new(owner)
+	req := &wire.FileRequest{Relays4: bytes.Repeat([]byte{1}, 22*10), Relays6: bytes.Repeat([]byte{2}, 34*3)}
+	if !o.updateRelays(req) || len(o.relays4) != 44 || len(o.relays6) != 68 {
+		t.Fatal("relay list not bounded")
+	}
+	if o.updateRelays(&wire.FileRequest{Relays4: []byte{1}}) {
+		t.Fatal("malformed list accepted")
+	}
+	if !o.updateRelays(&wire.FileRequest{Relays6: []byte{}}) || len(o.relays6) != 0 || len(o.relays4) != 44 {
+		t.Fatal("absent or cleared list ignored")
 	}
 }

@@ -20,12 +20,13 @@ type turn struct {
 }
 
 type owner struct {
-	read    <-chan readResult
-	id      uploadID
-	stream  *transport.Stream
-	session *protocol.Session
-	turn    *turn
-	hold    *time.Timer
+	relays4, relays6 []byte
+	read             <-chan readResult
+	id               uploadID
+	stream           *transport.Stream
+	session          *protocol.Session
+	turn             *turn
+	hold             *time.Timer
 }
 
 // attach serializes admission for one identity without holding the queue lock
@@ -103,6 +104,7 @@ func (u *Uploader) attach(o *owner, addr netip.AddrPort, brief bool) (*SharedFil
 		if w.id == o.id {
 			u.waiting[i].session = o.session
 			u.waiting[i].endpoint = addr
+			u.waiting[i].relays4, u.waiting[i].relays6 = o.relays4, o.relays6
 			u.waiting[i].failures = 0
 			u.waiting[i].skip = false
 		}
@@ -149,4 +151,19 @@ func (u *Uploader) drop(id uploadID) {
 	defer u.mu.Unlock()
 	u.waiting = slices.DeleteFunc(u.waiting, func(w waitingUpload) bool { return w.id == id })
 	u.notify()
+}
+
+// Retain at most two compact contacts per family. The callback validates
+// address policy and authenticates any relay before requesting signalling.
+func (o *owner) updateRelays(req *wire.FileRequest) bool {
+	if len(req.Relays4)%22 != 0 || len(req.Relays6)%34 != 0 {
+		return false
+	}
+	if req.Relays4 != nil {
+		o.relays4 = slices.Clone(req.Relays4[:min(len(req.Relays4), 44)])
+	}
+	if req.Relays6 != nil {
+		o.relays6 = slices.Clone(req.Relays6[:min(len(req.Relays6), 68)])
+	}
+	return true
 }

@@ -31,15 +31,16 @@ type uploadID struct {
 }
 
 type waitingUpload struct {
-	offering bool
-	session  *protocol.Session
-	endpoint netip.AddrPort
-	switched time.Time
-	failures int
-	skip     bool
-	id       uploadID
-	address  netip.Addr
-	last     time.Time
+	relays4, relays6 []byte
+	offering         bool
+	session          *protocol.Session
+	endpoint         netip.AddrPort
+	switched         time.Time
+	failures         int
+	skip             bool
+	id               uploadID
+	address          netip.Addr
+	last             time.Time
 }
 
 // Uploader serves locally indexed complete files and bounds concurrent uploads.
@@ -151,6 +152,7 @@ func (u *Uploader) Handler(session *protocol.Session) protocol.FileHandler {
 			return stream.Close()
 		}
 		o := &owner{id: id, stream: stream, session: session}
+		o.updateRelays(request)
 		file, rank, err := u.attach(o, address, request.Brief)
 		if err != nil || file == nil {
 			return err
@@ -230,6 +232,9 @@ func (u *Uploader) serveFile(ctx context.Context, stream *transport.Stream, file
 		case protocol.TypeFileRequest:
 			next := new(wire.FileRequest)
 			if err := frame.Decode(next); err != nil {
+				return finishError(stream, wire.Error_MALFORMED)
+			}
+			if !o.updateRelays(next) {
 				return finishError(stream, wire.Error_MALFORMED)
 			}
 			if next.Done {
@@ -363,7 +368,7 @@ func (u *Uploader) rotate(stream *transport.Stream, id uploadID, address netip.A
 		return stream.Close()
 	}
 	ep, _ := endpoint.UDP(o.session.RemoteAddr())
-	u.waiting = append(u.waiting, waitingUpload{id: id, address: address, last: time.Now(), session: o.session, endpoint: ep, skip: true})
+	u.waiting = append(u.waiting, waitingUpload{id: id, address: address, last: time.Now(), session: o.session, endpoint: ep, skip: true, relays4: o.relays4, relays6: o.relays6})
 	rank := uint32(len(u.waiting))
 	u.mu.Unlock()
 	if err := protocol.WriteFrame(stream, &wire.FileStatus{Rank: &rank, Recheck: proto.Uint32(1800)}, false); err != nil {

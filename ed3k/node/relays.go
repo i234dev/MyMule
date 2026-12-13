@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"slices"
 	"time"
 
@@ -136,4 +137,23 @@ func (n *Node) routes(p *wire.Peer) []relayRoute {
 		}
 	}
 	return out
+}
+
+func (n *Node) callback(ctx context.Context, id kad.ID, ep netip.AddrPort, r4, r6 []byte) (*protocol.Session, error) {
+	trial, cancel := context.WithTimeout(ctx, 5*time.Second)
+	s, err := n.Connect(trial, kad.Contact{ID: id, Endpoint: ep})
+	cancel()
+	if err == nil {
+		return s, nil
+	}
+	for _, route := range n.routes(&wire.Peer{Id: id[:], Relays4: r4, Relays6: r6}) {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		s, err = n.Punch(ctx, route.via, id)
+		if err == nil {
+			return s, nil
+		}
+	}
+	return nil, err
 }

@@ -40,7 +40,12 @@ func (d *Downloader) download(ctx context.Context, session *protocol.Session, ro
 	if !d.allowed(uploadID{session.PeerNodeID(), root}, time.Now()) {
 		return transport.ErrPeerDenied
 	}
-	stream, err := session.OpenFile(ctx, &wire.FileRequest{Root: root[:]})
+	req := &wire.FileRequest{Root: root[:]}
+	if d != nil && d.Source != nil {
+		p := d.Source()
+		req.Relays4, req.Relays6 = p.Relays4, p.Relays6
+	}
+	stream, err := session.OpenFile(ctx, req)
 	if err != nil {
 		return err
 	}

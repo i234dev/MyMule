@@ -79,7 +79,7 @@ func (d *Downloader) await(ctx context.Context, id uploadID, q *Queued, size uin
 	}
 }
 
-type Callback func(context.Context, nodeID, netip.AddrPort) (*protocol.Session, error)
+type Callback func(context.Context, nodeID, netip.AddrPort, []byte, []byte) (*protocol.Session, error)
 
 // RunOffers reserves free slots in queue order. An unreachable entry retains
 // its position but does not prevent the next peer from being served.
@@ -135,7 +135,7 @@ func (u *Uploader) offerSlot(ctx context.Context, w waitingUpload, dial Callback
 	s := w.session
 	if s == nil || s.Context().Err() != nil {
 		var err error
-		s, err = dial(attempt, w.id.peer, w.endpoint)
+		s, err = dial(attempt, w.id.peer, w.endpoint, w.relays4, w.relays6)
 		if err != nil || s == nil || s.PeerNodeID() != w.id.peer {
 			return
 		}

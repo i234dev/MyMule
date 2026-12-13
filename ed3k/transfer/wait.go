@@ -99,9 +99,16 @@ func (u *Uploader) wait(ctx context.Context, o *owner, ip netip.Addr, file *Shar
 				}
 			case protocol.TypeFileRequest:
 				req := new(wire.FileRequest)
-				if result.frame.Decode(req) != nil {
+				if result.frame.Decode(req) != nil || !o.updateRelays(req) {
 					return nil, finishError(stream, wire.Error_MALFORMED)
 				}
+				u.mu.Lock()
+				for i, w := range u.waiting {
+					if w.id == id && u.owners[id.peer] == o {
+						u.waiting[i].relays4, u.waiting[i].relays6 = o.relays4, o.relays6
+					}
+				}
+				u.mu.Unlock()
 				replyBy = nil
 				if req.Done {
 					u.drop(id)

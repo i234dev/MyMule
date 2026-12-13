@@ -11,6 +11,7 @@ import (
 	"mymule/ed3k/identity"
 	"mymule/ed3k/internal/checkpoint"
 	"mymule/ed3k/internal/endpoint"
+	wire "mymule/ed3k/proto"
 	"mymule/ed3k/protocol"
 	"mymule/ed3k/transport"
 )
@@ -29,6 +30,8 @@ type penalty struct {
 // Downloader keeps local §12.3 evidence. Transport enforcement happens outside
 // the lock and only after the BadBlock write has been attempted.
 type Downloader struct {
+	// Source supplies verified reservations for callback requests. Set before use.
+	Source  func() *wire.Peer
 	waiting map[uploadID]chan offer
 	mu      sync.Mutex
 	records []penalty

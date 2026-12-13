@@ -98,6 +98,7 @@ func Start(pc net.PacketConn, key *identity.NodeKey, config Config) (*Node, erro
 		return nil, err
 	}
 	n.downloads.Bind(tr)
+	n.downloads.Source = n.sourcePeer
 	socket.routing = n.routing
 	if config.IndexPath != "" {
 		if !config.Index {
@@ -134,9 +135,7 @@ func Start(pc net.PacketConn, key *identity.NodeKey, config Config) (*Node, erro
 	}
 	n.listener = ln
 	n.reach = nat.NewReachTester(n.ctx, n.tr, config.NetworkName != "", n.routing.Table, n.Connect)
-	go n.uploads.RunOffers(n.ctx, func(ctx context.Context, id kad.ID, ep netip.AddrPort) (*protocol.Session, error) {
-		return n.Connect(ctx, kad.Contact{ID: id, Endpoint: ep})
-	})
+	go n.uploads.RunOffers(n.ctx, n.callback)
 	go n.accept()
 	return n, nil
 }

@@ -126,6 +126,15 @@ type attempt struct {
 type attemptKey struct{}
 
 func (t *Transport) connContext(ctx context.Context, info *quic.ClientInfo) (context.Context, error) {
+	if b := t.budget; b != nil {
+		host, _ := addressGroups(portIP(info.RemoteAddr))
+		b.mu.Lock()
+		blocked := b.now().Before(b.blocked[host])
+		b.mu.Unlock()
+		if blocked {
+			return nil, ErrPeerDenied
+		}
+	}
 	a := &attempt{}
 	ctx = context.WithValue(ctx, attemptKey{}, a)
 	if f := t.cfg.OnRejected; f != nil {

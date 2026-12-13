@@ -129,3 +129,16 @@ func (d *Downloader) fault(s *protocol.Session, root filehash.Digest, provenBad 
 	}
 	return err
 }
+
+// WaitingFor reports a disconnected queue entry for a derived user hash.
+// This never starts a dial, changes the eD2K identity or authenticates a peer.
+func (d *Downloader) WaitingFor(user [16]byte) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for id := range d.waiting {
+		if identity.ED2KUserHash(id.peer) == user {
+			return true
+		}
+	}
+	return false
+}

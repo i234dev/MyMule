@@ -282,3 +282,40 @@ func TestResumeWithSparseProofsOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestCoexistenceRequiresAuthenticatedPeer(t *testing.T) {
+	server, c := testNode(t, false)
+	client, self := testNode(t, false)
+	hash := identity.ED2KUserHash(c.ID)
+	if client.PreferED3K(hash) {
+		t.Fatal("unconfirmed hint displaced eD2K")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	session, err := client.Connect(ctx, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !client.PreferED3K(hash) {
+		t.Fatal("outbound peer not recognized")
+	}
+	for !server.PreferED3K(identity.ED2KUserHash(self.ID)) {
+		select {
+		case <-ctx.Done():
+			t.Fatal("incoming peer not recognized")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	if client.PreferED3K(identity.ED2KUserHash(self.ID)) {
+		t.Fatal("matched another peer on same IP")
+	}
+	session.Close()
+	select {
+	case <-session.Context().Done():
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if client.PreferED3K(hash) {
+		t.Fatal("did not restore fallback")
+	}
+}

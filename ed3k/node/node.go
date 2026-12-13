@@ -46,6 +46,8 @@ type pendingDial struct {
 
 // Node runs one ed3k transport over a caller-owned UDP socket.
 type Node struct {
+	inbound      map[*protocol.Session]bool
+	requests     sync.RWMutex
 	refresh      chan struct{}
 	downloads    *transfer.Downloader
 	reservations []kad.Contact
@@ -82,7 +84,7 @@ func Start(pc net.PacketConn, key *identity.NodeKey, config Config) (*Node, erro
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	n := &Node{refresh: make(chan struct{}, 1), key: key, socket: socket, ctx: ctx, cancel: cancel, tr: tr, config: config,
+	n := &Node{inbound: make(map[*protocol.Session]bool), refresh: make(chan struct{}, 1), key: key, socket: socket, ctx: ctx, cancel: cancel, tr: tr, config: config,
 		id: key.NodeID(),
 		routing: kad.NewNode(kad.Config{ID: key.NodeID(), Named: config.NetworkName != "", Index: config.Index,
 			Address4: config.Address4, Address6: config.Address6}),
@@ -167,7 +169,10 @@ func (n *Node) accept() {
 		if err != nil {
 			return
 		}
-		go n.serve(session)
+		n.mu.Lock()
+		n.inbound[session] = true
+		n.mu.Unlock()
+		go func() { defer func() { n.mu.Lock(); delete(n.inbound, session); n.mu.Unlock() }(); n.serve(session) }()
 	}
 }
 
@@ -180,6 +185,11 @@ func (n *Node) serve(session *protocol.Session) {
 		case protocol.TypeRelay, protocol.TypePunch:
 			return n.relays.Handle(ctx, session, frame)
 		default:
+			n.requests.RLock()
+			defer n.requests.RUnlock()
+			if n.ctx.Err() != nil {
+				return nil, n.ctx.Err()
+			}
 			return kadHandler(ctx, frame)
 		}
 	}
@@ -211,7 +221,10 @@ func (n *Node) saveIndex() error {
 
 func (n *Node) Close() error {
 	n.cancel()
-	return errors.Join(n.listener.Close(), n.tr.Close(), n.saveIndex())
+	err := errors.Join(n.listener.Close(), n.tr.Close())
+	n.requests.Lock()
+	defer n.requests.Unlock()
+	return errors.Join(err, n.saveIndex())
 }
 
 // Connect dials an explicitly supplied address and requires its expected node ID.
@@ -249,6 +262,7 @@ func (n *Node) Connect(ctx context.Context, contact kad.Contact) (*protocol.Sess
 			status := n.observed.State(contact.Endpoint.Addr().Is6(), now)
 			if status.Endpoint.IsValid() {
 				n.routing.Table(contact.Endpoint.Addr().Is6()).SetAddress(status.Endpoint)
+				n.refreshShares()
 			}
 		}
 		n.routing.Table(contact.Endpoint.Addr().Is6()).ObserveOutbound(dial.session, false, now)
@@ -342,4 +356,25 @@ func (n *Node) Punch(ctx context.Context, relay kad.Contact, target kad.ID) (*pr
 		return nil, &protocol.RemoteError{Code: wire.Error_NOT_FOUND}
 	}
 	return nil, errors.Join(failed...)
+}
+
+// PreferED3K is the opt-in coexistence decision for a classic peer (§14.4).
+// Match an authenticated session or queue place, never just a shared address.
+func (n *Node) PreferED3K(user [16]byte) bool {
+	if _, ok := identity.ED2KHint(user); !ok || n.ctx.Err() != nil {
+		return false
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for s := range n.inbound {
+		if s.Context().Err() == nil && identity.ED2KUserHash(s.PeerNodeID()) == user {
+			return true
+		}
+	}
+	for c, s := range n.live {
+		if s.Context().Err() == nil && identity.ED2KUserHash(c.ID) == user {
+			return true
+		}
+	}
+	return n.downloads.WaitingFor(user)
 }

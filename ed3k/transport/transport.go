@@ -18,6 +18,9 @@ import (
 
 // Config holds the options of a Transport. The zero value is valid.
 type Config struct {
+	// LegacyUDP receives borrowed non-ed3k datagrams on a shared UDP socket.
+	// It must return immediately and copy any data it retains.
+	LegacyUDP func(netip.AddrPort, []byte)
 	// Index and KnownIndex select the extended idle timeout of §11.
 	Index      bool
 	KnownIndex func([identity.NodeIDSize]byte) bool
@@ -73,6 +76,7 @@ func newTransport(pc net.PacketConn, key *identity.NodeKey, cfg Config, plain bo
 		if err != nil {
 			return nil, err
 		}
+		t.udp.Legacy = cfg.LegacyUDP
 		pc = t.udp
 		t.budget = newConnectionBudget(key.NodeID(), cfg.NetworkName != "")
 	}

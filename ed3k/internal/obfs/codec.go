@@ -153,3 +153,16 @@ func (c codec) open(packet []byte, id [identity.ObfIDSize]byte, direction byte) 
 	}
 	return k, body, true
 }
+
+// matchesMagic keeps malformed ed3k payloads with this binding on a shared
+// socket, even when later checks in open fail.
+func (c codec) matchesMagic(packet []byte, id [identity.ObfIDSize]byte, dir byte) bool {
+	if len(packet) < overhead {
+		return false
+	}
+	key := c.key(id, dir, [saltSize]byte(packet[:saltSize]))
+	var hdr [headerSize]byte
+	blake3.New(32, key[:]).XOF().Read(hdr[:])
+	subtle.XORBytes(hdr[:], hdr[:], packet[saltSize:overhead])
+	return [4]byte(hdr[:4]) == magic && (dir != fromAcceptor || kind(hdr[4]>>6) != probe)
+}

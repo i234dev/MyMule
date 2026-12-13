@@ -358,3 +358,44 @@ func TestGlobalReassemblyCaps(t *testing.T) {
 		t.Fatal("global message limit did not bound empty pieces")
 	}
 }
+
+func TestSharedSocketDispatch(t *testing.T) {
+	local := [16]byte{1}
+	remote := [16]byte{2}
+	pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	s, err := Wrap(pc, local, "private")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Register(peer.LocalAddr().(*net.UDPAddr), remote)()
+	var got [][]byte
+	s.Legacy = func(_ netip.AddrPort, b []byte) { got = append(got, bytes.Clone(b)) }
+	classic := [][]byte{{0xe3, 0x01}, bytes.Repeat([]byte{0x77}, 80)}
+	for _, packet := range append(classic,
+		s.codec.seal(nil, s.local, toAcceptor, [8]byte{}, probe, nil, []byte{1}),
+		s.codec.seal(nil, identity.ObfID(remote), fromAcceptor, [8]byte{}, data, nil, []byte{0x41}),
+		s.codec.seal(nil, s.local, toAcceptor, [8]byte{}, data, nil, []byte{0x42})) {
+		if _, err := peer.WriteTo(packet, pc.LocalAddr()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pc.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var dst [1200]byte
+	for _, b := range []byte{0x41, 0x42} {
+		if n, _, err := s.ReadFrom(dst[:]); err != nil || n != 1 || dst[0] != b {
+			t.Fatal(n, err, dst[0])
+		}
+	}
+	if len(got) != 2 || !bytes.Equal(got[0], classic[0]) || !bytes.Equal(got[1], classic[1]) {
+		t.Fatal(got)
+	}
+}

@@ -26,6 +26,9 @@ const (
 // must have one reader. Connection writes use Writer; WriteTo handles
 // acceptor traffic sent before a connection exists.
 type Socket struct {
+	// Legacy receives non-ed3k datagrams synchronously. Set before starting
+	// the reader. The callback must not block or retain the borrowed slice.
+	Legacy func(netip.AddrPort, []byte)
 	net.PacketConn
 	codec codec
 	local [identity.ObfIDSize]byte
@@ -128,7 +131,14 @@ func (s *Socket) ReadFrom(dst []byte) (int, net.Addr, error) {
 			return 0, nil, err
 		}
 		source, ok := udpAddr(addr)
-		if !ok || n < overhead || n > maxWireSize {
+		if !ok {
+			continue
+		}
+		if s.Legacy != nil && n > 0 && s.isLegacy(source, s.readBuffer[:n]) {
+			s.Legacy(source, s.readBuffer[:n])
+			continue
+		}
+		if n < overhead || n > maxWireSize {
 			continue
 		}
 		now := time.Now()
@@ -464,4 +474,18 @@ func (w *sender) packet(k kind, p []byte) []byte {
 		rand.Read(padding[:n])
 	}
 	return w.socket.codec.seal(make([]byte, 0, overhead+n+len(p)), w.id, w.direction, randomSalt(), k, padding[:n], p)
+}
+
+func (s *Socket) isLegacy(source netip.AddrPort, packet []byte) bool {
+	if len(packet) < overhead || excludedSaltPrefix(packet[0]) {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id := range s.outbound[source] {
+		if s.codec.matchesMagic(packet, id, fromAcceptor) {
+			return false
+		}
+	}
+	return !s.codec.matchesMagic(packet, s.local, toAcceptor)
 }

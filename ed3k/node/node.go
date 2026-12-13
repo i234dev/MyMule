@@ -14,6 +14,7 @@ import (
 
 	"mymule/ed3k/filehash"
 	"mymule/ed3k/identity"
+	"mymule/ed3k/internal/checkpoint"
 	"mymule/ed3k/internal/endpoint"
 	"mymule/ed3k/kad"
 	"mymule/ed3k/nat"
@@ -24,6 +25,7 @@ import (
 )
 
 type Config struct {
+	IndexPath          string
 	Indexes            []kad.Contact
 	NetworkName        string
 	Agent, Nick        string
@@ -40,6 +42,8 @@ type pendingDial struct {
 
 // Node runs one ed3k transport over a caller-owned UDP socket.
 type Node struct {
+	key      *identity.NodeKey
+	saveMu   sync.Mutex
 	ctx      context.Context
 	cancel   context.CancelFunc
 	socket   *trackedSocket
@@ -69,7 +73,7 @@ func Start(pc net.PacketConn, key *identity.NodeKey, config Config) (*Node, erro
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	n := &Node{socket: socket, ctx: ctx, cancel: cancel, tr: tr, config: config,
+	n := &Node{key: key, socket: socket, ctx: ctx, cancel: cancel, tr: tr, config: config,
 		id: key.NodeID(),
 		routing: kad.NewNode(kad.Config{ID: key.NodeID(), Named: config.NetworkName != "", Index: config.Index,
 			Address4: config.Address4, Address6: config.Address6}),
@@ -77,6 +81,18 @@ func Start(pc net.PacketConn, key *identity.NodeKey, config Config) (*Node, erro
 		live:    make(map[kad.Contact]*protocol.Session), pending: make(map[kad.Contact]*pendingDial),
 	}
 	socket.routing = n.routing
+	if config.IndexPath != "" {
+		if !config.Index {
+			cancel()
+			tr.Close()
+			return nil, errors.New("ed3k: index path without index role")
+		}
+		if err := n.routing.LoadIndex(n.indexFile(), time.Now()); err != nil {
+			cancel()
+			tr.Close()
+			return nil, err
+		}
+	}
 	if config.Address4.Addr().Is4() {
 		n.observed.DeclareOpen(config.Address4, config.NetworkName != "")
 	}
@@ -156,9 +172,21 @@ func (n *Node) Share(file *transfer.SharedFile) { n.uploads.Share(file) }
 func (n *Node) Unshare(root filehash.Digest)    { n.uploads.Unshare(root) }
 func (n *Node) Observed(ipv6 bool) nat.State    { return n.observed.State(ipv6, time.Now()) }
 
+func (n *Node) indexFile() checkpoint.File {
+	return checkpoint.File{Path: n.config.IndexPath, Network: n.config.NetworkName, Purpose: "kad-index", Key: n.key}
+}
+func (n *Node) saveIndex() error {
+	if n.config.IndexPath == "" {
+		return nil
+	}
+	n.saveMu.Lock()
+	defer n.saveMu.Unlock()
+	return n.routing.SaveIndex(n.indexFile(), time.Now())
+}
+
 func (n *Node) Close() error {
 	n.cancel()
-	return errors.Join(n.listener.Close(), n.tr.Close())
+	return errors.Join(n.listener.Close(), n.tr.Close(), n.saveIndex())
 }
 
 // Connect dials an explicitly supplied address and requires its expected node ID.

@@ -157,7 +157,7 @@ func (n *Node) Maintain(ctx context.Context, d Discovery) {
 			}
 		}()
 	}
-	var nextFetch, nextJoin, nextSave time.Time
+	var nextFetch, nextJoin, nextSave, nextIndex time.Time
 	var fetched [][]kad.Contact
 	delay := 5 * time.Minute
 	var probes [2]probeSchedule
@@ -165,6 +165,10 @@ func (n *Node) Maintain(ctx context.Context, d Discovery) {
 	defer tick.Stop()
 	for ctx.Err() == nil {
 		now := time.Now()
+		if n.config.Index && !now.Before(nextIndex) {
+			warn(n.saveIndex())
+			nextIndex = now.Add(time.Minute)
+		}
 		count := 0
 		for i, v6 := range []bool{false, true} {
 			n.probe(ctx, v6, &probes[i])

@@ -71,6 +71,7 @@ func run(ctx context.Context) error {
 	defer pc.Close()
 	config := node.Config{NetworkName: c.Network, Agent: "MyMule private review", Index: c.Index}
 	if c.Index {
+		config.IndexPath = filepath.Join(c.Directory, "index.dat")
 		ep := netip.AddrPortFrom(c.Bind, c.TCPPort)
 		if c.Bind.Is4() {
 			config.Address4 = ep
@@ -89,7 +90,11 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer n.Close()
+	defer func() {
+		if err := n.Close(); err != nil {
+			log.Print(err)
+		}
+	}()
 	var roots [][32]byte
 	for _, path := range c.Share {
 		f, err := os.Open(path)

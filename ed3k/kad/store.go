@@ -23,6 +23,8 @@ type recordKey struct {
 	root [32]byte
 }
 type storedRecord struct {
+	level      uint8
+	forwarded  bool
 	pub        [32]byte
 	root       [32]byte
 	host, site netip.Prefix
@@ -33,6 +35,7 @@ type storedRecord struct {
 	file       *wire.FileInfo
 }
 type recordStore struct {
+	usage  map[netip.Prefix]int
 	mu     sync.Mutex
 	sets   map[recordTarget]map[recordKey]storedRecord
 	count  int
@@ -46,6 +49,7 @@ func (s *recordStore) set(target recordTarget, now time.Time) map[recordKey]stor
 		if !now.Before(record.expires) {
 			delete(set, key)
 			s.count--
+			s.adjust(record, -1)
 		}
 	}
 	if len(set) == 0 && set != nil {
@@ -54,18 +58,40 @@ func (s *recordStore) set(target recordTarget, now time.Time) map[recordKey]stor
 	return set
 }
 
+func (s *recordStore) adjust(r storedRecord, delta int) {
+	for _, p := range []netip.Prefix{r.host, r.site} {
+		s.usage[p] += delta
+		if s.usage[p] == 0 {
+			delete(s.usage, p)
+		}
+	}
+}
+
 func (s *recordStore) insert(target recordTarget, key recordKey, record storedRecord, set map[recordKey]storedRecord, now time.Time) wire.StoreResult {
-	if _, found := set[key]; !found {
+	old, found := set[key]
+	if s.usage == nil {
+		s.usage = make(map[netip.Prefix]int)
+	}
+	over := func() bool {
+		return old.host != record.host && s.usage[record.host] >= 2048 || old.site != record.site && s.usage[record.site] >= 4096
+	}
+	if over() || !found && s.count >= maxStoredRecords {
+		for t := range s.sets {
+			s.set(t, now)
+		}
+		if over() {
+			return wire.StoreResult_REJECTED
+		}
+	}
+	if !found {
 		if s.count >= maxStoredRecords {
-			for target := range s.sets {
-				s.set(target, now)
-			}
-			if s.count >= maxStoredRecords {
-				return wire.StoreResult_BUSY
-			}
+			return wire.StoreResult_BUSY
 		}
 		s.count++
+	} else {
+		s.adjust(old, -1)
 	}
+	s.adjust(record, 1)
 	if set == nil {
 		set = make(map[recordKey]storedRecord)
 	}
@@ -105,7 +131,7 @@ func (s *recordStore) putSource(target recordTarget, source *wire.Peer, name str
 	return s.insert(target, key, storedRecord{pub: key.pub, host: origin.host, site: origin.site, source: source, name: name, expires: now.Add(5 * time.Hour)}, set, now)
 }
 
-func (s *recordStore) putSigned(target recordTarget, pub [32]byte, ip netip.Addr, signed *wire.Signed, body *wire.Record, now time.Time) wire.StoreResult {
+func (s *recordStore) putSigned(target recordTarget, pub [32]byte, ip netip.Addr, signed *wire.Signed, body *wire.Record, level uint8, forwarded bool, now time.Time) wire.StoreResult {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	key := recordKey{pub: pub}
@@ -116,7 +142,7 @@ func (s *recordStore) putSigned(target recordTarget, pub [32]byte, ip netip.Addr
 	origin := groups(ip)
 	expiry := time.Unix(int64(body.Expires), 0)
 	if old, held := set[key]; held {
-		if !old.expires.Before(expiry) {
+		if old.expires.After(expiry) || old.expires.Equal(expiry) && (!old.forwarded || forwarded) {
 			return wire.StoreResult_OLDER
 		}
 	} else {
@@ -141,7 +167,7 @@ func (s *recordStore) putSigned(target recordTarget, pub [32]byte, ip netip.Addr
 		}
 	}
 	return s.insert(target, key, storedRecord{pub: pub, root: key.root, host: origin.host, site: origin.site,
-		signed: signed, file: body.File, expires: expiry}, set, now)
+		level: level, forwarded: forwarded, signed: signed, file: body.File, expires: expiry}, set, now)
 }
 
 func (s *recordStore) search(target recordTarget, q *wire.Query, answer *wire.KadAnswer, now time.Time) {

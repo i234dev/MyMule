@@ -124,7 +124,7 @@ func (n *Node) ownPosition(session *protocol.Session) (ID, bool) {
 func (n *Node) answer(session *protocol.Session, r *wire.KadRequest, encoded signedEncodings, now time.Time) (*wire.KadAnswer, error) {
 	target := ID(r.Target)
 	answer := new(wire.KadAnswer)
-	if own, ok := n.ownPosition(session); ok {
+	if own, ok := n.ownPosition(session); ok && !n.config.Index {
 		if r.Want&1 != 0 {
 			answer.Nodes4 = n.answerContacts(n.v4, target, own)
 		}
@@ -167,7 +167,7 @@ func (n *Node) answer(session *protocol.Session, r *wire.KadRequest, encoded sig
 				if i < 256 && i < len(original) && (r.Kind != wire.Kind_KEYWORD || r.Level <= 15) && CheckSignedWire(original[i]) == nil {
 					record, clean, err := VerifyRecord(pub, r.Kind, target, uint8(r.Level), signed, now, true)
 					if err == nil {
-						result = n.records.putSigned(recordTarget{target, r.Kind}, [32]byte(pub), peer.Addr(), clean, record, now)
+						result = n.records.putSigned(recordTarget{target, r.Kind}, [32]byte(pub), peer.Addr(), clean, record, uint8(r.Level), len(r.Store.Signer) != 0, now)
 					}
 				}
 				answer.Results = append(answer.Results, result)

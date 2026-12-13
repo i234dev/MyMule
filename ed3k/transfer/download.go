@@ -29,10 +29,17 @@ func (*Queued) Error() string { return "ed3k transfer: uploader has queued this 
 // Download writes only verified data to dst. The caller supplies the expected
 // root and size. An error may leave a prefix of verified blocks in dst.
 func Download(ctx context.Context, session *protocol.Session, root filehash.Digest, size uint64, dst io.Writer) error {
-	return download(ctx, session, root, size, dst, nil)
+	return (*Downloader)(nil).Download(ctx, session, root, size, dst)
 }
 
-func download(ctx context.Context, session *protocol.Session, root filehash.Digest, size uint64, dst io.Writer, job *assembly) error {
+func (d *Downloader) Download(ctx context.Context, session *protocol.Session, root filehash.Digest, size uint64, dst io.Writer) error {
+	return d.download(ctx, session, root, size, dst, nil)
+}
+
+func (d *Downloader) download(ctx context.Context, session *protocol.Session, root filehash.Digest, size uint64, dst io.Writer, job *assembly) error {
+	if !d.allowed(uploadID{session.PeerNodeID(), root}, time.Now()) {
+		return transport.ErrPeerDenied
+	}
 	stream, err := session.OpenFile(ctx, &wire.FileRequest{Root: root[:]})
 	if err != nil {
 		return err
@@ -104,10 +111,15 @@ func download(ctx context.Context, session *protocol.Session, root filehash.Dige
 		}
 	} else if err := downloadBlocks(ctx, stream, root, size, status.Have, dst, job); err != nil {
 		var bad *badBlock
-		if errors.As(err, &bad) {
+		failed := errors.As(err, &bad)
+		provenBad := failed && job.sizeProven()
+		if provenBad {
 			if writeErr := protocol.WriteFrame(stream, &wire.BadBlock{Offset: bad.offset}, false); writeErr == nil {
 				closed = stream.Close() == nil
 			}
+		}
+		if failed || errors.Is(err, filehash.ErrProof) || errors.Is(err, ErrBlockLayout) {
+			return errors.Join(err, d.fault(session, root, provenBad))
 		}
 		return err
 	}
@@ -144,7 +156,14 @@ func (b *badBlock) Unwrap() error { return b.cause }
 func downloadBlocks(ctx context.Context, stream *transport.Stream, root filehash.Digest, size uint64, bitmap []byte, dst io.Writer, job *assembly) error {
 	total := 1 + (size-1)/filehash.BlockSize
 	var verified *filehash.VerifiedRange
-	for pos := uint64(0); pos < total; pos++ {
+	// Random-access jobs verify the final block first when possible. This
+	// establishes the size before attributing corruption to any sender.
+	var first uint64
+	for step := uint64(0); step < total; step++ {
+		pos := step
+		if job != nil {
+			pos = (step + total - 1) % total
+		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -152,9 +171,14 @@ func downloadBlocks(ctx context.Context, stream *transport.Stream, root filehash
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if total > 1 && pos%filehash.MaxHashCount == 0 {
-			count := uint32(min(total-pos, filehash.MaxHashCount))
-			if err := protocol.WriteFrame(stream, &wire.HashRequest{First: pos, Count: count}, false); err != nil {
+		if total > 1 && (verified == nil || pos < first || pos-first >= filehash.MaxHashCount) {
+			first = pos / filehash.MaxHashCount * filehash.MaxHashCount
+			_ = stream.SetDeadline(time.Now().Add(30 * time.Second))
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			count := uint32(min(total-first, filehash.MaxHashCount))
+			if err := protocol.WriteFrame(stream, &wire.HashRequest{First: first, Count: count}, false); err != nil {
 				return err
 			}
 			proof := new(wire.HashAnswer)
@@ -162,10 +186,14 @@ func downloadBlocks(ctx context.Context, stream *transport.Stream, root filehash
 				return err
 			}
 			var err error
-			verified, err = filehash.VerifyProof(root, size, pos, count, proof)
+			verified, err = filehash.VerifyProof(root, size, first, count, proof)
 			if err != nil {
 				return err
 			}
+		}
+		_ = stream.SetDeadline(time.Now().Add(time.Minute))
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 		offset := pos * filehash.BlockSize
 		if !hasPiece(bitmap, offset) {

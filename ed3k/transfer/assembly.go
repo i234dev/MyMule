@@ -59,6 +59,10 @@ func (a *assembly) write(b []byte, off uint64) error {
 // only after checking the same proof as for network data. Callers must truncate
 // to size before use and must not expose the file before success.
 func Assemble(ctx context.Context, sessions []*protocol.Session, root filehash.Digest, size uint64, dst Storage, legacy io.ReaderAt) error {
+	return (*Downloader)(nil).Assemble(ctx, sessions, root, size, dst, legacy)
+}
+
+func (d *Downloader) Assemble(ctx context.Context, sessions []*protocol.Session, root filehash.Digest, size uint64, dst Storage, legacy io.ReaderAt) error {
 	if size == 0 {
 		return filehash.VerifySmall(root, 0, nil)
 	}
@@ -86,7 +90,7 @@ func Assemble(ctx context.Context, sessions []*protocol.Session, root filehash.D
 			go func() {
 				child, cancel := context.WithTimeout(round, 2*time.Hour)
 				defer cancel()
-				ch <- result{s, download(child, s, root, size, nil, a)}
+				ch <- result{s, d.download(child, s, root, size, nil, a)}
 			}()
 		}
 		for range len(ready) {
@@ -123,4 +127,13 @@ func (f *SharedFile) Partial(reader io.ReaderAt, have []byte) (*SharedFile, erro
 		return nil, filehash.ErrRange
 	}
 	return &SharedFile{reader: reader, tree: f.tree, name: f.name, have: append([]byte(nil), have...)}, nil
+}
+
+func (a *assembly) sizeProven() bool {
+	if a == nil {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.state[len(a.state)-1] == 2
 }

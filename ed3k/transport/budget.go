@@ -82,6 +82,7 @@ type connectionLink struct {
 }
 
 type connectionBudget struct {
+	blocked    map[netip.Prefix]time.Time
 	mu         sync.Mutex
 	local      [identity.NodeIDSize]byte
 	named      bool
@@ -101,7 +102,7 @@ type connectionBudget struct {
 
 func newConnectionBudget(local [identity.NodeIDSize]byte, named bool) *connectionBudget {
 	return &connectionBudget{
-		local: local, named: named, now: time.Now, wait: settle, drainFor: drainLimit,
+		blocked: make(map[netip.Prefix]time.Time), local: local, named: named, now: time.Now, wait: settle, drainFor: drainLimit,
 		nodes:   make(map[[identity.NodeIDSize]byte][]time.Time),
 		hosts:   make(map[netip.Prefix][]time.Time),
 		bans:    make(map[[identity.NodeIDSize]byte]time.Time),
@@ -177,6 +178,11 @@ func (b *connectionBudget) prune(now time.Time) {
 	b.nextPrune = now.Add(time.Minute)
 	pruneHistory(b.nodes, now)
 	pruneHistory(b.hosts, now)
+	for host, until := range b.blocked {
+		if !now.Before(until) {
+			delete(b.blocked, host)
+		}
+	}
 	for id, until := range b.bans {
 		if !now.Before(until) {
 			delete(b.bans, id)
@@ -202,6 +208,9 @@ func (b *connectionBudget) charge(id [identity.NodeIDSize]byte, addr netip.Addr,
 	host, site := addressGroups(addr)
 	exempt := b.exempt(addr)
 	if now.Before(b.bans[id]) {
+		return CodeDenied, false
+	}
+	if !exempt && now.Before(b.blocked[host]) {
 		return CodeDenied, false
 	}
 	if !exempt && len(recentHandshakes(b.hosts[host], now)) >= hostRate {
@@ -407,5 +416,29 @@ func (b *connectionBudget) probeRestart(old, current *connectionLink) {
 		loser.open.stop()
 		loser.accept.stop()
 		loser.conn.CloseWithError(CodeClosed, "")
+	}
+}
+
+// Deny applies a local transfer decision to live sessions and future admissions.
+// Other identities already connected from the same host are left alone.
+func (t *Transport) Deny(id [identity.NodeIDSize]byte, until time.Time, host netip.Prefix, hostUntil time.Time) {
+	b := t.budget
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if until.After(b.now()) && until.After(b.bans[id]) {
+		b.bans[id] = until
+		for c, link := range b.live {
+			if link.peer.id == id {
+				link.open.stop()
+				link.accept.stop()
+				go c.CloseWithError(CodeDenied, "")
+			}
+		}
+	}
+	if host.IsValid() && hostUntil.After(b.now()) && hostUntil.After(b.blocked[host]) {
+		b.blocked[host] = hostUntil
 	}
 }

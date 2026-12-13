@@ -70,7 +70,7 @@ func run(ctx context.Context) error {
 		return err
 	}
 	defer pc.Close()
-	config := node.Config{NetworkName: c.Network, Agent: "MyMule private review", Index: c.Index, PublishNames: c.PublishNames, UploadSlots: 2}
+	config := node.Config{PolicyPath: filepath.Join(c.Directory, "policy.dat"), NetworkName: c.Network, Agent: "MyMule private review", Index: c.Index, PublishNames: c.PublishNames, UploadSlots: 2}
 	if c.Index {
 		config.IndexPath = filepath.Join(c.Directory, "index.dat")
 		ep := netip.AddrPortFrom(c.Bind, c.TCPPort)

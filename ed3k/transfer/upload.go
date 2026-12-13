@@ -38,14 +38,17 @@ type waitingUpload struct {
 
 // Uploader serves locally indexed complete files and bounds concurrent uploads.
 type Uploader struct {
-	mu      sync.Mutex
-	files   map[filehash.Digest]*SharedFile
-	active  map[[identity.NodeIDSize]byte]bool
-	waiting []waitingUpload
-	changed chan struct{}
-	slots   int
-	named   bool
-	hashes  hashBudget
+	reports      map[reportedBlock]time.Time
+	byPeer       map[nodeID][]time.Time
+	pruneReports time.Time
+	mu           sync.Mutex
+	files        map[filehash.Digest]*SharedFile
+	active       map[[identity.NodeIDSize]byte]bool
+	waiting      []waitingUpload
+	changed      chan struct{}
+	slots        int
+	named        bool
+	hashes       hashBudget
 }
 
 func NewUploader(slots int, named bool) *Uploader {
@@ -165,6 +168,7 @@ func (u *Uploader) serveFile(ctx context.Context, stream *transport.Stream, file
 	start := time.Now()
 	idle := start.Add(30 * time.Second)
 	sent := uint64(0)
+	recent := make(map[uint64]time.Time)
 	have := append([]byte{}, file.have...)
 	for {
 		if err := ctx.Err(); err != nil {
@@ -269,9 +273,29 @@ func (u *Uploader) serveFile(ctx context.Context, stream *transport.Stream, file
 					return err
 				}
 				sent += uint64(len(block))
+				if len(recent) >= 32768 {
+					for off, at := range recent {
+						if time.Since(at) >= 10*time.Minute {
+							delete(recent, off)
+						}
+					}
+					if len(recent) >= 32768 {
+						for off := range recent {
+							delete(recent, off)
+							break
+						}
+					}
+				}
+				recent[offset] = time.Now()
 				idle = time.Now().Add(30 * time.Second)
 			}
-		case protocol.TypeBadBlock, protocol.TypeError:
+		case protocol.TypeBadBlock:
+			report := new(wire.BadBlock)
+			if err := frame.Decode(report); err != nil {
+				return finishError(stream, wire.Error_MALFORMED)
+			}
+			u.report(file, id, report.Offset, recent, time.Now())
+		case protocol.TypeError:
 			return stream.Close()
 		default:
 			return finishError(stream, wire.Error_UNSUPPORTED)

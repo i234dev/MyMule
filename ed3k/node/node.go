@@ -26,6 +26,7 @@ import (
 )
 
 type Config struct {
+	PolicyPath         string
 	PublishNames       bool
 	IndexPath          string
 	Indexes            []kad.Contact
@@ -44,6 +45,7 @@ type pendingDial struct {
 
 // Node runs one ed3k transport over a caller-owned UDP socket.
 type Node struct {
+	downloads    *transfer.Downloader
 	reservations []kad.Contact
 	key          *identity.NodeKey
 	saveMu       sync.Mutex
@@ -85,6 +87,13 @@ func Start(pc net.PacketConn, key *identity.NodeKey, config Config) (*Node, erro
 		uploads: transfer.NewUploader(config.UploadSlots, config.NetworkName != ""),
 		live:    make(map[kad.Contact]*protocol.Session), pending: make(map[kad.Contact]*pendingDial),
 	}
+	n.downloads, err = transfer.NewDownloader(checkpoint.File{Key: key, Path: config.PolicyPath, Purpose: "transfer-policy", Network: config.NetworkName}, config.NetworkName != "")
+	if err != nil {
+		cancel()
+		tr.Close()
+		return nil, err
+	}
+	n.downloads.Bind(tr)
 	socket.routing = n.routing
 	if config.IndexPath != "" {
 		if !config.Index {
@@ -267,7 +276,7 @@ func (n *Node) Download(ctx context.Context, contact kad.Contact, root filehash.
 	if err != nil {
 		return err
 	}
-	return transfer.Download(ctx, session, root, size, dst)
+	return n.downloads.Download(ctx, session, root, size, dst)
 }
 
 // Reach asks a directly connected peer to arrange a reachability probe.

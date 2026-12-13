@@ -65,9 +65,11 @@ type Adapter struct {
 }
 
 type storeEntry struct {
-	Category  string `json:"category,omitempty"`
-	Added     int64  `json:"added,omitempty"`
-	Completed int64  `json:"completed,omitempty"`
+	// MagnetHash keeps the ID supplied by an external indexer across restarts.
+	MagnetHash string `json:"magnet_hash,omitempty"`
+	Category   string `json:"category,omitempty"`
+	Added      int64  `json:"added,omitempty"`
+	Completed  int64  `json:"completed,omitempty"`
 	// What a finished download of an app was, so that it is still shown
 	// after a restart (or "clear finished") until the app imports and
 	// deletes it: the download list itself forgets finished files.
@@ -138,6 +140,9 @@ func (a *Adapter) saveLocked() {
 
 // infoHash returns (and caches) the info hash of a download.
 func (a *Adapter) infoHashLocked(f download.FileStatus) string {
+	if e := a.store.Downloads[f.Hash.String()]; e != nil && e.MagnetHash != "" {
+		return e.MagnetHash
+	}
 	if h, ok := a.hashes[f.Hash]; ok {
 		return h
 	}

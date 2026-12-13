@@ -1,18 +1,101 @@
-# ed3k en MyMule: traspaso de trabajo
+# ed3k en MyMule · Cómo retomar la revisión
 
-Documento para el agente que continúa el trabajo. Explica qué se ha hecho, en qué estado está y
-qué falta, con el detalle suficiente para seguir sin contexto previo. Léelo entero junto con
-`ed3k/CONTRACT.md` (las reglas obligatorias) antes de tocar nada.
+**13 de diciembre de 2026 · Esperando la respuesta de ModderMule en Reddit.**
+El autor de eMuleQt pidió revisar el código antes de distribuir binarios.
+La implementación está disponible para su revisión. Todavía no consta su visto bueno.
 
-Actualizado el 13/12/2026. La rama de trabajo y verificación es `ed3k`.
+**Mantener ed3k separado de `master`.** Hasta recibir la validación expresa del autor,
+no generar binarios para distribución ni publicar ejecutables, etiquetas, imágenes de
+contenedor o artefactos descargables con ed3k. Una propuesta de prueba o un acuse
+de recibo no autorizan la publicación. La decisión de integrar y publicar corresponde
+al responsable de MyMule.
+
+## Dónde está el trabajo
+
+- [Conversación con ModderMule en r/emule](https://www.reddit.com/r/emule/comments/1ygsjcp/emuleqt_now_with_experimental_ed3k_network/).
+  Se preparó una respuesta breve en inglés con el enlace al código. Al retomar,
+  leer la respuesta nueva en ese hilo antes de proponer otra sesión o repetir la presentación.
+- [Rama pública ed3k](https://github.com/i234dev/MyMule/tree/ed3k/ed3k) y
+  [copia exacta disponible para revisión, db2ad72](https://github.com/i234dev/MyMule/tree/db2ad728ba5914a3db4397372564724e9d73d9c0/ed3k).
+  Ya se subieron los 19 commits posteriores a `561a98b`. El último cambio de código
+  fue `ecd1039` y `db2ad72` añadió documentación. **No aplicar el parche antiguo**
+  sobre esta rama. El procedimiento con parche de `PARA-EL-AUTOR.md` solo sirve
+  para reconstruir esa revisión desde la base antigua.
+- [Especificación fijada en UPSTREAM.lock](https://github.com/ed3k-protocol/ed3k-spec/blob/6609a35e2637ce11ed8d4b198c8901e4479510a8/Protocol.md)
+  del borrador 0.2, versión de protocolo 1, revisión `6609a35`. Si el autor usa otra
+  revisión, anotar ambas y comparar los cambios antes de modificar el código.
+- [MyMule clásico v1.3.17](https://github.com/i234dev/MyMule/releases/tag/v1.3.17)
+  se publicó desde `master` sin ed3k. Las opciones de eMule Security e Hispashare
+  pertenecen a esa versión. Sus pruebas y binarios son independientes de esta revisión.
+
+## Qué está probado y qué falta
+
+| Fases del plan | Evidencia disponible | Pendiente |
+|---|---|---|
+| 0–3 · Transporte y mensajes | Generación reproducible, identidad Ed25519, QUIC/TLS con claves públicas crudas, datagramas UDP, Hello, protobuf y zstd. Las pruebas con OpenSSL y quinn/rustls cubren el transporte. | Verificar la sesión completa con eMuleQt en ambos sentidos. |
+| 4 · Red | Kad, contactos, índice persistente con SOURCE, KEYWORD y NOTE, relés y pruebas de conectividad en entorno controlado. | El índice no anuncia ROUTER. Faltan enrutamiento completo, pruebas de carga, cambios de red y NAT independientes. |
+| 5 · Archivos | Descarga multifuente y reanudación, pruebas BLAKE3 por rango, fuentes parciales, turnos y cambio de archivo. | Colas prolongadas, recuperar ofertas tras perder la sesión y reintentar con otro tamaño. |
+| 6 · Coexistencia | Web y API privadas, lectura de rangos del cliente clásico y comprobación del alias eD2K. | Integrar la cola, la interfaz y las decisiones de red. Conservar la identidad clásica y sus créditos. |
+| 7 · Revisión | Pruebas locales, detector de carreras y comprobaciones de aislamiento documentadas. | Revisión independiente del código nuevo, ejecución de esta revisión en Windows y macOS, ensayo con eMuleQt y validación expresa del autor. |
+
+El plan del repositorio enumera las fases **0 a 7**. El apartado 8 de este documento
+recoge notas técnicas.
+
+En Linux se comprobaron 35 paquetes del módulo. En la prueba local, un cliente nuevo
+encontró por nombre un archivo de 5.000.000 de bytes después de reiniciar el índice.
+Se verificaron los bytes, la raíz BLAKE3 y el alias eD2K por IPv4 e IPv6 locales.
+Ambos extremos eran MyMule. La compatibilidad con eMuleQt sigue por demostrar.
+Ver [resultados y limitaciones](REVISION-PRIVADA.md).
+
+## Al recibir la respuesta
+
+1. Guardar la fecha, el enlace al comentario, la revisión que examinó y las observaciones.
+   Si pide el código, enviar el enlace fijo de arriba. Si señala un fallo, reproducirlo
+   en esa revisión y añadir una prueba de regresión antes de corregirlo en `ed3k`.
+2. Si acepta probar, acordar versión de eMuleQt, red de ensayo, enlace de nodo de
+   prueba y horario. Usar identidades y archivos desechables. Mantener la web y API
+   en loopback. Nunca compartir claves privadas, tokens ni credenciales de las API.
+3. Seguir el [guion de interoperabilidad](PARA-EL-AUTOR.md#sesión-con-emuleqt).
+   Primero comprobar identidades y Hello en ambos sentidos. Transferir archivos de
+   5.000.000 y 9.728.000 bytes y cotejar contenido, raíz y alias. Después probar
+   búsqueda, reanudación, turnos y por último dos redes con NAT diferentes.
+4. Registrar el primer desacuerdo, qué extremo inició la conexión, versiones,
+   familia IP, hora UTC y resultado. Si pide cambios, devolver el enlace al commit
+   corregido. Si da el visto bueno, documentar su alcance y la revisión exacta antes
+   de plantear la integración. Comprobar también los requisitos de [CONTRACT.md](CONTRACT.md).
+
+### Comprobación local al volver
+
+Desde la raíz de la rama `ed3k`, con Go 1.27.5. La prueba de revisión usa loopback.
+Ejecutar los tests en la raíz del proyecto por sí solo deja fuera el módulo anidado.
+
+```sh
+git status --short --branch
+git log -1 --oneline origin/ed3k
+git diff --stat db2ad72..HEAD -- ed3k/
+cd ed3k
+CGO_ENABLED=0 go test -count=1 -v -run '^TestPrivateReview$' ./review
+```
+
+Comprobar las líneas de IPv4 e IPv6 por separado. Si IPv6 figura como
+`SKIP`, queda sin comprobar en ese equipo. Las pruebas ampliadas y el arranque
+del entorno privado están en [REVISION-PRIVADA.md](REVISION-PRIVADA.md).
+En la rama `ed3k`, mantener `[skip ci]` en los commits que se suban y usar solo
+los flujos manuales de ed3k. No lanzar una publicación desde esta rama.
+
+### Registro de seguimiento
+
+| Fecha | Referencia | Resultado y siguiente paso |
+|---|---|---|
+| 13/12/2026 | `db2ad72` | Código fuente disponible en GitHub. A la espera del autor. |
 
 ---
 
-## Revisión actual para el autor
+## Historial y reglas de trabajo
 
-El código comprobado está en `ecd1039`. El estado vigente de las fases 4 a 7, sus pruebas y sus límites están en [REVISION-PRIVADA.md](REVISION-PRIVADA.md). El [guion para el autor](PARA-EL-AUTOR.md) propone un ensayo privado en ambos sentidos. La prueba `go test -count=1 -v -run '^TestPrivateReview$' ./review` desde `ed3k/` reproduce la búsqueda y descarga tras reiniciar el índice. No publicar ejecutables, etiquetas, imágenes ni artefactos binarios. La revisión independiente y la validación del creador siguen pendientes.
-
-Las secciones siguientes describen entregas anteriores y conservan las reglas de trabajo. Los pendientes históricos ya atendidos se identifican en el informe vigente.
+Las entregas y estimaciones que siguen son históricas. Para conocer las tareas
+abiertas, usar el resumen anterior y la revisión privada del 13 de diciembre.
+Antes de modificar el código, leer este documento y [CONTRACT.md](CONTRACT.md).
 
 ## Estado de las fases 4 a 7 el 12/12/2026
 

@@ -1,0 +1,153 @@
+package transfer
+
+import (
+	"net/netip"
+	"slices"
+	"sync/atomic"
+	"time"
+
+	"google.golang.org/protobuf/proto"
+
+	wire "mymule/ed3k/proto"
+	"mymule/ed3k/protocol"
+	"mymule/ed3k/transport"
+)
+
+// A turn follows the authenticated downloader across file switches.
+type turn struct {
+	start time.Time
+	bytes atomic.Uint64
+}
+
+type owner struct {
+	id      uploadID
+	stream  *transport.Stream
+	session *protocol.Session
+	turn    *turn
+	hold    *time.Timer
+}
+
+// attach serializes admission for one identity without holding the queue lock
+// during network I/O. The former stream finishes any block already in flight.
+func (u *Uploader) attach(o *owner, addr netip.AddrPort, brief bool) (*SharedFile, uint32, error) {
+	u.mu.Lock()
+	old := u.owners[o.id.peer]
+	if u.switching[o.id.peer] {
+		u.mu.Unlock()
+		return nil, 0, finishError(o.stream, wire.Error_BUSY)
+	}
+	now := time.Now()
+	file := u.files[o.id.root]
+	var rank uint32
+	var code wire.Error_Code
+	if old != nil && old.turn != nil && u.active[o.id.peer] {
+		if file == nil {
+			code = wire.Error_NOT_FOUND
+		} else {
+			o.turn = old.turn
+		}
+	} else {
+		file, rank, code = u.assignLocked(o.id, addr.Addr(), now)
+	}
+	if code != wire.Error_UNKNOWN {
+		u.mu.Unlock()
+		return nil, 0, finishError(o.stream, code)
+	}
+	if rank == 0 && o.turn == nil {
+		o.turn = &turn{start: now}
+	}
+	u.switching[o.id.peer] = true
+	u.mu.Unlock()
+	status := &wire.FileStatus{Size: file.Size(), Have: append([]byte{}, file.have...), Rank: &rank, Recheck: proto.Uint32(0)}
+	if !brief {
+		status.Name = file.name
+		if len(file.have) == 0 {
+			status.Ed2K = file.alias[:]
+		}
+	}
+	if rank > 16 {
+		status.Recheck = proto.Uint32(1800)
+	}
+	_ = o.stream.SetWriteDeadline(time.Now().Add(30 * time.Second))
+	err := protocol.WriteFrame(o.stream, status, true)
+	_ = o.stream.SetWriteDeadline(time.Time{})
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	delete(u.switching, o.id.peer)
+	defer u.notify()
+	if err != nil {
+		if old == nil || old.turn == nil {
+			delete(u.active, o.id.peer)
+		}
+		if old != nil {
+			for i, w := range u.waiting {
+				if w.id == o.id {
+					u.waiting[i].id = old.id
+				}
+			}
+		}
+		return nil, 0, err
+	}
+	if old != nil {
+		if old.hold != nil {
+			old.hold.Stop()
+		}
+		_ = old.stream.SetReadDeadline(time.Now())
+	}
+	if o.turn != nil {
+		u.active[o.id.peer] = true
+	}
+	u.owners[o.id.peer] = o
+	for i, w := range u.waiting {
+		if w.id == o.id {
+			u.waiting[i].session = o.session
+			u.waiting[i].endpoint = addr
+			u.waiting[i].failures = 0
+			if u.waiting[i].id != o.id {
+				u.waiting[i].skip = false
+			}
+		}
+	}
+	return file, rank, nil
+}
+
+func (u *Uploader) current(o *owner) bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.owners[o.id.peer] == o
+}
+
+func (u *Uploader) detach(o *owner, hold bool) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	for u.switching[o.id.peer] {
+		changed := u.changed
+		u.mu.Unlock()
+		<-changed
+		u.mu.Lock()
+	}
+	if u.owners[o.id.peer] != o {
+		return
+	}
+	if hold && o.turn != nil && o.session.Context().Err() == nil {
+		o.hold = time.AfterFunc(30*time.Second, func() { u.detach(o, false) })
+		return
+	}
+	delete(u.owners, o.id.peer)
+	if o.turn != nil {
+		delete(u.active, o.id.peer)
+		for i := range u.waiting {
+			if u.waiting[i].id != o.id {
+				u.waiting[i].skip = false
+			}
+		}
+	}
+	u.notify()
+}
+
+func (u *Uploader) drop(id uploadID) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.waiting = slices.DeleteFunc(u.waiting, func(w waitingUpload) bool { return w.id == id })
+	u.notify()
+}

@@ -10,6 +10,7 @@ import (
 
 	wire "mymule/ed3k/proto"
 	"mymule/ed3k/protocol"
+	"mymule/ed3k/transport"
 )
 
 func TestQueueRotationAndIdentity(t *testing.T) {
@@ -95,5 +96,96 @@ func TestConnectedWaiterReceivesReleasedSlot(t *testing.T) {
 	}
 	if err = <-served; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSlotSurvivesFileSwitch(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	server, key := transferTransport(t)
+	client, _ := transferTransport(t)
+	listener, err := protocol.Listen(server, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	dialed, err := protocol.Dial(ctx, client, listener.Addr().(*net.UDPAddr), key.NodeID(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	incoming, err := listener.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := NewUploader(1, false)
+	a, _ := IndexFile(bytes.NewReader([]byte("a")), 1, "a")
+	b, _ := IndexFile(bytes.NewReader([]byte("b")), 1, "b")
+	u.Share(a)
+	u.Share(b)
+	go incoming.Serve(ctx, nil, u.Handler(incoming))
+	open := func(root [32]byte) *transport.Stream {
+		s, err := dialed.OpenFile(ctx, &wire.FileRequest{Root: root[:]})
+		if err != nil {
+			t.Fatal(err)
+		}
+		deadline, _ := ctx.Deadline()
+		s.SetDeadline(deadline)
+		return s
+	}
+	first := open(a.Root())
+	if err := readMessage(first, new(wire.FileStatus)); err != nil {
+		t.Fatal(err)
+	}
+	id := incoming.PeerNodeID()
+	u.mu.Lock()
+	original := u.owners[id].turn
+	original.bytes.Store(777)
+	u.mu.Unlock()
+	missing := open([32]byte{})
+	if err := readMessage(missing, new(wire.FileStatus)); err == nil {
+		t.Fatal("missing share accepted")
+	}
+	missing.Close()
+	second := open(b.Root())
+	status := new(wire.FileStatus)
+	if err := readMessage(second, status); err != nil || status.Name != "b" || status.GetRank() != 0 {
+		t.Fatal(err, status)
+	}
+	if err := readEnd(first); err != nil {
+		t.Fatal(err)
+	}
+	first.Close()
+	u.mu.Lock()
+	same := u.owners[id] != nil && u.owners[id].turn == original && u.owners[id].turn.bytes.Load() == 777 && len(u.active) == 1
+	u.mu.Unlock()
+	if !same {
+		t.Fatal("lost turn")
+	}
+	if err := protocol.WriteFrame(second, &wire.FileRequest{Done: true}, false); err != nil {
+		t.Fatal(err)
+	}
+	second.Close()
+	if err := readEnd(second); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestQueuedSwitchBudget(t *testing.T) {
+	u := NewUploader(1, true)
+	a, _ := IndexFile(bytes.NewReader([]byte("a")), 1, "a")
+	b, _ := IndexFile(bytes.NewReader([]byte("b")), 1, "b")
+	u.Share(a)
+	u.Share(b)
+	now := time.Now()
+	host := netip.MustParseAddr("127.0.0.1")
+	u.active[nodeID{9}] = true
+	for i, root := range [][32]byte{a.Root(), b.Root(), a.Root()} {
+		_, rank, code := u.assign(uploadID{root: root}, host, now)
+		if i < 2 && (rank != 1 || code != 0) || i == 2 && code != wire.Error_BUSY {
+			t.Fatal(i, rank, code)
+		}
+	}
+	if len(u.waiting) != 1 || u.waiting[0].id.root != b.Root() {
+		t.Fatal("request altered queue")
 	}
 }

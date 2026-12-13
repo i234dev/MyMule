@@ -31,13 +31,20 @@ type uploadID struct {
 }
 
 type waitingUpload struct {
-	id      uploadID
-	address netip.Addr
-	last    time.Time
+	session  *protocol.Session
+	endpoint netip.AddrPort
+	switched time.Time
+	failures int
+	skip     bool
+	id       uploadID
+	address  netip.Addr
+	last     time.Time
 }
 
 // Uploader serves locally indexed complete files and bounds concurrent uploads.
 type Uploader struct {
+	owners       map[nodeID]*owner
+	switching    map[nodeID]bool
 	reports      map[reportedBlock]time.Time
 	byPeer       map[nodeID][]time.Time
 	pruneReports time.Time
@@ -52,7 +59,7 @@ type Uploader struct {
 }
 
 func NewUploader(slots int, named bool) *Uploader {
-	return &Uploader{changed: make(chan struct{}), files: make(map[filehash.Digest]*SharedFile), active: make(map[[identity.NodeIDSize]byte]bool), slots: max(slots, 1), named: named}
+	return &Uploader{owners: make(map[nodeID]*owner), switching: make(map[nodeID]bool), changed: make(chan struct{}), files: make(map[filehash.Digest]*SharedFile), active: make(map[[identity.NodeIDSize]byte]bool), slots: max(slots, 1), named: named}
 }
 
 func (u *Uploader) Share(file *SharedFile) {
@@ -72,7 +79,13 @@ func (u *Uploader) Unshare(root filehash.Digest) {
 func (u *Uploader) assign(id uploadID, address netip.Addr, now time.Time) (*SharedFile, uint32, wire.Error_Code) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	u.waiting = slices.DeleteFunc(u.waiting, func(entry waitingUpload) bool { return !now.Before(entry.last.Add(time.Hour)) })
+	return u.assignLocked(id, address, now)
+}
+
+func (u *Uploader) assignLocked(id uploadID, address netip.Addr, now time.Time) (*SharedFile, uint32, wire.Error_Code) {
+	u.waiting = slices.DeleteFunc(u.waiting, func(entry waitingUpload) bool {
+		return !now.Before(entry.last.Add(time.Hour)) && u.owners[entry.id.peer] == nil
+	})
 	file := u.files[id.root]
 	if file == nil {
 		return nil, 0, wire.Error_NOT_FOUND
@@ -81,10 +94,25 @@ func (u *Uploader) assign(id uploadID, address netip.Addr, now time.Time) (*Shar
 		return nil, 0, wire.Error_BUSY
 	}
 	index := slices.IndexFunc(u.waiting, func(entry waitingUpload) bool { return entry.id.peer == id.peer })
-	if index >= 0 && (u.waiting[index].id.root != id.root || u.waiting[index].address != address) {
+	if index >= 0 && u.waiting[index].address != address {
 		return nil, 0, wire.Error_BUSY
 	}
+	if index >= 0 && u.waiting[index].id.root != id.root {
+		if now.Sub(u.waiting[index].switched) < 30*time.Minute {
+			return nil, 0, wire.Error_BUSY
+		}
+		u.waiting[index].id = id
+		u.waiting[index].switched = now
+	}
 	free := u.slots - len(u.active)
+	for i, w := range u.waiting {
+		if i == index {
+			break
+		}
+		if w.skip || w.failures >= 2 {
+			free++
+		}
+	}
 	if free > 0 && (index >= 0 && index < free || index < 0 && len(u.waiting) < free) {
 		u.active[id.peer] = true
 		if index >= 0 {
@@ -97,7 +125,7 @@ func (u *Uploader) assign(id uploadID, address netip.Addr, now time.Time) (*Shar
 			return nil, 0, wire.Error_BUSY
 		}
 		index = len(u.waiting)
-		u.waiting = append(u.waiting, waitingUpload{id, address, now})
+		u.waiting = append(u.waiting, waitingUpload{id: id, address: address, last: now})
 	} else {
 		u.waiting[index].last = now
 	}
@@ -118,35 +146,16 @@ func (u *Uploader) Handler(session *protocol.Session) protocol.FileHandler {
 		}
 		id := uploadID{peer: session.PeerNodeID(), root: filehash.Digest(request.Root)}
 		if request.Done {
-			u.mu.Lock()
-			u.waiting = slices.DeleteFunc(u.waiting, func(entry waitingUpload) bool { return entry.id == id })
-			u.notify()
-			u.mu.Unlock()
+			u.drop(id)
 			return stream.Close()
 		}
-		file, rank, code := u.assign(id, address.Addr(), time.Now())
-		if code != wire.Error_UNKNOWN {
-			return finishError(stream, code)
-		}
-		granted := rank == 0
-		defer func() {
-			if granted {
-				u.release(id)
-			}
-		}()
-		status := &wire.FileStatus{Size: file.Size(), Have: append([]byte{}, file.have...), Rank: proto.Uint32(rank), Recheck: proto.Uint32(0)}
-		if !request.Brief {
-			status.Name = file.name
-			if len(file.have) == 0 {
-				status.Ed2K = file.alias[:]
-			}
-		}
-		if rank > 16 {
-			status.Recheck = proto.Uint32(1800)
-		}
-		if err := protocol.WriteFrame(stream, status, true); err != nil {
+		o := &owner{id: id, stream: stream, session: session}
+		file, rank, err := u.attach(o, address, request.Brief)
+		if err != nil || file == nil {
 			return err
 		}
+		hold := false
+		defer func() { u.detach(o, hold) }()
 		if rank > 16 {
 			return stream.Close()
 		}
@@ -155,19 +164,17 @@ func (u *Uploader) Handler(session *protocol.Session) protocol.FileHandler {
 			if err != nil || file == nil {
 				return err
 			}
-			granted = true
+
 			if err := protocol.WriteFrame(stream, &wire.FileStatus{Rank: proto.Uint32(0), Have: append([]byte{}, file.have...)}, true); err != nil {
 				return err
 			}
 		}
-		return u.serveFile(ctx, stream, file, id, address.Addr())
+		return u.serveFile(ctx, stream, file, id, address.Addr(), o, &hold)
 	}
 }
 
-func (u *Uploader) serveFile(ctx context.Context, stream *transport.Stream, file *SharedFile, id uploadID, address netip.Addr) error {
-	start := time.Now()
-	idle := start.Add(30 * time.Second)
-	sent := uint64(0)
+func (u *Uploader) serveFile(ctx context.Context, stream *transport.Stream, file *SharedFile, id uploadID, address netip.Addr, o *owner, hold *bool) error {
+	idle := time.Now().Add(30 * time.Second)
 	recent := make(map[uint64]time.Time)
 	have := append([]byte{}, file.have...)
 	for {
@@ -180,12 +187,21 @@ func (u *Uploader) serveFile(ctx context.Context, stream *transport.Stream, file
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if !u.current(o) {
+			return stream.Close()
+		}
 		frame, err := protocol.ReadFrame(stream)
+		if !u.current(o) {
+			return stream.Close()
+		}
 		if errors.Is(err, os.ErrDeadlineExceeded) && ctx.Err() == nil {
 			return u.rotate(stream, id, address)
 		}
 		if err == nil {
 			_ = stream.SetWriteDeadline(time.Now().Add(time.Minute))
+		}
+		if err != nil {
+			*hold = true
 		}
 		if err == io.EOF {
 			return stream.Close()
@@ -241,7 +257,10 @@ func (u *Uploader) serveFile(ctx context.Context, stream *transport.Stream, file
 				return finishError(stream, wire.Error_DENIED)
 			}
 			for i, offset := range request.Offset {
-				if u.turnOver(time.Since(start), sent) {
+				if !u.current(o) {
+					return stream.Close()
+				}
+				if u.turnOver(time.Since(o.turn.start), o.turn.bytes.Load()) {
 					return u.rotate(stream, id, address)
 				}
 				if !hasPiece(have, offset) {
@@ -272,7 +291,7 @@ func (u *Uploader) serveFile(ctx context.Context, stream *transport.Stream, file
 				if err := writeBlock(stream, block); err != nil {
 					return err
 				}
-				sent += uint64(len(block))
+				o.turn.bytes.Add(uint64(len(block)))
 				if len(recent) >= 32768 {
 					for off, at := range recent {
 						if time.Since(at) >= 10*time.Minute {
@@ -347,7 +366,13 @@ func (u *Uploader) rotate(stream *transport.Stream, id uploadID, address netip.A
 		u.mu.Unlock()
 		return finishError(stream, wire.Error_BUSY)
 	}
-	u.waiting = append(u.waiting, waitingUpload{id, address, time.Now()})
+	o := u.owners[id.peer]
+	if o == nil || o.stream != stream {
+		u.mu.Unlock()
+		return stream.Close()
+	}
+	ep, _ := endpoint.UDP(o.session.RemoteAddr())
+	u.waiting = append(u.waiting, waitingUpload{id: id, address: address, last: time.Now(), session: o.session, endpoint: ep, skip: true})
 	rank := uint32(len(u.waiting))
 	u.mu.Unlock()
 	if err := protocol.WriteFrame(stream, &wire.FileStatus{Rank: &rank, Recheck: proto.Uint32(1800)}, false); err != nil {

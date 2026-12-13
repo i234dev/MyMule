@@ -36,7 +36,7 @@ func (u *Uploader) wait(ctx context.Context, s *protocol.Session, stream *transp
 		u.mu.Lock()
 		changed := u.changed
 		index := slices.IndexFunc(u.waiting, func(w waitingUpload) bool { return w.id == id })
-		if index >= 0 && index < u.slots-len(u.active) {
+		if index >= 0 && index < u.slots-len(u.active) && !u.switching[id.peer] {
 			ready := make(chan struct{})
 			close(ready)
 			changed = ready
@@ -76,7 +76,21 @@ func (u *Uploader) wait(ctx context.Context, s *protocol.Session, stream *transp
 			}
 			_ = stream.SetDeadline(time.Time{})
 		}
-		file, rank, code := u.assign(id, ip, time.Now())
+		u.mu.Lock()
+		o := u.owners[id.peer]
+		if o == nil || o.stream != stream {
+			u.mu.Unlock()
+			return nil, stream.Close()
+		}
+		if u.switching[id.peer] {
+			u.mu.Unlock()
+			continue
+		}
+		file, rank, code := u.assignLocked(id, ip, time.Now())
+		if rank == 0 && code == wire.Error_UNKNOWN {
+			o.turn = &turn{start: time.Now()}
+		}
+		u.mu.Unlock()
 		if code != wire.Error_UNKNOWN {
 			return nil, finishError(stream, code)
 		}

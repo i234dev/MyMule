@@ -157,11 +157,16 @@ func (u *Uploader) Handler(session *protocol.Session) protocol.FileHandler {
 		}
 		hold := false
 		defer func() { u.detach(o, hold) }()
+		defer func() {
+			if o.read != nil {
+				stream.CancelRead(0)
+			}
+		}()
 		if rank > 16 {
 			return stream.Close()
 		}
 		if rank > 0 {
-			file, err = u.wait(ctx, session, stream, id, address.Addr())
+			file, err = u.wait(ctx, o, address.Addr(), file)
 			if err != nil || file == nil {
 				return err
 			}
@@ -191,7 +196,15 @@ func (u *Uploader) serveFile(ctx context.Context, stream *transport.Stream, file
 		if !u.current(o) {
 			return stream.Close()
 		}
-		frame, err := protocol.ReadFrame(stream)
+		var frame protocol.Frame
+		var err error
+		if o.read != nil {
+			res := <-o.read
+			frame, err = res.frame, res.err
+			o.read = nil
+		} else {
+			frame, err = protocol.ReadFrame(stream)
+		}
 		if !u.current(o) {
 			return stream.Close()
 		}
@@ -223,36 +236,7 @@ func (u *Uploader) serveFile(ctx context.Context, stream *transport.Stream, file
 				return stream.Close()
 			}
 		case protocol.TypeHashRequest:
-			request := new(wire.HashRequest)
-			if err := frame.Decode(request); err != nil {
-				return finishError(stream, wire.Error_MALFORMED)
-			}
-
-			n := uint64(0)
-			if file.Size() > 0 {
-				n = 1 + (file.Size()-1)/filehash.BlockSize
-			}
-			count := uint64(request.Count)
-			if n <= 1 || request.First >= n || count == 0 || count > filehash.MaxHashCount || count > n-request.First {
-				return finishError(stream, wire.Error_MALFORMED)
-			}
-			if !u.hashes.charge(id, address, n, count, u.named, time.Now()) {
-				if err := protocol.WriteFrame(stream, &wire.Error{Code: wire.Error_BUSY}, false); err != nil {
-					return err
-				}
-				continue
-			}
-			proof, err := file.tree.Proof(request.First, request.Count)
-			if errors.Is(err, filehash.ErrUnavailable) {
-				if err := protocol.WriteFrame(stream, &wire.Error{Code: wire.Error_NOT_FOUND}, false); err != nil {
-					return err
-				}
-				continue
-			}
-			if err != nil {
-				return finishError(stream, wire.Error_MALFORMED)
-			}
-			if err := protocol.WriteFrame(stream, proof, true); err != nil {
+			if done, err := u.sendProof(stream, frame, file, id, address); done || err != nil {
 				return err
 			}
 		case protocol.TypeBlockRequest:

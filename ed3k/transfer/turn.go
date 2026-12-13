@@ -20,6 +20,7 @@ type turn struct {
 }
 
 type owner struct {
+	read    <-chan readResult
 	id      uploadID
 	stream  *transport.Stream
 	session *protocol.Session
@@ -103,9 +104,7 @@ func (u *Uploader) attach(o *owner, addr netip.AddrPort, brief bool) (*SharedFil
 			u.waiting[i].session = o.session
 			u.waiting[i].endpoint = addr
 			u.waiting[i].failures = 0
-			if u.waiting[i].id != o.id {
-				u.waiting[i].skip = false
-			}
+			u.waiting[i].skip = false
 		}
 	}
 	return file, rank, nil

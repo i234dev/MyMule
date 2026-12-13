@@ -62,7 +62,8 @@ func TestConnectedWaiterReceivesReleasedSlot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	file, err := IndexFile(bytes.NewReader([]byte("next")), 4, "x")
+	data := bytes.Repeat([]byte{1}, 262145)
+	file, err := IndexFile(bytes.NewReader(data), int64(len(data)), "x")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,6 +82,13 @@ func TestConnectedWaiterReceivesReleasedSlot(t *testing.T) {
 	status := new(wire.FileStatus)
 	if err = readMessage(stream, status); err != nil || status.GetRank() != 1 || status.GetRecheck() != 0 {
 		t.Fatal(status, err)
+	}
+	if err := protocol.WriteFrame(stream, &wire.HashRequest{First: 0, Count: 2}, false); err != nil {
+		t.Fatal(err)
+	}
+	proof := new(wire.HashAnswer)
+	if err := readMessage(stream, proof); err != nil || len(proof.Cvs) != 64 {
+		t.Fatal(err, "no proof while queued")
 	}
 	u.release(id)
 	if err = readMessage(stream, status); err != nil || status.Rank == nil || status.GetRank() != 0 {

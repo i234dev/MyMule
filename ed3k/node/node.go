@@ -100,6 +100,7 @@ func Start(pc net.PacketConn, key *identity.NodeKey, config Config) (*Node, erro
 	n.downloads.Bind(tr)
 	n.downloads.Source = n.sourcePeer
 	socket.routing = n.routing
+	n.routing.SetRouter(n.kadRouter)
 	if config.IndexPath != "" {
 		if !config.Index {
 			cancel()
@@ -264,7 +265,7 @@ func (n *Node) Connect(ctx context.Context, contact kad.Contact) (*protocol.Sess
 				n.refreshShares()
 			}
 		}
-		n.routing.Table(contact.Endpoint.Addr().Is6()).ObserveOutbound(dial.session, false, now)
+		n.routing.Table(contact.Endpoint.Addr().Is6()).ObserveOutbound(dial.session, now)
 	}
 	n.mu.Lock()
 	delete(n.pending, contact)

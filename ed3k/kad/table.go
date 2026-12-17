@@ -39,11 +39,25 @@ type Table struct {
 	lastSweep   time.Time
 	refresh     [128]time.Time
 	retired     map[netip.Prefix]retiredHost
+	adopted     bool
+	learned     map[ID]learnedContact
 }
+
+// learnedContact remembers how a node ID was first learned: from a
+// connection it opened (dialled-in, §10.2) or otherwise.
+type learnedContact struct {
+	dialedIn bool
+	at       time.Time
+}
+
+const (
+	maxLearned  = 8192
+	learnedLife = 6 * time.Hour
+)
 
 // NewTable creates a routing table for one family, initially based on the node ID.
 func NewTable(id ID, ipv6, named bool) *Table {
-	return &Table{lastReply: time.Now(), failedSites: make(map[netip.Prefix]bool), id: id, self: id, ipv6: ipv6, named: named, retired: make(map[netip.Prefix]retiredHost)}
+	return &Table{lastReply: time.Now(), failedSites: make(map[netip.Prefix]bool), id: id, self: id, ipv6: ipv6, named: named, retired: make(map[netip.Prefix]retiredHost), learned: make(map[ID]learnedContact)}
 }
 
 // SetAddress re-buckets contacts after adopting an address in this family.
@@ -54,6 +68,7 @@ func (t *Table) SetAddress(ep netip.AddrPort) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	next := RoutingID(t.id, ep.Addr(), t.named)
+	t.adopted = true
 	if next == t.self {
 		return true
 	}
@@ -69,9 +84,80 @@ func (t *Table) SetAddress(ep netip.AddrPort) bool {
 	return true
 }
 
+// Own returns the routing ID of the address adopted in this family.
+func (t *Table) Own() (ID, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.self, t.adopted
+}
+
+// learn records how a node ID was first learned. Later sightings do not
+// change it: a contact first named by an answer stays not dialled-in.
+func (t *Table) learn(id ID, dialedIn bool, now time.Time) {
+	if old, found := t.learned[id]; found && now.Sub(old.at) < learnedLife {
+		return
+	}
+	if len(t.learned) >= maxLearned {
+		var oldest ID
+		var at time.Time
+		for k, v := range t.learned {
+			if now.Sub(v.at) >= learnedLife {
+				delete(t.learned, k)
+			} else if at.IsZero() || v.at.Before(at) {
+				oldest, at = k, v.at
+			}
+		}
+		if len(t.learned) >= maxLearned {
+			delete(t.learned, oldest)
+		}
+	}
+	t.learned[id] = learnedContact{dialedIn, now}
+}
+
+// Learned records node IDs this node learned from answers or seed lists.
+func (t *Table) Learned(contacts []Contact, now time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, c := range contacts {
+		t.learn(c.ID, false, now)
+	}
+}
+
+func routerHello(session *protocol.Session) bool {
+	hello := session.PeerHello()
+	return hello.Caps&1 != 0 && hello.Nat == 1
+}
+
+// ObserveInbound handles a connection the peer opened: a table contact whose
+// Hello no longer says ROUTER and nat = 1 is removed (review K9); a node not
+// learned before is marked dialled-in (review K2). It never inserts.
+func (t *Table) ObserveInbound(session *protocol.Session, now time.Time) {
+	if session.Initiated() {
+		return
+	}
+	ep, err := endpoint.UDP(session.RemoteAddr())
+	if err != nil || ep.Addr().Is6() != t.ipv6 {
+		return
+	}
+	id := session.PeerNodeID()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	i := t.find(id)
+	if !routerHello(session) {
+		if i >= 0 {
+			t.remove(i, now)
+		}
+		return
+	}
+	if i < 0 {
+		t.learn(id, true, now)
+	}
+}
+
 // ObserveOutbound optionally inserts the authenticated remote endpoint from a
-// successful outbound dial, or removes a peer that has stopped routing.
-func (t *Table) ObserveOutbound(session *protocol.Session, dialedIn bool, now time.Time) bool {
+// successful outbound dial, or removes a peer that has stopped routing. The
+// dialled-in mark comes from how the node was first learned.
+func (t *Table) ObserveOutbound(session *protocol.Session, now time.Time) bool {
 	if !session.Initiated() {
 		return false
 	}
@@ -80,11 +166,10 @@ func (t *Table) ObserveOutbound(session *protocol.Session, dialedIn bool, now ti
 		return false
 	}
 	id := session.PeerNodeID()
-	hello := session.PeerHello()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	i := t.find(id)
-	if hello.Caps&1 == 0 || hello.Nat != 1 {
+	if !routerHello(session) {
 		if i >= 0 {
 			t.remove(i, now)
 		}
@@ -103,6 +188,8 @@ func (t *Table) ObserveOutbound(session *protocol.Session, dialedIn bool, now ti
 			return false
 		}
 	}
+	learned, found := t.learned[id]
+	dialedIn := found && learned.dialedIn && now.Sub(learned.at) < learnedLife
 	entry := tableEntry{due: refreshAfter(now), contact: Contact{id, ep}, dialedIn: dialedIn}
 	if i < 0 {
 		return t.insert(entry)
@@ -120,6 +207,22 @@ func (t *Table) ObserveOutbound(session *protocol.Session, dialedIn bool, now ti
 	}
 	t.rememberHost(old.contact, now)
 	return true
+}
+
+// closerCount counts verified contacts closer to target than own, up to limit.
+func (t *Table) closerCount(target, own ID, limit int) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	count := 0
+	for _, e := range t.entries {
+		if closer(RoutingID(e.contact.ID, e.contact.Endpoint.Addr(), t.named), own, target) {
+			count++
+			if count == limit {
+				break
+			}
+		}
+	}
+	return count
 }
 
 func (t *Table) exempt(ep netip.AddrPort) bool {

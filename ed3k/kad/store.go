@@ -29,6 +29,7 @@ type storedRecord struct {
 	root       [32]byte
 	host, site netip.Prefix
 	expires    time.Time
+	stored     time.Time
 	source     *wire.Peer
 	name       string
 	signed     *wire.Signed
@@ -42,6 +43,9 @@ type recordStore struct {
 	count  int
 	secret [32]byte
 	rotate time.Time
+	// ledgers remember recent keyword stores per publisher key and site.
+	ledgers     map[recordTarget]map[quotaKey]time.Time
+	ledgerCount int
 }
 
 func (s *recordStore) set(target recordTarget, now time.Time) map[recordKey]storedRecord {
@@ -146,6 +150,8 @@ func (s *recordStore) putSigned(target recordTarget, pub [32]byte, ip netip.Addr
 	if held && (old.expires.After(expiry) || old.expires.Equal(expiry) && (!old.forwarded || forwarded)) {
 		return wire.StoreResult_OLDER
 	}
+	record := storedRecord{pub: pub, root: key.root, host: origin.host, site: origin.site,
+		level: level, forwarded: forwarded, signed: signed, file: body.File, expires: expiry, stored: now}
 	if target.kind == wire.Kind_NOTE {
 		hosts, sites := 0, 0
 		for other, r := range set {
@@ -165,45 +171,176 @@ func (s *recordStore) putSigned(target recordTarget, pub [32]byte, ip netip.Addr
 		if !held && len(set) >= 64 {
 			return s.full(target, now)
 		}
-	} else {
-		files := make(map[[32]byte]bool)
-		publisherFiles, sameFile := 0, 0
-		for other, r := range set {
-			if other == key {
-				continue
-			}
-			files[other.root] = true
-			if other.pub == pub {
-				publisherFiles++
-			}
-			if other.root == key.root {
-				sameFile++
-				if r.site == origin.site {
-					return wire.StoreResult_DECLINED
-				}
-			}
+		return s.insert(target, key, record, set, now)
+	}
+	return s.placeKeyword(target, key, record, set, now)
+}
+
+// placeKeyword applies the per-file places of §10.8: at most keepPerFile
+// records of one file, chosen by the node-local site rank, never by how often
+// a site renews. A record that wins no place is still answered STORED.
+func (s *recordStore) placeKeyword(target recordTarget, key recordKey, record storedRecord, set map[recordKey]storedRecord, now time.Time) wire.StoreResult {
+	s.rotateSecret(now)
+	remaining := record.expires.Sub(now)
+	mayEvict := func(victim storedRecord) bool {
+		return remaining >= min(victim.expires.Sub(now), keywordLifetime/2)
+	}
+	rank := func(site netip.Prefix) [32]byte { return s.keepRank(target.target, key.root, site) }
+	worse := func(a, b netip.Prefix) bool {
+		ra, rb := rank(a), rank(b)
+		return bytes.Compare(ra[:], rb[:]) > 0
+	}
+	var sameSite, worst *recordKey
+	kept, files := 0, make(map[[32]byte]bool)
+	for other, r := range set {
+		files[other.root] = true
+		if other.root != key.root || other == key {
+			continue
 		}
-		if publisherFiles >= 1000 {
-			return wire.StoreResult_REJECTED
+		kept++
+		if r.site == record.site && (sameSite == nil || r.expires.Before(set[*sameSite].expires)) {
+			sameSite = &other
 		}
-		if sameFile >= 3 {
-			return wire.StoreResult_DECLINED
-		}
-		if !held && sameFile == 0 && len(files) >= levelSize {
-			return s.full(target, now)
+		if worst == nil || worse(r.site, set[*worst].site) {
+			worst = &other
 		}
 	}
-	return s.insert(target, key, storedRecord{pub: pub, root: key.root, host: origin.host, site: origin.site,
-		level: level, forwarded: forwarded, signed: signed, file: body.File, expires: expiry}, set, now)
+	old, held := set[key]
+	var victim *recordKey
+	addsKey, addsSite := false, false
+	switch {
+	case held: // rule 1
+		addsSite = old.site != record.site
+	case sameSite != nil: // rule 2
+		if !mayEvict(set[*sameSite]) {
+			return wire.StoreResult_STORED
+		}
+		victim, addsKey = sameSite, true
+	case kept < keepPerFile: // rule 3, free place
+		addsKey, addsSite = true, true
+	default: // rule 3, ranked place
+		w := set[*worst]
+		if !worse(w.site, record.site) || !mayEvict(w) {
+			return wire.StoreResult_STORED
+		}
+		if record.forwarded && w.pub != key.pub {
+			return wire.StoreResult_REJECTED
+		}
+		victim, addsKey, addsSite = worst, true, true
+	}
+	if addsKey && s.quotaCount(target, set, func(r storedRecord) bool { return r.pub == key.pub }, quotaKey{pub: key.pub}, now) >= keywordFilesPerKey ||
+		addsSite && s.quotaCount(target, set, func(r storedRecord) bool { return r.site == record.site }, quotaKey{site: record.site}, now) >= keywordFilesPerSite {
+		return wire.StoreResult_REJECTED
+	}
+	if kept == 0 && !held && len(files) >= levelSize {
+		return s.full(target, now)
+	}
+	if s.ledgerCount >= maxLedgerEntries {
+		s.pruneLedgers(now)
+		if s.ledgerCount >= maxLedgerEntries {
+			return wire.StoreResult_BUSY
+		}
+	}
+	var displaced storedRecord
+	if victim != nil {
+		displaced = set[*victim]
+		delete(set, *victim)
+		s.count--
+		s.adjust(displaced, -1)
+	}
+	result := s.insert(target, key, record, set, now)
+	if result != wire.StoreResult_STORED {
+		if victim != nil {
+			set[*victim] = displaced
+			s.sets[target] = set
+			s.count++
+			s.adjust(displaced, 1)
+		}
+		return result
+	}
+	s.charge(target, quotaKey{pub: key.pub, root: key.root}, now)
+	s.charge(target, quotaKey{site: record.site, root: key.root}, now)
+	return wire.StoreResult_STORED
+}
+
+const (
+	keywordLifetime     = 7 * 24 * time.Hour
+	keepPerFile         = 3
+	keywordFilesPerKey  = 1000
+	keywordFilesPerSite = 2000
+	maxLedgerEntries    = 4 * maxStoredRecords
+)
+
+// A quotaKey names one file of one publisher key or of one publisher site.
+type quotaKey struct {
+	pub  [32]byte
+	site netip.Prefix
+	root [32]byte
+}
+
+// quotaCount counts the files under target that count for one publisher key
+// or site: those with a kept record of it, and those it stored less than half
+// a lifetime ago, so short expires cannot recycle the quota (§10.8).
+func (s *recordStore) quotaCount(target recordTarget, set map[recordKey]storedRecord, match func(storedRecord) bool, who quotaKey, now time.Time) int {
+	files := make(map[[32]byte]bool)
+	for _, r := range set {
+		if match(r) {
+			files[r.root] = true
+		}
+	}
+	for k, until := range s.ledgers[target] {
+		if k.pub == who.pub && k.site == who.site && now.Before(until) {
+			files[k.root] = true
+		}
+	}
+	return len(files)
+}
+
+func (s *recordStore) charge(target recordTarget, k quotaKey, now time.Time) {
+	if s.ledgers == nil {
+		s.ledgers = make(map[recordTarget]map[quotaKey]time.Time)
+	}
+	ledger := s.ledgers[target]
+	if ledger == nil {
+		ledger = make(map[quotaKey]time.Time)
+		s.ledgers[target] = ledger
+	}
+	if _, found := ledger[k]; !found {
+		s.ledgerCount++
+	}
+	ledger[k] = now.Add(keywordLifetime / 2)
+}
+
+func (s *recordStore) pruneLedgers(now time.Time) {
+	for target, ledger := range s.ledgers {
+		for k, until := range ledger {
+			if !now.Before(until) {
+				delete(ledger, k)
+				s.ledgerCount--
+			}
+		}
+		if len(ledger) == 0 {
+			delete(s.ledgers, target)
+		}
+	}
+}
+
+// keepRank is H("ed3k v1 keep", secret ‖ target ‖ file root ‖ site) of §10.8.
+func (s *recordStore) keepRank(target ID, root [32]byte, site netip.Prefix) [32]byte {
+	return identity.H("ed3k v1 keep", s.secret[:], target[:], root[:], site.Addr().AsSlice(), []byte{byte(site.Bits())})
+}
+
+func (s *recordStore) rotateSecret(now time.Time) {
+	if !now.Before(s.rotate) {
+		rand.Read(s.secret[:])
+		s.rotate = now.Add(24 * time.Hour)
+	}
 }
 
 func (s *recordStore) search(target recordTarget, q *wire.Query, answer *wire.KadAnswer, now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !now.Before(s.rotate) {
-		rand.Read(s.secret[:])
-		s.rotate = now.Add(24 * time.Hour)
-	}
+	s.rotateSecret(now)
 	type ranked struct {
 		record storedRecord
 		rank   [32]byte

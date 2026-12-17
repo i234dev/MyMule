@@ -106,3 +106,33 @@ func TestFullNotesAndSpillLifetime(t *testing.T) {
 		t.Fatal("stale spill")
 	}
 }
+
+// Review K15: one record that no longer passes admission is skipped; the
+// rest of the saved index loads.
+func TestIndexRestartSkipsStaleRecord(t *testing.T) {
+	key, err := identity.GenerateNodeKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := checkpoint.File{Key: key, Network: "test", Purpose: "index", Path: filepath.Join(t.TempDir(), "index")}
+	now := time.Now().Truncate(time.Second)
+	n := NewNode(Config{Index: true})
+	ip := netip.MustParseAddr("8.8.8.8")
+	n.records.putSource(recordTarget{ID{1}, wire.Kind_SOURCE}, &wire.Peer{Id: make([]byte, 16), Ep4: []byte{8, 8, 8, 8, 1, 1}}, "", ip, now)
+	target := KeywordTarget("example", 0)
+	body := &wire.Record{Expires: uint64(now.Add(24 * time.Hour).Unix()), File: &wire.FileInfo{Name: "example.txt", Root: make([]byte, 32), Size: 10}}
+	msg, err := SignRecord(key, wire.Kind_KEYWORD, target, 0, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.records.putSigned(recordTarget{target, wire.Kind_KEYWORD}, [32]byte(key.Public()), ip, msg, body, 0, false, now)
+	if err = n.SaveIndex(file, now); err != nil {
+		t.Fatal(err)
+	}
+	// The clock went back an hour: the source record now ends more than a
+	// lifetime ahead and fails admission; the keyword record still loads.
+	n = NewNode(Config{Index: true})
+	if err = n.LoadIndex(file, now.Add(-time.Hour)); err != nil || n.records.count != 1 {
+		t.Fatal(err, n.records.count)
+	}
+}

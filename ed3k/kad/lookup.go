@@ -65,6 +65,7 @@ func (n *Node) Lookup(ctx context.Context, request *wire.KadRequest, ipv6 bool, 
 	for _, c := range table.Closest(target, 64) {
 		add(c)
 	}
+	table.Learned(seeds, time.Now())
 	for _, c := range seeds {
 		add(c)
 	}
@@ -138,6 +139,7 @@ walk:
 			}
 			response.source.result, response.source.router = response.answer, response.router
 			answered[response.source.contact.ID] = true
+			table.Learned(response.contacts, time.Now())
 			for _, c := range response.contacts {
 				add(c)
 			}
@@ -174,10 +176,29 @@ func closestAnswers(candidates []*candidate, n, block int, table *Table, kind wi
 }
 
 func (n *Node) query(ctx context.Context, r *wire.KadRequest, c Contact, connect Connect) (result *wire.KadAnswer, isRouter bool, found []Contact) {
+	return n.ask(ctx, r, c, connect, false)
+}
+
+// ask sends one KadRequest. A check dial of a table contact (§10.2
+// Maintenance) is verified by its Hello saying ROUTER and nat = 1 even if the
+// request then fails, and a check dial closed with BUSY is no failed attempt.
+func (n *Node) ask(ctx context.Context, r *wire.KadRequest, c Contact, connect Connect, check bool) (result *wire.KadAnswer, isRouter bool, found []Contact) {
 	attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	session, release, err := connect(attempt, c)
-	defer func() { n.Table(c.Endpoint.Addr().Is6()).outcome(ctx, c, result, err) }()
+	penalty, verified := false, false
+	defer func() {
+		table := n.Table(c.Endpoint.Addr().Is6())
+		switch {
+		case verified:
+			table.report(c, true, time.Now())
+		case check && busyClose(err):
+		case penalty:
+			table.outcome(ctx, c, nil, err)
+		default:
+			table.outcome(ctx, c, result, err)
+		}
+	}()
 	if release != nil {
 		defer release()
 	}
@@ -190,7 +211,8 @@ func (n *Node) query(ctx context.Context, r *wire.KadRequest, c Contact, connect
 	}
 	table := n.Table(observed.Addr().Is6())
 	if session.Initiated() {
-		table.ObserveOutbound(session, false, time.Now())
+		table.ObserveOutbound(session, time.Now())
+		verified = check && routerHello(session)
 	}
 	reply := new(wire.KadAnswer)
 	var signed signedEncodings
@@ -212,10 +234,11 @@ func (n *Node) query(ctx context.Context, r *wire.KadRequest, c Contact, connect
 	from := RoutingID(c.ID, observed.Addr(), n.config.Named)
 	var contacts []Contact
 	for i, raw := range [][]byte{reply.Nodes4, reply.Nodes6} {
-		candidates, err := DecodeContacts(raw, i == 1, n.config.Named)
+		candidates, over, err := decodeAnswerContacts(raw, i == 1, n.config.Named)
 		if err != nil {
 			return nil, false, nil
 		}
+		penalty = penalty || over
 		if r.Want&(1<<i) == 0 {
 			continue
 		}
@@ -243,9 +266,11 @@ func (n *Node) query(ctx context.Context, r *wire.KadRequest, c Contact, connect
 }
 
 func (n *Node) checkResults(request *wire.KadRequest, reply *wire.KadAnswer, raw signedEncodings) error {
-	if len(reply.Notes) > 100 || len(reply.Files) > 100 || len(reply.Sources) > 100 || len(reply.FileNames) > len(reply.Sources) {
+	if len(reply.Notes) > 100 || len(reply.Files) > 100 || len(reply.Sources) > 100 {
 		return errors.New("ed3k kad: invalid result count")
 	}
+	// Names past the last source are ignored (§10.3), not a fault.
+	reply.FileNames = reply.FileNames[:min(len(reply.FileNames), len(reply.Sources))]
 	if request.Search == nil {
 		return nil
 	}
@@ -285,17 +310,33 @@ func (n *Node) checkResults(request *wire.KadRequest, reply *wire.KadAnswer, raw
 }
 
 // QueryIndex queries one explicitly configured index. Its results are
-// validated like a Kad reply and never confer routing eligibility.
+// validated like a Kad reply and never confer routing eligibility. Dials obey
+// the §11 redial back-off: a failed dial, or a connection that lasted less
+// than 60 s, delays the next dial 30 s, doubling to 10 min (review K3).
 func (n *Node) QueryIndex(ctx context.Context, r *wire.KadRequest, c Contact, connect Connect) (*wire.KadAnswer, error) {
 	if r == nil || connect == nil || validateRequest(r) != nil {
 		return nil, protocol.ErrMalformed
 	}
+	x := &n.indexes
+	x.mu.Lock()
+	if !x.usable(c.ID, time.Now()) {
+		x.mu.Unlock()
+		return nil, ErrIndexBackoff
+	}
+	x.mu.Unlock()
 	var failure error
 	answer, _, _ := n.query(ctx, r, c, func(ctx context.Context, c Contact) (*protocol.Session, func(), error) {
 		session, release, err := connect(ctx, c)
 		if err == nil && (session == nil || session.PeerHello().Caps&4 == 0) {
 			err = protocol.ErrUnsupported
 		}
+		x.mu.Lock()
+		if err == nil {
+			x.watch(c.ID, session, time.Now())
+		} else if ctx.Err() == nil || !errors.Is(err, context.Canceled) {
+			x.failed(c.ID, time.Now())
+		}
+		x.mu.Unlock()
 		failure = err
 		return session, release, err
 	})
@@ -306,4 +347,12 @@ func (n *Node) QueryIndex(ctx context.Context, r *wire.KadRequest, c Contact, co
 		return nil, errors.New("ed3k: index did not answer")
 	}
 	return answer, nil
+}
+
+// IndexRetryAfter records an index node's retry_after (§5.6): no request to
+// it before then; a longer wait than the redial back-off wins.
+func (n *Node) IndexRetryAfter(id ID, until time.Time) {
+	n.indexes.mu.Lock()
+	defer n.indexes.mu.Unlock()
+	n.indexes.retryAfter(id, until)
 }

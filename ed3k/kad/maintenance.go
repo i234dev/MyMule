@@ -11,6 +11,8 @@ import (
 	"mymule/ed3k/internal/endpoint"
 	wire "mymule/ed3k/proto"
 	"mymule/ed3k/protocol"
+	quic "mymule/ed3k/third_party/gen/quic"
+	"mymule/ed3k/transport"
 )
 
 func refreshAfter(now time.Time) time.Time { return now.Add(time.Hour + mathrand.N(time.Hour)) }
@@ -79,29 +81,42 @@ func (t *Table) dueWork(now time.Time) ([]Contact, []ID) {
 	t.checkOffline(now)
 	var contacts []Contact
 	var targets []ID
+	deepest := -1
 	for i := range t.entries {
 		e := &t.entries[i]
 		if !now.Before(e.due) && len(contacts) < 3 {
 			contacts = append(contacts, e.contact)
 			e.due = now.Add(5 * time.Minute)
 		}
-		b := e.bucket
-		if t.refresh[b].IsZero() {
-			t.refresh[b] = refreshAfter(now)
-		}
-		if !now.Before(t.refresh[b]) && len(targets) < 1 {
-			target := t.self
-			j := b / 8
-			random := make([]byte, len(target)-j)
-			rand.Read(random)
-			bit := byte(128 >> (b % 8))
-			target[j] ^= bit | (random[0] & (bit - 1))
-			copy(target[j+1:], random[1:])
-			targets = append(targets, target)
-			t.refresh[b] = refreshAfter(now)
+		deepest = max(deepest, e.bucket)
+	}
+	// Every bucket gets its refresh, empty ones included (review K8), down
+	// to one past the deepest occupied bucket: a lookup there covers the own
+	// neighbourhood, the deeper buckets hold nobody to find.
+	if deepest >= 0 {
+		for b := range min(deepest+2, 128) {
+			if t.refresh[b].IsZero() {
+				t.refresh[b] = refreshAfter(now)
+			}
+			if !now.Before(t.refresh[b]) && len(targets) < 1 {
+				targets = append(targets, randomInBucket(t.self, b))
+				t.refresh[b] = refreshAfter(now)
+			}
 		}
 	}
 	return contacts, targets
+}
+
+// randomInBucket returns a random ID sharing exactly b leading bits with self.
+func randomInBucket(self ID, b int) ID {
+	target := self
+	j := b / 8
+	random := make([]byte, len(target)-j)
+	rand.Read(random)
+	bit := byte(128 >> (b % 8))
+	target[j] ^= bit | (random[0] & (bit - 1))
+	copy(target[j+1:], random[1:])
+	return target
 }
 
 // Maintain performs a bounded batch of due probes and bucket refreshes.
@@ -112,16 +127,30 @@ func (n *Node) Maintain(ctx context.Context, v6 bool, connect Connect) {
 		if ctx.Err() != nil {
 			return
 		}
-		n.query(ctx, &wire.KadRequest{Target: n.config.ID[:]}, c, connect)
+		want := uint32(1)
+		if v6 {
+			want = 2
+		}
+		n.ask(ctx, &wire.KadRequest{Target: n.config.ID[:], Want: want}, c, connect, true)
 	}
 	for _, target := range targets {
 		n.Lookup(ctx, &wire.KadRequest{Target: target[:]}, v6, nil, connect)
 	}
 }
 
+// busyClose reports a connection the peer refused or closed with BUSY.
+func busyClose(err error) bool {
+	var closed *quic.ApplicationError
+	return errors.As(err, &closed) && closed.Remote && transport.ReadCloseCode(closed.ErrorCode) == transport.CodeBusy
+}
+
+// outcome counts a request's result for the contact (§10.2). An Error answer
+// neither counts nor resets; nor does a dial the local transport refused
+// because the peer is already connected in that family (the contact is
+// alive, the inbound connection just cannot be used from here).
 func (t *Table) outcome(ctx context.Context, c Contact, answer *wire.KadAnswer, err error) {
 	var remote *protocol.RemoteError
-	if ctx.Err() == nil && !errors.As(err, &remote) {
+	if ctx.Err() == nil && !errors.As(err, &remote) && !errors.Is(err, transport.ErrPeerConnected) {
 		t.report(c, answer != nil, time.Now())
 	}
 }

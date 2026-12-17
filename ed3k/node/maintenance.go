@@ -10,8 +10,11 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"time"
 
 	"mymule/ed3k/identity"
@@ -31,6 +34,9 @@ type Discovery struct {
 	Seeds   []kad.Contact
 	Sources []SeedSource
 	OnError func(error)
+	// Proxy follows the user's proxy settings for node list fetches;
+	// nil means the environment's (HTTPS_PROXY, NO_PROXY).
+	Proxy func(*http.Request) (*url.URL, error)
 }
 
 type snapshot struct {
@@ -49,19 +55,20 @@ func (n *Node) readCache(path string) ([]kad.Contact, error) {
 	if err = json.NewDecoder(io.LimitReader(f, 256<<10)).Decode(&s); err != nil {
 		return nil, err
 	}
-	if s.Network != identity.H("ed3k v1 net", []byte(n.config.NetworkName)) || time.Since(s.Saved) > 30*24*time.Hour || s.Saved.After(time.Now()) || len(s.Contacts) > 400 {
+	if s.Network != identity.H("ed3k v1 net", []byte(n.config.NetworkName)) || time.Since(s.Saved) > 30*24*time.Hour || s.Saved.After(time.Now()) || len(s.Contacts) > savedContacts {
 		return nil, kad.ErrNodeFile
 	}
 	return s.Contacts, nil
 }
 
 func (n *Node) saveCache(path string) error {
-	var contacts []kad.Contact
-	for _, v6 := range []bool{false, true} {
+	var families [2][]kad.Contact
+	for i, v6 := range []bool{false, true} {
 		peers := n.routing.Table(v6).Closest(n.id, 1280)
 		rand.Shuffle(len(peers), func(i, j int) { peers[i], peers[j] = peers[j], peers[i] })
-		contacts = append(contacts, peers[:min(200, len(peers))]...)
+		families[i] = peers
 	}
+	contacts := pickSaved(families)
 	if len(contacts) == 0 {
 		return nil
 	}
@@ -108,12 +115,88 @@ func dialSeed(ctx context.Context, network, addr string) (net.Conn, error) {
 	return nil, errors.Join(endpoint.ErrEndpoint, err)
 }
 
+const savedContacts = 200
+
+// pickSaved takes up to 200 contacts in all, the families in turn
+// (bootstrap.md §1; review K11: not 200 per family).
+func pickSaved(families [2][]kad.Contact) []kad.Contact {
+	var contacts []kad.Contact
+	for i := 0; len(contacts) < savedContacts && i < max(len(families[0]), len(families[1])); i++ {
+		for _, f := range families {
+			if i < len(f) && len(contacts) < savedContacts {
+				contacts = append(contacts, f[i])
+			}
+		}
+	}
+	return contacts
+}
+
 func (n *Node) fetch(ctx context.Context, s SeedSource) ([]kad.Contact, error) {
+	return n.fetchVia(ctx, s, nil)
+}
+
+// defaultPort completes a proxy host as the transport dials it.
+func defaultPort(u *url.URL) string {
+	if u.Port() != "" {
+		return u.Host
+	}
+	port := map[string]string{"http": "80", "https": "443", "socks5": "1080", "socks5h": "1080"}[u.Scheme]
+	return net.JoinHostPort(u.Hostname(), port)
+}
+
+// checkTarget applies the target check of http-source.md §5 to a host the
+// proxy resolves: an address literal must be global unicast and a localhost
+// name is refused. Names are not resolved here, which would show the source
+// host to the local resolver the user chose the proxy to avoid.
+func checkTarget(host string) error {
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if !endpoint.Allowed(netip.AddrPortFrom(ip.Unmap(), 443), false) {
+			return endpoint.ErrEndpoint
+		}
+		return nil
+	}
+	if host = strings.TrimSuffix(strings.ToLower(host), "."); host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return endpoint.ErrEndpoint
+	}
+	return nil
+}
+
+// fetchVia fetches one node list, through the user's proxy when one applies
+// (review K11). Without a proxy every dialled address is checked; with one,
+// the proxy is dialled as configured and the target host of the URL and of
+// every redirect is checked as far as possible without resolving it.
+func (n *Node) fetchVia(ctx context.Context, s SeedSource, proxy func(*http.Request) (*url.URL, error)) ([]kad.Contact, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", s.URL, nil)
 	if err != nil || req.URL.Scheme != "https" || req.URL.User != nil || req.URL.Hostname() == "" || len(s.Key) != 32 {
 		return nil, kad.ErrNodeFile
 	}
-	tr := &http.Transport{DialContext: dialSeed, DisableCompression: true, DisableKeepAlives: true, MaxResponseHeaderBytes: 32768}
+	if proxy == nil {
+		proxy = http.ProxyFromEnvironment
+	}
+	var mu sync.Mutex
+	proxies := make(map[string]bool)
+	proxied := func(r *http.Request) (*url.URL, error) {
+		u, err := proxy(r)
+		if u != nil && err == nil {
+			if err = checkTarget(r.URL.Hostname()); err != nil {
+				return nil, err
+			}
+			mu.Lock()
+			proxies[defaultPort(u)] = true
+			mu.Unlock()
+		}
+		return u, err
+	}
+	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		mu.Lock()
+		viaProxy := proxies[addr]
+		mu.Unlock()
+		if viaProxy {
+			return (&net.Dialer{Timeout: 15 * time.Second}).DialContext(ctx, network, addr)
+		}
+		return dialSeed(ctx, network, addr)
+	}
+	tr := &http.Transport{Proxy: proxied, DialContext: dial, DisableCompression: true, DisableKeepAlives: true, MaxResponseHeaderBytes: 32768}
 	client := http.Client{Transport: tr, Timeout: 30 * time.Second, CheckRedirect: func(r *http.Request, via []*http.Request) error {
 		if len(via) > 3 || r.URL.Scheme != "https" || r.URL.User != nil {
 			return kad.ErrNodeFile
@@ -157,9 +240,8 @@ func (n *Node) Maintain(ctx context.Context, d Discovery) {
 			}
 		}()
 	}
-	var nextFetch, nextJoin, nextSave, nextIndex time.Time
-	var fetched [][]kad.Contact
-	delay := 5 * time.Minute
+	var nextSave, nextIndex time.Time
+	join := joinState{delay: 5 * time.Minute}
 	retry := make(map[kad.Contact]time.Time)
 	var probes [2]probeSchedule
 	tick := time.NewTicker(15 * time.Second)
@@ -180,34 +262,12 @@ func (n *Node) Maintain(ctx context.Context, d Discovery) {
 				return s, nil, err
 			})
 		}
-		if count == 0 && !now.Before(nextJoin) {
-			lists := append([][]kad.Contact{cached, d.Seeds}, fetched...)
-			_, err := n.Bootstrap(ctx, lists...)
-			if err != nil && len(d.Sources) > 0 && !now.Before(nextFetch) {
-				nextFetch = now.Add(6 * time.Hour)
-				var fresh [][]kad.Contact
-				for _, i := range rand.Perm(len(d.Sources)) {
-					contacts, e := n.fetch(ctx, d.Sources[i])
-					warn(e)
-					if len(contacts) > 0 {
-						fresh = append(fresh, contacts)
-					}
-					if len(fresh) == 2 || ctx.Err() != nil {
-						break
-					}
-				}
-				if len(fresh) > 0 {
-					fetched = fresh
-					_, err = n.Bootstrap(ctx, fresh...)
-				}
-			}
-			warn(err)
-			nextJoin = time.Now().Add(delay)
-			delay = min(6*time.Hour, max(15*time.Minute, delay*2))
+		if count == 0 && !now.Before(join.next) {
+			n.firstContact(ctx, d, &join, cached, warn)
 		} else if count > 0 {
-			nextJoin = now.Add(5 * time.Minute)
+			join.next = now.Add(5 * time.Minute)
 			if count >= 10 {
-				delay = 5 * time.Minute
+				join.delay = 5 * time.Minute
 			}
 			if d.Cache != "" && !now.Before(nextSave) {
 				warn(n.saveCache(d.Cache))

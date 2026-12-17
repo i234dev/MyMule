@@ -71,14 +71,25 @@ func bucketIndex(a, b ID) int {
 // DecodeContacts decodes a compact homogeneous contact list, applying its
 // wire size limit and dropping endpoints unavailable to this network.
 func DecodeContacts(data []byte, ipv6, named bool) ([]Contact, error) {
+	contacts, over, err := decodeAnswerContacts(data, ipv6, named)
+	if err == nil && over {
+		err = fmt.Errorf("ed3k kad: invalid contact list size %d", len(data))
+	}
+	return contacts, err
+}
+
+// decodeAnswerContacts keeps the first 16 entries of a KadAnswer family and
+// reports whether more followed (§10.3: extras dropped, one failed attempt).
+func decodeAnswerContacts(data []byte, ipv6, named bool) (contacts []Contact, over bool, err error) {
 	stride := 22
 	if ipv6 {
 		stride = 34
 	}
-	if len(data)%stride != 0 || len(data)/stride > 16 {
-		return nil, fmt.Errorf("ed3k kad: invalid contact list size %d", len(data))
+	if len(data)%stride != 0 {
+		return nil, false, fmt.Errorf("ed3k kad: invalid contact list size %d", len(data))
 	}
-	var contacts []Contact
+	over = len(data)/stride > 16
+	data = data[:min(len(data), 16*stride)]
 	for len(data) > 0 {
 		ep, err := endpoint.Parse(data[16:stride])
 		if err == nil && endpoint.Allowed(ep, named) {
@@ -86,7 +97,7 @@ func DecodeContacts(data []byte, ipv6, named bool) ([]Contact, error) {
 		}
 		data = data[stride:]
 	}
-	return contacts, nil
+	return contacts, over, nil
 }
 
 func appendContact(dst []byte, c Contact) []byte {

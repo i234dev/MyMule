@@ -177,7 +177,14 @@ func (n *Node) query(ctx context.Context, r *wire.KadRequest, c Contact, connect
 	attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	session, release, err := connect(attempt, c)
-	defer func() { n.Table(c.Endpoint.Addr().Is6()).outcome(ctx, c, result, err) }()
+	penalty := false
+	defer func() {
+		ok := result
+		if penalty {
+			ok = nil
+		}
+		n.Table(c.Endpoint.Addr().Is6()).outcome(ctx, c, ok, err)
+	}()
 	if release != nil {
 		defer release()
 	}
@@ -212,10 +219,11 @@ func (n *Node) query(ctx context.Context, r *wire.KadRequest, c Contact, connect
 	from := RoutingID(c.ID, observed.Addr(), n.config.Named)
 	var contacts []Contact
 	for i, raw := range [][]byte{reply.Nodes4, reply.Nodes6} {
-		candidates, err := DecodeContacts(raw, i == 1, n.config.Named)
+		candidates, over, err := decodeAnswerContacts(raw, i == 1, n.config.Named)
 		if err != nil {
 			return nil, false, nil
 		}
+		penalty = penalty || over
 		if r.Want&(1<<i) == 0 {
 			continue
 		}
@@ -243,9 +251,11 @@ func (n *Node) query(ctx context.Context, r *wire.KadRequest, c Contact, connect
 }
 
 func (n *Node) checkResults(request *wire.KadRequest, reply *wire.KadAnswer, raw signedEncodings) error {
-	if len(reply.Notes) > 100 || len(reply.Files) > 100 || len(reply.Sources) > 100 || len(reply.FileNames) > len(reply.Sources) {
+	if len(reply.Notes) > 100 || len(reply.Files) > 100 || len(reply.Sources) > 100 {
 		return errors.New("ed3k kad: invalid result count")
 	}
+	// Names past the last source are ignored (§10.3), not a fault.
+	reply.FileNames = reply.FileNames[:min(len(reply.FileNames), len(reply.Sources))]
 	if request.Search == nil {
 		return nil
 	}

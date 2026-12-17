@@ -79,6 +79,7 @@ func newTransport(pc net.PacketConn, key *identity.NodeKey, cfg Config, plain bo
 		t.udp.Legacy = cfg.LegacyUDP
 		pc = t.udp
 		t.budget = newConnectionBudget(key.NodeID(), cfg.NetworkName != "")
+		t.udp.RefuseNewFlow = t.budget.refusesNewFlow
 	}
 	t.qt = &quic.Transport{Conn: pc, ConnContext: t.connContext}
 	if cfg.RequireRetry {
@@ -125,16 +126,10 @@ type attempt struct {
 
 type attemptKey struct{}
 
+// connContext never refuses: a banned address is dropped silently by the
+// UDP binding before QUIC sees its Initial (§4.6, review T1), where quic-go
+// would answer a refusal here with CONNECTION_REFUSED.
 func (t *Transport) connContext(ctx context.Context, info *quic.ClientInfo) (context.Context, error) {
-	if b := t.budget; b != nil {
-		host, _ := addressGroups(portIP(info.RemoteAddr))
-		b.mu.Lock()
-		blocked := b.now().Before(b.blocked[host])
-		b.mu.Unlock()
-		if blocked {
-			return nil, ErrPeerDenied
-		}
-	}
 	a := &attempt{}
 	ctx = context.WithValue(ctx, attemptKey{}, a)
 	if f := t.cfg.OnRejected; f != nil {
@@ -321,6 +316,12 @@ func (t *Transport) dialTLS(ctx context.Context, addr *net.UDPAddr, expected [id
 	if err != nil {
 		if release != nil {
 			release()
+		}
+		var ae *quic.ApplicationError
+		if t.budget != nil && errors.As(err, &ae) && ae.Remote && ae.ErrorCode == CodeBusy {
+			t.budget.mu.Lock()
+			t.budget.noteBusy(expected, t.budget.now())
+			t.budget.mu.Unlock()
 		}
 		return nil, fmt.Errorf("ed3k transport: dial %v: %w", addr, err)
 	}

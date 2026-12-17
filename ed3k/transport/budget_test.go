@@ -17,11 +17,7 @@ import (
 // admit exercises the budget at its two admission boundaries without
 // creating a real connection for each timestamp.
 func admit(b *connectionBudget, id [identity.NodeIDSize]byte, addr netip.Addr, at time.Time) (CloseCode, bool) {
-	code, ban := b.charge(id, addr, at)
-	if code == CodeClosed {
-		b.recordAdmission(addr, at)
-	}
-	return code, ban
+	return b.charge(id, addr, at)
 }
 
 func TestConnectionRateWindows(t *testing.T) {
@@ -224,7 +220,9 @@ func TestNamedNetworkIsolation(t *testing.T) {
 	roundTrip(t, c, s)
 }
 
-func TestBusyHostPreservesNodeBudgetAndExpiry(t *testing.T) {
+// Review T3 (spec 4e1f73e §4.6): every completed handshake counts in both
+// rows, also one then closed with BUSY or DENIED.
+func TestRefusedHandshakesCountInBothRows(t *testing.T) {
 	b := newConnectionBudget([identity.NodeIDSize]byte{}, false)
 	at := time.Unix(100, 0)
 	addr := netip.MustParseAddr("192.0.2.1")
@@ -234,16 +232,28 @@ func TestBusyHostPreservesNodeBudgetAndExpiry(t *testing.T) {
 			t.Fatal(code)
 		}
 	}
-	for i := range 10 {
+	for i := range nodeRate {
 		if code, _ := admit(b, node, addr, at.Add(time.Duration(i+1)*time.Second)); code != CodeBusy {
 			t.Fatal(code)
 		}
 	}
-	if len(b.nodes[node]) != 0 || len(b.bans) != 0 {
-		t.Fatal("refusal changed the node's budget")
+	if code, ban := admit(b, node, addr, at.Add(11*time.Second)); code != CodeDenied || !ban {
+		t.Fatalf("eleventh handshake against a full host: close=%d, ban=%v", code, ban)
 	}
-	if code, _ := admit(b, node, addr, at.Add(time.Minute)); code != CodeClosed {
-		t.Fatal("refused attempts extended the host window")
+	if code, _ := admit(b, [identity.NodeIDSize]byte{0xfe}, addr, at.Add(time.Minute)); code != CodeClosed {
+		t.Fatal("refused attempts extended the full host window")
+	}
+
+	// A banned node's handshake uses up its host's budget.
+	other := netip.MustParseAddr("192.0.2.2")
+	for i := range hostRate - 1 {
+		admit(b, node, other, at.Add(time.Duration(i)*time.Millisecond+time.Minute))
+	}
+	if code, _ := admit(b, [identity.NodeIDSize]byte{0xfd}, other, at.Add(time.Minute+time.Second)); code != CodeClosed {
+		t.Fatalf("last place: %d", code)
+	}
+	if code, _ := admit(b, [identity.NodeIDSize]byte{0xfc}, other, at.Add(time.Minute+time.Second)); code != CodeBusy {
+		t.Fatalf("host after banned handshakes: %d", code)
 	}
 }
 
@@ -303,7 +313,7 @@ func simultaneousOverlap(t *testing.T) (lower, higher *node, winner, loserRemote
 	}
 	lower.tr.budget.mu.Lock()
 	lower.tr.budget.wait = time.Second
-	lower.tr.budget.drainFor = 250 * time.Millisecond
+	lower.tr.budget.drainFor = 1250 * time.Millisecond
 	lower.tr.budget.mu.Unlock()
 	winner, _ = dialAccept(t, lower.tr, higher)
 	other := transportWithKey(t, higher.key, Config{})

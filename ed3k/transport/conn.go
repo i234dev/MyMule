@@ -54,6 +54,19 @@ func (c *Conn) PeerNodeID() [identity.NodeIDSize]byte { return c.id }
 // (§4.3), where private addresses are acceptable (§8.2 (8)).
 func (c *Conn) NamedNetwork() bool { return c.named }
 
+// Superseded is closed once this connection lost to a duplicate in its
+// family (§4.6). The node that opened a file stream or another exchange
+// meant to stay open on it opens it anew on the kept connection at once;
+// this one closes with CLOSED once no exchange is open, 5 s after it lost
+// at the earliest and 60 s at the latest. It stays usable if the kept
+// connection closes first. A connection outside the budget never loses.
+func (c *Conn) Superseded() <-chan struct{} {
+	if c.link == nil {
+		return nil
+	}
+	return c.link.lost
+}
+
 // HandshakeTime returns when the authenticated QUIC handshake completed.
 func (c *Conn) HandshakeTime() time.Time { return c.handshakeAt }
 

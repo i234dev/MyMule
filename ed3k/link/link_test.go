@@ -36,3 +36,53 @@ func TestNodeLinkAddressPolicy(t *testing.T) {
 		t.Fatal("duplicate family accepted")
 	}
 }
+
+func fileLink(t *testing.T, content string) string {
+	t.Helper()
+	root := blake3.Sum256([]byte(content))
+	return "ed3k:file?b3=" + strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(root[:]))
+}
+
+// Review F6: empty components and parameters without "=" are ignored.
+func TestFileLinkIgnoresEmptyComponents(t *testing.T) {
+	base := fileLink(t, "x")
+	for _, good := range []string{base + "&sz=1&", base + "&&sz=1", base + "&sz=1&dn", base + "&b3&sz=1&ed2k"} {
+		if _, err := ParseFile(good); err != nil {
+			t.Fatalf("%q: %v", good, err)
+		}
+	}
+	if _, err := ParseFile(base + "&sz&"); err == nil {
+		t.Fatal("link without a usable sz accepted")
+	}
+	if _, err := ParseFile("ed3k:file?sz=1&b3"); err == nil {
+		t.Fatal("link without a usable b3 accepted")
+	}
+}
+
+// Review F7, F9: wh and hl land in their own fields, and a size of 0 needs
+// no particular root.
+func TestFileLinkListsAndZeroSize(t *testing.T) {
+	file, err := ParseFile(fileLink(t, "not empty") + "&sz=0&ws=w1&wh=t1&hl=h1&hl=h2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if file.Size != 0 || len(file.WebSeeds) != 1 || file.HashTrees[0] != "t1" || len(file.Hosters) != 2 || file.Hosters[0] != "h1" {
+		t.Fatalf("parsed %+v", file)
+	}
+}
+
+// Spec 4e1f73e §13.2: no zone ID and no leading zero in a port or octet.
+func TestNodeLinkEndpointForm(t *testing.T) {
+	const prefix = "ed3k:node?id=cf617f4479e97358c9d31741900a90ae&ep="
+	for _, good := range []string{"10.0.0.1:42", "[fd00::1]:42", "%5Bfd00::1%5D%3A42", "10.0.0.0:1"} {
+		if _, err := ParseNode(prefix+good, true); err != nil {
+			t.Fatalf("%q: %v", good, err)
+		}
+	}
+	for _, bad := range []string{"10.0.0.1:042", "10.0.0.01:42", "[fe80::1%25eth0]:42", "[fd00::1%25eth0]:42",
+		"[10.0.0.1]:42", "fd00::1:42", "10.0.0.1:0", "10.0.0.1:65536", "10.0.0.1:+42", "10.0.0.1:", "[::ffff:10.0.0.1]:42"} {
+		if _, err := ParseNode(prefix+bad, true); err == nil {
+			t.Fatalf("invalid endpoint %q accepted", bad)
+		}
+	}
+}

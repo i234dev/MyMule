@@ -1,6 +1,7 @@
 package transfer
 
 import (
+	"context"
 	"errors"
 	"net/netip"
 	"os"
@@ -31,8 +32,17 @@ type penalty struct {
 // the lock and only after the BadBlock write has been attempted.
 type Downloader struct {
 	// Source supplies verified reservations for callback requests. Set before use.
-	Source  func() *wire.Peer
-	waiting map[uploadID]chan offer
+	Source func() *wire.Peer
+	// Redial, when set, lets a job's source come back by itself after the
+	// recheck its uploader told (§12.5): it returns a new authenticated
+	// session to the peer of old, whose connection has closed. Without it a
+	// queued source ends with *Queued and the caller comes back.
+	Redial func(ctx context.Context, old *protocol.Session) (*protocol.Session, error)
+	// waiting holds the live worker of each (uploader, file) of a job;
+	// places the queue places held at uploaders, until they lapse there.
+	waiting map[uploadID]*waiter
+	places  map[uploadID]time.Time
+	jobs    map[filehash.Digest]int
 	mu      sync.Mutex
 	records []penalty
 	file    checkpoint.File
@@ -133,13 +143,20 @@ func (d *Downloader) fault(s *protocol.Session, root filehash.Digest, provenBad 
 	return err
 }
 
-// WaitingFor reports a disconnected queue entry for a derived user hash.
-// This never starts a dial, changes the eD2K identity or authenticates a peer.
+// WaitingFor reports a queue place or slot held at an uploader, connected or
+// not, for a derived user hash (§14.4). This never starts a dial, changes the
+// eD2K identity or authenticates a peer.
 func (d *Downloader) WaitingFor(user [16]byte) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for id := range d.waiting {
 		if identity.ED2KUserHash(id.peer) == user {
+			return true
+		}
+	}
+	now := time.Now()
+	for id, until := range d.places {
+		if now.Before(until) && identity.ED2KUserHash(id.peer) == user {
 			return true
 		}
 	}

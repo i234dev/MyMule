@@ -19,8 +19,77 @@ type offer struct {
 	done    chan struct{}
 }
 
-// Offer accepts only a matching outstanding request from this authenticated
-// uploader. The original download worker remains the sole writer to storage.
+// waiter is the worker of one (uploader, file) of a job. ch is read only
+// while the worker waits for a SlotOffer.
+type waiter struct {
+	ch chan offer
+}
+
+const maxPlaces = 4096
+
+// register makes the caller the worker of id, or returns nil if another
+// worker already is.
+func (d *Downloader) register(id uploadID) *waiter {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.waiting == nil {
+		d.waiting = make(map[uploadID]*waiter)
+	}
+	if d.waiting[id] != nil {
+		return nil
+	}
+	w := &waiter{ch: make(chan offer)}
+	d.waiting[id] = w
+	return w
+}
+
+func (d *Downloader) unregister(id uploadID, w *waiter) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.waiting[id] == w {
+		delete(d.waiting, id)
+	}
+}
+
+// remember records a queue place. The uploader keeps it until 30 min after
+// the come-back time it told, or 30 min after the connection of a place
+// told to stay connected ends (§12.5).
+func (d *Downloader) remember(id uploadID, recheck time.Duration) {
+	if d == nil {
+		return
+	}
+	now := time.Now()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.places == nil {
+		d.places = make(map[uploadID]time.Time)
+	}
+	for k, until := range d.places {
+		if !now.Before(until) {
+			delete(d.places, k)
+		}
+	}
+	if _, ok := d.places[id]; !ok && len(d.places) >= maxPlaces {
+		return
+	}
+	d.places[id] = now.Add(recheck + 30*time.Minute)
+}
+
+// forget drops a place after FileRequest{done} released it.
+func (d *Downloader) forget(id uploadID) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	delete(d.places, id)
+}
+
+// Offer answers a SlotOffer (§12.5). The worker waiting for it takes the
+// exchange over as its file stream. A worker busy with its own file stream
+// to this uploader keeps that one: the offer closes unanswered, as it does
+// for a place whose job is still running without a worker. A place no
+// longer wanted gets NOT_FOUND, and an offer for no place DENIED.
 func (d *Downloader) Offer(ctx context.Context, s *protocol.Session, stream *transport.Stream, frame protocol.Frame) error {
 	req := new(wire.SlotOffer)
 	if frame.Decode(req) != nil || len(req.Root) != 32 {
@@ -28,55 +97,64 @@ func (d *Downloader) Offer(ctx context.Context, s *protocol.Session, stream *tra
 	}
 	id := uploadID{s.PeerNodeID(), filehash.Digest(req.Root)}
 	d.mu.Lock()
-	ch := d.waiting[id]
+	w := d.waiting[id]
+	until, placed := d.places[id]
+	wanted := d.jobs[id.root] > 0
+	if w == nil && placed && !wanted {
+		delete(d.places, id)
+	}
 	d.mu.Unlock()
-	if ch == nil {
+	switch {
+	case w != nil:
+	case placed && time.Now().Before(until) && wanted:
+		return stream.Close()
+	case placed && time.Now().Before(until):
+		return finishError(stream, wire.Error_NOT_FOUND)
+	default:
 		return finishError(stream, wire.Error_DENIED)
 	}
 	o := offer{s, stream, make(chan struct{})}
 	select {
-	case ch <- o:
+	case w.ch <- o:
 		<-o.done
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-time.After(5 * time.Second):
-		return finishError(stream, wire.Error_NOT_FOUND)
+		return stream.Close()
 	}
 }
 
-func (d *Downloader) await(ctx context.Context, id uploadID, q *Queued, size uint64, job *assembly) error {
-	ch := make(chan offer)
-	d.mu.Lock()
-	if d.waiting == nil {
-		d.waiting = make(map[uploadID]chan offer)
-	}
-	if d.waiting[id] != nil {
-		d.mu.Unlock()
-		return q
-	}
-	d.waiting[id] = ch
-	d.mu.Unlock()
-	defer func() { d.mu.Lock(); delete(d.waiting, id); d.mu.Unlock() }()
+// await waits for a SlotOffer until the told recheck runs out, then returns
+// a Queued without an offer: time to come back.
+func (d *Downloader) await(ctx context.Context, w *waiter, q *Queued) (*offer, error) {
+	timer := time.NewTimer(q.Recheck)
+	defer timer.Stop()
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
-	case <-time.After(q.Recheck):
-		return &Queued{Rank: q.Rank}
-	case o := <-ch:
-		defer close(o.done)
-		if !d.allowed(id, time.Now()) {
-			_ = finishError(o.stream, wire.Error_DENIED)
-			return transport.ErrPeerDenied
-		}
-		_ = o.stream.SetWriteDeadline(time.Now().Add(25 * time.Second))
-		if err := protocol.WriteFrame(o.stream, &wire.FileRequest{Root: id.root[:]}, false); err != nil {
-			o.stream.CancelWrite(0)
-			o.stream.CancelRead(0)
-			return err
-		}
-		return d.receive(ctx, o.session, o.stream, id.root, size, nil, job)
+		return nil, ctx.Err()
+	case <-timer.C:
+		return nil, &Queued{Rank: q.Rank, Recheck: q.Recheck}
+	case o := <-w.ch:
+		return &o, nil
 	}
+}
+
+// takeOffer answers the offer with a first FileRequest; the exchange then
+// continues as the file stream.
+func (d *Downloader) takeOffer(ctx context.Context, id uploadID, o *offer, size uint64, job *assembly) error {
+	defer close(o.done)
+	if !d.allowed(id, time.Now()) {
+		_ = finishError(o.stream, wire.Error_DENIED)
+		return transport.ErrPeerDenied
+	}
+	_ = o.stream.SetWriteDeadline(time.Now().Add(25 * time.Second))
+	if err := protocol.WriteFrame(o.stream, &wire.FileRequest{Root: id.root[:], Brief: true}, false); err != nil {
+		o.stream.CancelWrite(0)
+		o.stream.CancelRead(0)
+		return err
+	}
+	return d.receive(ctx, o.session, o.stream, id.root, size, nil, job)
 }
 
 type Callback func(context.Context, nodeID, netip.AddrPort, []byte, []byte) (*protocol.Session, error)

@@ -70,6 +70,21 @@ func (d *Downloader) Assemble(ctx context.Context, sessions []*protocol.Session,
 		return filehash.ErrRange
 	}
 	a := &assembly{dst: dst, legacy: legacy, state: make([]byte, 1+(size-1)/filehash.BlockSize)}
+	if d != nil {
+		d.mu.Lock()
+		if d.jobs == nil {
+			d.jobs = make(map[filehash.Digest]int)
+		}
+		d.jobs[root]++
+		d.mu.Unlock()
+		defer func() {
+			d.mu.Lock()
+			if d.jobs[root]--; d.jobs[root] <= 0 {
+				delete(d.jobs, root)
+			}
+			d.mu.Unlock()
+		}()
+	}
 	var failures []error
 	ready := make(map[*protocol.Session]bool)
 	for _, s := range sessions {

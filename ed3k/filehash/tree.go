@@ -17,6 +17,9 @@ const (
 	BlockSize    = 256 << 10
 	PieceSize    = 4 << 20
 	MaxHashCount = 32000
+	// MaxQueuedHashCount bounds a HashRequest while the downloader is
+	// queued (rank above 0); a larger one is answered BUSY (§12.4).
+	MaxQueuedHashCount = 1024
 )
 
 type Digest = [32]byte
@@ -220,6 +223,12 @@ func VerifyProof(root Digest, size, first uint64, count uint32, answer *wire.Has
 		return nil, ErrProof
 	}
 	return &VerifiedRange{first: first, size: size, values: leaf}, nil
+}
+
+// Covers reports whether r holds the value of block index. A nil range
+// covers nothing.
+func (r *VerifiedRange) Covers(index uint64) bool {
+	return r != nil && index >= r.first && index-r.first < uint64(len(r.values))
 }
 
 // VerifyBlock verifies a complete block at its file position.

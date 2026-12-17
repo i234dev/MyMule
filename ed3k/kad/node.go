@@ -32,6 +32,7 @@ type Node struct {
 	v4, v6  *Table
 	records recordStore
 	router  atomic.Pointer[func(ipv6 bool) bool]
+	indexes indexClient
 }
 
 // SetRouter supplies whether this node is a ROUTER that is open in a family

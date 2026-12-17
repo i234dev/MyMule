@@ -310,17 +310,33 @@ func (n *Node) checkResults(request *wire.KadRequest, reply *wire.KadAnswer, raw
 }
 
 // QueryIndex queries one explicitly configured index. Its results are
-// validated like a Kad reply and never confer routing eligibility.
+// validated like a Kad reply and never confer routing eligibility. Dials obey
+// the §11 redial back-off: a failed dial, or a connection that lasted less
+// than 60 s, delays the next dial 30 s, doubling to 10 min (review K3).
 func (n *Node) QueryIndex(ctx context.Context, r *wire.KadRequest, c Contact, connect Connect) (*wire.KadAnswer, error) {
 	if r == nil || connect == nil || validateRequest(r) != nil {
 		return nil, protocol.ErrMalformed
 	}
+	x := &n.indexes
+	x.mu.Lock()
+	if !x.usable(c.ID, time.Now()) {
+		x.mu.Unlock()
+		return nil, ErrIndexBackoff
+	}
+	x.mu.Unlock()
 	var failure error
 	answer, _, _ := n.query(ctx, r, c, func(ctx context.Context, c Contact) (*protocol.Session, func(), error) {
 		session, release, err := connect(ctx, c)
 		if err == nil && (session == nil || session.PeerHello().Caps&4 == 0) {
 			err = protocol.ErrUnsupported
 		}
+		x.mu.Lock()
+		if err == nil {
+			x.watch(c.ID, session, time.Now())
+		} else if ctx.Err() == nil || !errors.Is(err, context.Canceled) {
+			x.failed(c.ID, time.Now())
+		}
+		x.mu.Unlock()
 		failure = err
 		return session, release, err
 	})
@@ -331,4 +347,12 @@ func (n *Node) QueryIndex(ctx context.Context, r *wire.KadRequest, c Contact, co
 		return nil, errors.New("ed3k: index did not answer")
 	}
 	return answer, nil
+}
+
+// IndexRetryAfter records an index node's retry_after (§5.6): no request to
+// it before then; a longer wait than the redial back-off wins.
+func (n *Node) IndexRetryAfter(id ID, until time.Time) {
+	n.indexes.mu.Lock()
+	defer n.indexes.mu.Unlock()
+	n.indexes.retryAfter(id, until)
 }

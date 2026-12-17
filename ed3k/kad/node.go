@@ -141,43 +141,94 @@ func (n *Node) answer(session *protocol.Session, r *wire.KadRequest, encoded sig
 	defer n.records.status(recordTarget{target, r.Kind}, answer, now)
 	switch {
 	case r.Store != nil:
-		switch r.Kind {
-		case wire.Kind_SOURCE:
-			if r.Store.Source == nil {
-				return nil, protocol.ErrMalformed
-			}
-			answer.Results = n.storeSource(session, r, now)
-		case wire.Kind_KEYWORD, wire.Kind_NOTE:
-			records, original := r.Store.Files, encoded.files
-			if r.Kind == wire.Kind_NOTE {
-				if r.Store.Note == nil {
-					return nil, protocol.ErrMalformed
-				}
-				records, original = []*wire.Signed{r.Store.Note}, [][]byte{encoded.note}
-			}
-			if len(records) == 0 {
-				return nil, protocol.ErrMalformed
-			}
-			pub := session.PeerKey()
-			if len(r.Store.Signer) != 0 {
-				pub = r.Store.Signer
-			}
-			peer, _ := endpoint.UDP(session.RemoteAddr())
-			for i, signed := range records {
-				result := wire.StoreResult_REJECTED
-				if i < 256 && i < len(original) && (r.Kind != wire.Kind_KEYWORD || r.Level <= 15) && CheckSignedWire(original[i]) == nil {
-					record, clean, err := VerifyRecord(pub, r.Kind, target, uint8(r.Level), signed, now, true)
-					if err == nil {
-						result = n.records.putSigned(recordTarget{target, r.Kind}, [32]byte(pub), peer.Addr(), clean, record, uint8(r.Level), len(r.Store.Signer) != 0, now)
-					}
-				}
-				answer.Results = append(answer.Results, result)
-			}
+		results, err := n.storeRecords(session, r, encoded, now)
+		if err != nil {
+			return nil, err
 		}
+		answer.Results = results
 	case r.Search != nil:
 		n.records.search(recordTarget{target, r.Kind}, r.Search, answer, now)
 	}
 	return answer, nil
+}
+
+// storeRecords answers every record of a Store in field order, then every
+// target of also (§10.3): records not of the request's kind are REJECTED
+// rather than left out, so later entries do not shift and read as STORED.
+func (n *Node) storeRecords(session *protocol.Session, r *wire.KadRequest, encoded signedEncodings, now time.Time) ([]wire.StoreResult, error) {
+	s, target := r.Store, ID(r.Target)
+	switch {
+	case r.Kind == wire.Kind_SOURCE && s.Source == nil,
+		r.Kind == wire.Kind_KEYWORD && len(s.Files) == 0,
+		r.Kind == wire.Kind_NOTE && s.Note == nil:
+		return nil, protocol.ErrMalformed
+	}
+	var results []wire.StoreResult
+	held := 0
+	answer := func(result func() wire.StoreResult) {
+		if held >= 256 {
+			results = append(results, wire.StoreResult_REJECTED)
+		} else {
+			results = append(results, result())
+		}
+		held++
+	}
+	rejected := func() wire.StoreResult { return wire.StoreResult_REJECTED }
+	var sourceResults []wire.StoreResult
+	if s.Source != nil {
+		answer(func() wire.StoreResult {
+			if r.Kind != wire.Kind_SOURCE {
+				return wire.StoreResult_REJECTED
+			}
+			sourceResults = n.storeSource(session, r, now)
+			return sourceResults[0]
+		})
+	}
+	pub := session.PeerKey()
+	if len(s.Signer) != 0 {
+		pub = s.Signer
+	}
+	peer, _ := endpoint.UDP(session.RemoteAddr())
+	signed := func(record *wire.Signed, original []byte) wire.StoreResult {
+		if original == nil || r.Kind == wire.Kind_KEYWORD && r.Level > 15 || CheckSignedWire(original) != nil {
+			return wire.StoreResult_REJECTED
+		}
+		body, clean, err := VerifyRecord(pub, r.Kind, target, uint8(r.Level), record, now, true)
+		if err != nil {
+			return wire.StoreResult_REJECTED
+		}
+		return n.records.putSigned(recordTarget{target, r.Kind}, [32]byte(pub), peer.Addr(), clean, body, uint8(r.Level), len(s.Signer) != 0, now)
+	}
+	for i, record := range s.Files {
+		answer(func() wire.StoreResult {
+			if r.Kind != wire.Kind_KEYWORD || i >= len(encoded.files) {
+				return wire.StoreResult_REJECTED
+			}
+			return signed(record, encoded.files[i])
+		})
+	}
+	if s.Note != nil {
+		answer(func() wire.StoreResult {
+			if r.Kind != wire.Kind_NOTE {
+				return wire.StoreResult_REJECTED
+			}
+			return signed(s.Note, encoded.note)
+		})
+	}
+	// Record fields of kinds this node does not store (§10.3 field list).
+	others := len(s.Members) + len(s.Aliases) + len(s.Names) + len(s.Mail)
+	for _, present := range []bool{s.Head != nil, len(s.Sealed) != 0, s.Anon != nil} {
+		if present {
+			others++
+		}
+	}
+	for range others {
+		answer(rejected)
+	}
+	if len(sourceResults) > 1 {
+		results = append(results, sourceResults[1:]...)
+	}
+	return results, nil
 }
 
 func (n *Node) answerContacts(table *Table, target, own ID) []byte {

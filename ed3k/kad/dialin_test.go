@@ -1,0 +1,188 @@
+package kad
+
+import (
+	"context"
+	"net"
+	"net/netip"
+	"slices"
+	"testing"
+	"time"
+
+	"google.golang.org/protobuf/proto"
+
+	"mymule/ed3k/identity"
+	wire "mymule/ed3k/proto"
+	"mymule/ed3k/protocol"
+	"mymule/ed3k/transport"
+)
+
+type peerSide struct {
+	tr       *transport.Transport
+	key      *identity.NodeKey
+	listener *protocol.Listener
+	contact  Contact
+}
+
+func newPeerSide(t *testing.T, hello *wire.Hello) peerSide {
+	t.Helper()
+	tr, key := testTransport(t)
+	ln, err := protocol.Listen(tr, hello)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	addr := ln.Addr().(*net.UDPAddr).AddrPort()
+	return peerSide{tr, key, ln, Contact{key.NodeID(), netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())}}
+}
+
+// dialIn makes from open a connection to to, with from's Hello, and returns
+// the session as to sees it.
+func dialIn(t *testing.T, from, to peerSide, hello *wire.Hello) *protocol.Session {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	for {
+		_, err := protocol.Dial(ctx, from.tr, net.UDPAddrFromAddrPort(to.contact.Endpoint), to.contact.ID, hello)
+		if err == nil {
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(20 * time.Millisecond) // a closed connection may still be draining
+	}
+	s, err := to.listener.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func dialOut(t *testing.T, from, to peerSide) *protocol.Session {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	s, err := protocol.Dial(ctx, from.tr, net.UDPAddrFromAddrPort(to.contact.Endpoint), to.contact.ID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go to.listener.Accept(ctx)
+	return s
+}
+
+func entryOf(table *Table, id ID) (tableEntry, bool) {
+	table.mu.Lock()
+	defer table.mu.Unlock()
+	if i := table.find(id); i >= 0 {
+		return table.entries[i], true
+	}
+	return tableEntry{}, false
+}
+
+// Review K2: a node first learned from a connection it opened keeps the
+// dialled-in mark when the outbound check inserts it; one first named by an
+// answer does not.
+func TestDialledInMark(t *testing.T) {
+	router := &wire.Hello{Caps: 1, Nat: 1}
+	self := newPeerSide(t, router)
+	table := NewTable(self.key.NodeID(), false, true)
+	now := time.Now()
+
+	in := newPeerSide(t, router)
+	inbound := dialIn(t, in, self, router)
+	table.ObserveInbound(inbound, now)
+	inbound.Close()
+	if !table.ObserveOutbound(dialOut(t, self, in), now) {
+		t.Fatal("verified contact not inserted")
+	}
+	if e, ok := entryOf(table, in.contact.ID); !ok || !e.dialedIn {
+		t.Fatal("dial-in contact not marked")
+	}
+
+	named := newPeerSide(t, router)
+	table.Learned([]Contact{named.contact}, now)
+	inbound = dialIn(t, named, self, router)
+	table.ObserveInbound(inbound, now)
+	inbound.Close()
+	table.ObserveOutbound(dialOut(t, self, named), now)
+	if e, ok := entryOf(table, named.contact.ID); !ok || e.dialedIn {
+		t.Fatal("contact learned from an answer marked dialled-in")
+	}
+}
+
+func TestDialledInShareOfBucket(t *testing.T) {
+	table := NewTable(ID{}, false, true)
+	for i := range bucketSize {
+		id := ID{0x80, byte(i)}
+		ep := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, byte(i + 1)}), 1)
+		ok := table.insert(tableEntry{contact: Contact{id, ep}, dialedIn: true})
+		if ok != (i < bucketSize/2) {
+			t.Fatalf("dialled-in %d inserted %v", i, ok)
+		}
+	}
+}
+
+// Review K9: a later inbound Hello without ROUTER removes the contact.
+func TestInboundHelloWithoutRouterRemoves(t *testing.T) {
+	router := &wire.Hello{Caps: 1, Nat: 1}
+	self := newPeerSide(t, router)
+	table := NewTable(self.key.NodeID(), false, true)
+	peer := newPeerSide(t, router)
+	out := dialOut(t, self, peer)
+	if !table.ObserveOutbound(out, time.Now()) {
+		t.Fatal("not inserted")
+	}
+	out.Close()
+	table.ObserveInbound(dialIn(t, peer, self, &wire.Hello{Caps: 1, Nat: 2}), time.Now())
+	if _, ok := entryOf(table, peer.contact.ID); ok {
+		t.Fatal("contact kept after Hello without nat = 1")
+	}
+}
+
+// Review K12 (Kad side of N1): a ROUTER open in the connection's family is
+// responsible while it knows fewer than K closer contacts; without ROUTER it
+// only returns contacts.
+func TestRouterResponsibility(t *testing.T) {
+	for _, router := range []bool{false, true} {
+		dialed, node := sessionPair(t, Config{Address4: netip.MustParseAddrPort("127.0.0.1:9")}, &wire.Hello{Caps: 1, Nat: 1}, 1)
+		node.SetRouter(func(bool) bool { return router })
+		target := ID{1}
+		answer := new(wire.KadAnswer)
+		store := &wire.Store{Source: &wire.Peer{}}
+		if err := dialed.Request(t.Context(), &wire.KadRequest{Target: target[:], Kind: wire.Kind_SOURCE, Store: store}, answer, true); err != nil {
+			t.Fatal(err)
+		}
+		if answer.Responsible != router || router && !slices.Equal(answer.Results, []wire.StoreResult{wire.StoreResult_STORED}) {
+			t.Fatalf("router %v: %v", router, answer)
+		}
+	}
+}
+
+// Spec 4e1f73e §10.2: the Hello of a check dial saying ROUTER and nat = 1
+// verifies the contact even when the KadRequest itself gets an Error.
+func TestCheckDialHelloVerifies(t *testing.T) {
+	for _, check := range []bool{false, true} {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		self := newPeerSide(t, &wire.Hello{Caps: 1, Nat: 1})
+		peer := newPeerSide(t, &wire.Hello{Caps: 1, Nat: 1})
+		go func() {
+			s, err := peer.listener.Accept(ctx)
+			if err == nil {
+				s.ServeOne(ctx, func(context.Context, protocol.Frame) (proto.Message, error) { return nil, protocol.ErrUnsupported })
+			}
+		}()
+		n := NewNode(Config{ID: self.key.NodeID(), Named: true})
+		table := n.Table(false)
+		table.insert(tableEntry{contact: peer.contact, failed: time.Now().Add(-time.Minute)})
+		connect := func(ctx context.Context, c Contact) (*protocol.Session, func(), error) {
+			s, err := protocol.Dial(ctx, self.tr, net.UDPAddrFromAddrPort(c.Endpoint), c.ID, nil)
+			return s, nil, err
+		}
+		n.ask(ctx, &wire.KadRequest{Target: make([]byte, 16), Want: 1}, peer.contact, connect, check)
+		e, _ := entryOf(table, peer.contact.ID)
+		if e.failed.IsZero() != check {
+			t.Fatalf("check %v: failed count %v", check, e.failed)
+		}
+	}
+}

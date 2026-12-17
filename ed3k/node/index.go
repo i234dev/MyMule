@@ -11,6 +11,14 @@ import (
 	"mymule/ed3k/protocol"
 )
 
+// kadRouter reports whether this node's Hello in a family says ROUTER and
+// nat = 1: only then is it responsible for Kad targets (§10.3). It follows
+// whatever hello() advertises, so the ROUTER bit is decided in one place.
+func (n *Node) kadRouter(ipv6 bool) bool {
+	hello := n.hello(ipv6)
+	return hello.Caps&1 != 0 && hello.Nat == 1
+}
+
 func (n *Node) index(ctx context.Context, c kad.Contact, r *wire.KadRequest) (*wire.KadAnswer, error) {
 	return n.routing.QueryIndex(ctx, r, c, func(ctx context.Context, c kad.Contact) (*protocol.Session, func(), error) {
 		s, err := n.Connect(ctx, c)

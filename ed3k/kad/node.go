@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"net/netip"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -30,6 +31,17 @@ type Node struct {
 	config  Config
 	v4, v6  *Table
 	records recordStore
+	router  atomic.Pointer[func(ipv6 bool) bool]
+}
+
+// SetRouter supplies whether this node is a ROUTER that is open in a family
+// (Hello says ROUTER and nat = 1). Such a node is responsible for a target
+// when it knows fewer than K closer contacts (§10.3).
+func (n *Node) SetRouter(router func(ipv6 bool) bool) { n.router.Store(&router) }
+
+func (n *Node) isRouter(ipv6 bool) bool {
+	f := n.router.Load()
+	return f != nil && *f != nil && (*f)(ipv6)
 }
 
 func NewNode(config Config) *Node {
@@ -58,6 +70,9 @@ func (n *Node) Table(ipv6 bool) *Table {
 
 // Handler binds Kad requests to their authenticated session.
 func (n *Node) Handler(session *protocol.Session) protocol.Handler {
+	if peer, err := endpoint.UDP(session.RemoteAddr()); err == nil && !session.Initiated() {
+		n.Table(peer.Addr().Is6()).ObserveInbound(session, time.Now())
+	}
 	return func(_ context.Context, frame protocol.Frame) (proto.Message, error) {
 		if frame.Type != protocol.TypeKadRequest {
 			return nil, protocol.ErrUnsupported
@@ -103,28 +118,36 @@ func validateRequest(r *wire.KadRequest) error {
 	return nil
 }
 
-func (n *Node) ownPosition(session *protocol.Session) (ID, bool) {
+// ownPosition is the routing ID this node judges "closer" by: that of its
+// adopted endpoint in the connection's family, else that of the endpoint the
+// requester observed (§10.3). adopted reports the first case.
+func (n *Node) ownPosition(session *protocol.Session) (own ID, adopted, ok bool) {
 	peer, err := endpoint.UDP(session.RemoteAddr())
 	if err != nil {
-		return ID{}, false
+		return ID{}, false, false
 	}
-	own := n.config.Address4
-	if peer.Addr().Is6() {
-		own = n.config.Address6
+	if self, adopted := n.Table(peer.Addr().Is6()).Own(); adopted {
+		return self, true, true
 	}
-	if !own.IsValid() {
-		own, _ = endpoint.Parse(session.PeerHello().Observed)
-		if !endpoint.Allowed(own, n.config.Named) || own.Addr().Is6() != peer.Addr().Is6() {
-			return ID{}, false
-		}
+	observed, _ := endpoint.Parse(session.PeerHello().Observed)
+	if !endpoint.Allowed(observed, n.config.Named) || observed.Addr().Is6() != peer.Addr().Is6() {
+		return ID{}, false, false
 	}
-	return RoutingID(n.config.ID, own.Addr(), n.config.Named), true
+	return RoutingID(n.config.ID, observed.Addr(), n.config.Named), false, true
+}
+
+func storedKind(r *wire.KadRequest) bool {
+	return r.Kind == wire.Kind_NONE || r.Kind == wire.Kind_SOURCE || r.Kind == wire.Kind_NOTE ||
+		(r.Kind == wire.Kind_KEYWORD && (r.Search == nil || r.Level <= 15))
 }
 
 func (n *Node) answer(session *protocol.Session, r *wire.KadRequest, encoded signedEncodings, now time.Time) (*wire.KadAnswer, error) {
 	target := ID(r.Target)
 	answer := new(wire.KadAnswer)
-	if own, ok := n.ownPosition(session); ok && !n.config.Index {
+	peer, _ := endpoint.UDP(session.RemoteAddr())
+	ipv6 := peer.Addr().Is6()
+	own, adopted, ok := n.ownPosition(session)
+	if ok && !n.config.Index {
 		if r.Want&1 != 0 {
 			answer.Nodes4 = n.answerContacts(n.v4, target, own)
 		}
@@ -132,9 +155,14 @@ func (n *Node) answer(session *protocol.Session, r *wire.KadRequest, encoded sig
 			answer.Nodes6 = n.answerContacts(n.v6, target, own)
 		}
 	}
-	answer.Responsible = n.config.Index &&
-		(r.Kind == wire.Kind_NONE || r.Kind == wire.Kind_SOURCE || r.Kind == wire.Kind_NOTE ||
-			(r.Kind == wire.Kind_KEYWORD && (r.Search == nil || r.Level <= 15)))
+	switch {
+	case !storedKind(r):
+	case n.config.Index:
+		answer.Responsible = true
+	case adopted && n.isRouter(ipv6):
+		// Only the connection's family counts (§10.3 Responsibility).
+		answer.Responsible = n.Table(ipv6).closerCount(target, own, bucketSize) < bucketSize
+	}
 	if !answer.Responsible || r.Kind == wire.Kind_NONE {
 		return answer, nil
 	}

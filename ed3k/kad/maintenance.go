@@ -11,6 +11,8 @@ import (
 	"mymule/ed3k/internal/endpoint"
 	wire "mymule/ed3k/proto"
 	"mymule/ed3k/protocol"
+	quic "mymule/ed3k/third_party/gen/quic"
+	"mymule/ed3k/transport"
 )
 
 func refreshAfter(now time.Time) time.Time { return now.Add(time.Hour + mathrand.N(time.Hour)) }
@@ -112,11 +114,21 @@ func (n *Node) Maintain(ctx context.Context, v6 bool, connect Connect) {
 		if ctx.Err() != nil {
 			return
 		}
-		n.query(ctx, &wire.KadRequest{Target: n.config.ID[:]}, c, connect)
+		want := uint32(1)
+		if v6 {
+			want = 2
+		}
+		n.ask(ctx, &wire.KadRequest{Target: n.config.ID[:], Want: want}, c, connect, true)
 	}
 	for _, target := range targets {
 		n.Lookup(ctx, &wire.KadRequest{Target: target[:]}, v6, nil, connect)
 	}
+}
+
+// busyClose reports a connection the peer refused or closed with BUSY.
+func busyClose(err error) bool {
+	var closed *quic.ApplicationError
+	return errors.As(err, &closed) && closed.Remote && transport.ReadCloseCode(closed.ErrorCode) == transport.CodeBusy
 }
 
 func (t *Table) outcome(ctx context.Context, c Contact, answer *wire.KadAnswer, err error) {

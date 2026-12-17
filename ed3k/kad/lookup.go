@@ -65,6 +65,7 @@ func (n *Node) Lookup(ctx context.Context, request *wire.KadRequest, ipv6 bool, 
 	for _, c := range table.Closest(target, 64) {
 		add(c)
 	}
+	table.Learned(seeds, time.Now())
 	for _, c := range seeds {
 		add(c)
 	}
@@ -138,6 +139,7 @@ walk:
 			}
 			response.source.result, response.source.router = response.answer, response.router
 			answered[response.source.contact.ID] = true
+			table.Learned(response.contacts, time.Now())
 			for _, c := range response.contacts {
 				add(c)
 			}
@@ -174,16 +176,28 @@ func closestAnswers(candidates []*candidate, n, block int, table *Table, kind wi
 }
 
 func (n *Node) query(ctx context.Context, r *wire.KadRequest, c Contact, connect Connect) (result *wire.KadAnswer, isRouter bool, found []Contact) {
+	return n.ask(ctx, r, c, connect, false)
+}
+
+// ask sends one KadRequest. A check dial of a table contact (§10.2
+// Maintenance) is verified by its Hello saying ROUTER and nat = 1 even if the
+// request then fails, and a check dial closed with BUSY is no failed attempt.
+func (n *Node) ask(ctx context.Context, r *wire.KadRequest, c Contact, connect Connect, check bool) (result *wire.KadAnswer, isRouter bool, found []Contact) {
 	attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	session, release, err := connect(attempt, c)
-	penalty := false
+	penalty, verified := false, false
 	defer func() {
-		ok := result
-		if penalty {
-			ok = nil
+		table := n.Table(c.Endpoint.Addr().Is6())
+		switch {
+		case verified:
+			table.report(c, true, time.Now())
+		case check && busyClose(err):
+		case penalty:
+			table.outcome(ctx, c, nil, err)
+		default:
+			table.outcome(ctx, c, result, err)
 		}
-		n.Table(c.Endpoint.Addr().Is6()).outcome(ctx, c, ok, err)
 	}()
 	if release != nil {
 		defer release()
@@ -197,7 +211,8 @@ func (n *Node) query(ctx context.Context, r *wire.KadRequest, c Contact, connect
 	}
 	table := n.Table(observed.Addr().Is6())
 	if session.Initiated() {
-		table.ObserveOutbound(session, false, time.Now())
+		table.ObserveOutbound(session, time.Now())
+		verified = check && routerHello(session)
 	}
 	reply := new(wire.KadAnswer)
 	var signed signedEncodings

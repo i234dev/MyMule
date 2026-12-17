@@ -2,14 +2,18 @@ package node
 
 import (
 	"context"
+	"math/rand/v2"
 	"net"
 	"net/netip"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"mymule/ed3k/internal/endpoint"
 	"mymule/ed3k/kad"
 	"mymule/ed3k/nat"
+	"mymule/ed3k/protocol"
 )
 
 // Record outbound destinations at the socket so probes, rejected handshakes
@@ -18,6 +22,7 @@ type trackedSocket struct {
 	net.PacketConn
 	mu        sync.Mutex
 	sent      map[netip.Prefix]time.Time
+	unasked   map[netip.Prefix]time.Time // first datagram from a host we had not sent to in 60 min
 	saturated time.Time
 	routing   *kad.Node
 }
@@ -62,29 +67,36 @@ type probeSchedule struct {
 	due      time.Time
 	previous netip.Prefix
 	address  netip.AddrPort
+	own      uint64
 	backoff  time.Duration
+	changed  bool // own address changed: the next test is never skipped
+	tried    bool // the initial tests ran (§9.3 step 1: before relays)
 }
 
 func (n *Node) probe(ctx context.Context, v6 bool, p *probeSchedule) {
 	if v6 && n.config.Address6.IsValid() || !v6 && n.config.Address4.IsValid() {
+		p.tried = true // operator-declared open: no ReachTest (§9.2)
 		return
 	}
 	now := time.Now()
 	state := n.Observed(v6)
-	if state.Endpoint != p.address {
-		*p = probeSchedule{address: state.Endpoint}
+	if own := n.ownAddress(); state.Endpoint != p.address || own != p.own {
+		*p = probeSchedule{address: state.Endpoint, own: own, tried: p.tried, changed: p.address.IsValid() || p.own != 0}
 	}
 	if now.Before(p.due) {
 		return
 	}
+	// §9.2 Testing again: an open node MAY skip a due test while holding
+	// unasked-connection evidence < 60 min old, never after an address change.
+	if unasked := n.observed.UnaskedAt(v6); state.Class == nat.Open && !p.changed && now.Sub(unasked) < time.Hour {
+		p.due = unasked.Add(time.Hour)
+		return
+	}
 	p.backoff = min(time.Hour, max(30*time.Second, p.backoff*2))
 	p.due = now.Add(p.backoff)
-	bits := 24
-	if v6 {
-		bits = 48
-	}
-	for _, peer := range n.routing.Table(v6).Closest(n.id, 1280) {
-		site := netip.PrefixFrom(peer.Endpoint.Addr(), bits).Masked()
+	defer func() { p.tried = true }()
+	for _, peer := range n.reachCandidates(v6) {
+		site := n.reachSite(peer.Endpoint.Addr())
 		if site == p.previous {
 			continue
 		}
@@ -96,10 +108,11 @@ func (n *Node) probe(ctx context.Context, v6 bool, p *probeSchedule) {
 			return
 		}
 		now = time.Now()
-		if src.IsValid() && (!endpoint.Allowed(src, false) || !n.socket.fresh(src.Addr(), now)) {
+		if src.IsValid() && (!endpoint.Allowed(src, n.config.NetworkName != "") || !n.socket.fresh(src.Addr(), now)) {
 			return
 		}
 		p.backoff = 0
+		p.changed = false
 		next := n.observed.Probe(peer.Endpoint, src.IsValid(), now)
 		p.due = now.Add(next)
 		if next == 0 && state.Class != nat.Open {
@@ -107,6 +120,109 @@ func (n *Node) probe(ctx context.Context, v6 bool, p *probeSchedule) {
 		}
 		return
 	}
+}
+
+func (n *Node) reachSite(a netip.Addr) netip.Prefix {
+	if n.config.NetworkName != "" && endpoint.Private(a) {
+		return netip.PrefixFrom(a, a.BitLen())
+	}
+	if a.Is6() {
+		return netip.PrefixFrom(a, 48).Masked()
+	}
+	return netip.PrefixFrom(a, 24).Masked()
+}
+
+// reachCandidates lists peers to ask as A (§9.3 step 1): connections the
+// node already opened first, then configured index nodes, and routing table
+// contacts last, which the asker SHOULD NOT dial for it.
+func (n *Node) reachCandidates(v6 bool) []kad.Contact {
+	var out []kad.Contact
+	n.mu.Lock()
+	for c, s := range n.live {
+		if c.Endpoint.Addr().Is6() == v6 && s.Context().Err() == nil && s.Initiated() {
+			out = append(out, c)
+		}
+	}
+	n.mu.Unlock()
+	rand.Shuffle(len(out), func(i, j int) { out[i], out[j] = out[j], out[i] })
+	add := func(c kad.Contact) {
+		if c.Endpoint.Addr().Is6() == v6 && !slices.Contains(out, c) {
+			out = append(out, c)
+		}
+	}
+	for _, c := range n.config.Indexes {
+		add(c)
+	}
+	for _, c := range n.routing.Table(v6).Closest(n.id, 1280) {
+		add(c)
+	}
+	return out
+}
+
+// noteInbound records an unasked connection (§9.2): it completed from a host
+// whose first datagram arrived while the node had sent it nothing for 60 min.
+// A punched connection is not one: the target sent PROBEs to the initiator
+// first.
+func (n *Node) noteInbound(s *protocol.Session) {
+	remote, err := endpoint.UDP(s.RemoteAddr())
+	if err != nil {
+		return
+	}
+	if now := time.Now(); n.socket.wasUnasked(remote.Addr(), now) {
+		n.observed.Unasked(remote, now)
+	}
+}
+
+func (s *trackedSocket) wasUnasked(ip netip.Addr, now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	at, ok := s.unasked[host(ip)]
+	delete(s.unasked, host(ip))
+	return ok && now.Sub(at) <= time.Minute && !now.Before(s.saturated)
+}
+
+// netWatch notices local network signals (§9.2 Address moved): a change of
+// local interface addresses, and resume from sleep shown by a late timer.
+type netWatch struct {
+	last  time.Time
+	addrs [2]string
+	ready bool
+}
+
+var interfaceAddrs = net.InterfaceAddrs
+
+func (n *Node) watchNetwork(w *netWatch, interval time.Duration, now time.Time) {
+	slept := !w.last.IsZero() && now.Sub(w.last) > interval+2*time.Minute
+	w.last = now
+	var sets [2][]string
+	if addrs, err := interfaceAddrs(); err == nil {
+		for _, a := range addrs {
+			prefix, err := netip.ParsePrefix(a.String())
+			if err != nil {
+				continue
+			}
+			ip := prefix.Addr().Unmap()
+			if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() {
+				continue
+			}
+			sets[familyIndex(ip.Is6())] = append(sets[familyIndex(ip.Is6())], ip.String())
+		}
+	}
+	for i, v6 := range []bool{false, true} {
+		slices.Sort(sets[i])
+		current := strings.Join(sets[i], ",")
+		moved := w.ready && current != w.addrs[i]
+		w.addrs[i] = current
+		if moved {
+			n.traversal.mu.Lock()
+			n.traversal.local++
+			n.traversal.mu.Unlock()
+		}
+		if moved || slept {
+			n.observed.Signal(v6, now)
+		}
+	}
+	w.ready = true
 }
 
 func (s *trackedSocket) SetReadBuffer(size int) error {
@@ -125,4 +241,26 @@ func (s *trackedSocket) SetWriteBuffer(size int) error {
 
 func (s *trackedSocket) Unmasked(source netip.AddrPort, now time.Time) {
 	s.routing.Table(source.Addr().Is6()).Activity(source, now)
+	key := host(source.Addr())
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if last, ok := s.sent[key]; ok && now.Sub(last) <= time.Hour {
+		return
+	}
+	if s.unasked == nil {
+		s.unasked = make(map[netip.Prefix]time.Time)
+	}
+	if len(s.unasked) >= 4096 {
+		for h, at := range s.unasked {
+			if now.Sub(at) > time.Minute {
+				delete(s.unasked, h)
+			}
+		}
+		if len(s.unasked) >= 4096 {
+			return
+		}
+	}
+	if _, ok := s.unasked[key]; !ok {
+		s.unasked[key] = now
+	}
 }

@@ -4,7 +4,8 @@ import (
 	"context"
 	"errors"
 	"io"
-	"time"
+	"net/netip"
+	"slices"
 
 	"mymule/ed3k/filehash"
 	"mymule/ed3k/internal/endpoint"
@@ -67,8 +68,48 @@ func (n *Node) discover(ctx context.Context, root filehash.Digest) ([]kad.Contac
 	return out, routes, errors.Join(errs...)
 }
 
-// Resume reopens the staging file's missing ranges from authenticated sources.
-// A queued source is redialled only after its advertised recheck interval.
+type sourcePeer struct {
+	id     kad.ID
+	eps    []netip.AddrPort
+	relays []kad.Contact
+}
+
+// sourcePeers groups direct endpoints and relay routes by node ID, in the
+// order found, among the first 48 contacts.
+func sourcePeers(self kad.ID, contacts []kad.Contact, routes []relayRoute) []*sourcePeer {
+	var out []*sourcePeer
+	byID := map[kad.ID]*sourcePeer{}
+	get := func(id kad.ID) *sourcePeer {
+		if p := byID[id]; p != nil {
+			return p
+		}
+		p := &sourcePeer{id: id}
+		byID[id] = p
+		out = append(out, p)
+		return p
+	}
+	for _, c := range contacts[:min(48, len(contacts))] {
+		if c.ID == self {
+			continue
+		}
+		if p := get(c.ID); !slices.Contains(p.eps, c.Endpoint) {
+			p.eps = append(p.eps, c.Endpoint)
+		}
+	}
+	for _, r := range routes {
+		if r.target == self {
+			continue
+		}
+		if p := get(r.target); !slices.Contains(p.relays, r.via) {
+			p.relays = append(p.relays, r.via)
+		}
+	}
+	return out
+}
+
+// Resume reopens the staging file's missing ranges from authenticated sources,
+// dialled in parallel. A queued source comes back by itself at its own recheck
+// time through Downloader.Redial (§12.5).
 func (n *Node) Resume(ctx context.Context, sources []kad.Contact, root filehash.Digest, size uint64, dst transfer.Storage, legacy io.ReaderAt) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -82,57 +123,67 @@ func (n *Node) Resume(ctx context.Context, sources []kad.Contact, root filehash.
 			return err
 		}
 	}
-	for {
-		var sessions []*protocol.Session
-		seen := map[kad.ID]bool{}
-		for _, c := range sources[:min(48, len(sources))] {
-			if seen[c.ID] || c.ID == n.id {
-				continue
+	peers := sourcePeers(n.id, sources, routes)
+	n.rememberRoutes(peers)
+	sessions := n.dialSources(ctx, peers)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if len(sessions) == 0 && size > 0 {
+		return transfer.ErrIncomplete
+	}
+	return n.downloads.Assemble(ctx, sessions, root, size, dst, legacy)
+}
+
+// dialSources connects to the sources at once, each by the dial race and
+// punch tries of §8.3 and §9.5, and keeps the first 16 that answer.
+func (n *Node) dialSources(ctx context.Context, peers []*sourcePeer) []*protocol.Session {
+	results := make(chan *protocol.Session, len(peers))
+	for _, p := range peers {
+		go func() {
+			s, err := n.reachPeer(ctx, p.id, p.eps, p.relays)
+			if err != nil {
+				s = nil
 			}
-			trial, end := context.WithTimeout(ctx, 5*time.Second)
-			s, err := n.Connect(trial, c)
-			end()
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if err == nil {
-				sessions = append(sessions, s)
-				seen[c.ID] = true
-			}
-			if len(sessions) == 16 {
-				break
-			}
-		}
-		for _, r := range routes {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if len(sessions) >= 16 {
-				break
-			}
-			if seen[r.target] {
-				continue
-			}
-			trial, end := context.WithTimeout(ctx, 15*time.Second)
-			s, err := n.Punch(trial, r.via, r.target)
-			end()
-			if err == nil {
-				sessions = append(sessions, s)
-				seen[r.target] = true
-			}
-		}
-		if len(sessions) == 0 && size > 0 {
-			return transfer.ErrIncomplete
-		}
-		err := n.downloads.Assemble(ctx, sessions, root, size, dst, legacy)
-		var q *transfer.Queued
-		if !errors.As(err, &q) {
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(q.Recheck):
+			results <- s
+		}()
+	}
+	var sessions []*protocol.Session
+	for range peers {
+		if s := <-results; s != nil && len(sessions) < activeSources && !slices.Contains(sessions, s) {
+			sessions = append(sessions, s)
 		}
 	}
+	return sessions
+}
+
+const activeSources = 16 // sessions of one Assemble
+
+// rememberRoutes keeps the relays of recent sources for redials.
+func (n *Node) rememberRoutes(peers []*sourcePeer) {
+	n.traversal.mu.Lock()
+	defer n.traversal.mu.Unlock()
+	for _, p := range peers {
+		if len(p.relays) == 0 {
+			continue
+		}
+		if len(n.traversal.routes) >= 4096 {
+			clear(n.traversal.routes)
+		}
+		n.traversal.routes[p.id] = slices.Clone(p.relays)
+	}
+}
+
+// redial brings a queued source back at its recheck time (§12.5): the
+// peer at the address of the old connection and through its relays.
+func (n *Node) redial(ctx context.Context, old *protocol.Session) (*protocol.Session, error) {
+	id := kad.ID(old.PeerNodeID())
+	var eps []netip.AddrPort
+	if ep, err := endpoint.UDP(old.RemoteAddr()); err == nil {
+		eps = append(eps, ep)
+	}
+	n.traversal.mu.Lock()
+	relays := slices.Clone(n.traversal.routes[id])
+	n.traversal.mu.Unlock()
+	return n.reachPeer(ctx, id, eps, relays)
 }

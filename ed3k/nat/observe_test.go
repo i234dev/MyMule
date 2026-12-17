@@ -51,3 +51,162 @@ func TestProbeEvidence(t *testing.T) {
 		t.Fatal("misses ignored")
 	}
 }
+
+func adopt(t *testing.T, o *Observer, ep netip.AddrPort, at time.Time, peers ...string) {
+	t.Helper()
+	for _, peer := range peers {
+		if !o.record(netip.MustParseAddrPort(peer), ep, at) {
+			t.Fatalf("report from %s rejected", peer)
+		}
+	}
+}
+
+// Review N2: after a quiet hour the first report, even naming the same
+// endpoint, dropped the adopted endpoint and open.
+func TestRetentionWhileQuiet(t *testing.T) {
+	var o Observer
+	now := time.Now()
+	ep := netip.MustParseAddrPort("9.8.7.6:1234")
+	adopt(t, &o, ep, now, "8.8.8.1:1", "1.1.1.1:1", "8.8.4.4:1")
+	o.Probe(netip.MustParseAddrPort("8.8.8.1:1"), true, now)
+	o.Probe(netip.MustParseAddrPort("1.1.1.1:1"), true, now)
+	if s := o.State(false, now); s.Class != Open || s.Endpoint != ep {
+		t.Fatalf("not open at adopted endpoint: %+v", s)
+	}
+	later := now.Add(2 * time.Hour)
+	if s := o.State(false, later); s.Class != Open || s.Endpoint != ep {
+		t.Fatalf("aging out dropped the endpoint: %+v", s)
+	}
+	adopt(t, &o, ep, later, "5.5.5.5:1")
+	if s := o.State(false, later); s.Class != Open || s.Endpoint != ep {
+		t.Fatalf("first report after quiet time dropped the endpoint: %+v", s)
+	}
+	other := netip.MustParseAddrPort("9.8.7.6:999")
+	adopt(t, &o, other, later, "6.6.6.6:1", "7.7.7.7:1")
+	if s := o.State(false, later); s.Endpoint != ep || o.Changes(false) != 1 {
+		t.Fatalf("two reports without the lead moved the endpoint: %+v", s)
+	}
+	adopt(t, &o, other, later, "4.4.4.4:1", "3.3.3.3:1")
+	if s := o.State(false, later); s.Endpoint != other || o.Changes(false) != 2 {
+		t.Fatalf("new lead not adopted: %+v", s)
+	}
+	if s := o.State(false, later); s.Class != Open {
+		t.Fatalf("an endpoint change ended open without a test: %+v", s)
+	}
+}
+
+// Review N9: Address moved lets 3 sites move the endpoint right after a
+// local signal, though older reports still name the old endpoint.
+func TestAddressMovedAfterSignal(t *testing.T) {
+	var o Observer
+	now := time.Now()
+	old := netip.MustParseAddrPort("9.8.7.6:1234")
+	moved := netip.MustParseAddrPort("9.9.9.9:4321")
+	adopt(t, &o, old, now, "8.8.8.1:1", "1.1.1.1:1", "8.8.4.4:1", "4.4.4.4:1", "3.3.3.3:1", "2.2.2.2:1")
+	adopt(t, &o, moved, now.Add(time.Minute), "5.5.5.5:1", "6.6.6.6:1", "7.7.7.7:1")
+	if s := o.State(false, now); s.Endpoint != old {
+		t.Fatalf("moved without a signal: %+v", s)
+	}
+	var p Observer
+	adopt(t, &p, old, now, "8.8.8.1:1", "1.1.1.1:1", "8.8.4.4:1", "4.4.4.4:1", "3.3.3.3:1", "2.2.2.2:1")
+	p.Signal(false, now.Add(time.Second))
+	adopt(t, &p, moved, now.Add(time.Minute), "5.5.5.5:1", "6.6.6.6:1")
+	if s := p.State(false, now); s.Endpoint != old {
+		t.Fatalf("two sites moved the endpoint: %+v", s)
+	}
+	adopt(t, &p, moved, now.Add(time.Minute), "7.7.7.7:1")
+	if s := p.State(false, now); s.Endpoint != moved || p.Changes(false) != 2 {
+		t.Fatalf("three sites after the signal did not move the endpoint: %+v", s)
+	}
+	var q Observer
+	adopt(t, &q, old, now, "8.8.8.1:1", "1.1.1.1:1", "8.8.4.4:1", "4.4.4.4:1", "3.3.3.3:1", "2.2.2.2:1")
+	q.Signal(false, now)
+	adopt(t, &q, moved, now.Add(11*time.Minute), "5.5.5.5:1", "6.6.6.6:1", "7.7.7.7:1")
+	if s := q.State(false, now); s.Endpoint != old {
+		t.Fatalf("moved outside the 10 min window: %+v", s)
+	}
+}
+
+// Review N8: two unasked connections from different sites are evidence
+// for open; one site is not.
+func TestUnaskedConnectionsOpen(t *testing.T) {
+	var o Observer
+	now := time.Now()
+	o.Unasked(netip.MustParseAddrPort("8.8.8.1:1"), now)
+	o.Unasked(netip.MustParseAddrPort("8.8.8.2:1"), now)
+	if o.State(false, now).Class == Open {
+		t.Fatal("one site opened the node")
+	}
+	o.Unasked(netip.MustParseAddrPort("1.1.1.1:1"), now.Add(30*time.Minute))
+	if o.State(false, now).Class != Open {
+		t.Fatal("two sites did not open the node")
+	}
+	// A miss followed by an unasked connection does not count towards closing.
+	a, b := netip.MustParseAddrPort("8.8.8.1:1"), netip.MustParseAddrPort("1.1.1.1:1")
+	o.Probe(a, false, now.Add(time.Hour))
+	o.Unasked(netip.MustParseAddrPort("4.4.4.4:1"), now.Add(time.Hour+time.Minute))
+	o.Probe(b, false, now.Add(time.Hour+5*time.Minute))
+	if o.State(false, now).Class != Open {
+		t.Fatal("misses closed the node despite an unasked connection")
+	}
+	var named Observer
+	named.Named = true
+	named.Unasked(netip.MustParseAddrPort("10.0.0.1:1"), now)
+	named.Unasked(netip.MustParseAddrPort("10.0.0.2:1"), now)
+	if named.State(false, now).Class != Open {
+		t.Fatal("private hosts in a named network are their own sites")
+	}
+}
+
+// Review N10: a symmetric node advertises its address with the socket port.
+func TestAdvertisedEndpoint(t *testing.T) {
+	var o Observer
+	now := time.Now()
+	socket := netip.MustParseAddrPort("0.0.0.0:4662")
+	if ep := o.Advertised(false, socket, now); ep.IsValid() {
+		t.Fatalf("advertised %v with nothing known", ep)
+	}
+	addr := netip.MustParseAddr("9.8.7.6")
+	for i, peer := range []string{"8.8.8.1:1", "1.1.1.1:1", "8.8.4.4:1"} {
+		o.record(netip.MustParseAddrPort(peer), netip.AddrPortFrom(addr, uint16(1000+i)), now)
+	}
+	if s := o.State(false, now); s.Class != Symmetric {
+		t.Fatalf("not symmetric: %+v", s)
+	}
+	if ep := o.Advertised(false, socket, now); ep != netip.AddrPortFrom(addr, 4662) {
+		t.Fatalf("symmetric node advertised %v", ep)
+	}
+	var p Observer
+	p.record(netip.MustParseAddrPort("8.8.8.1:1"), netip.MustParseAddrPort("9.8.7.5:7"), now)
+	if ep := p.Advertised(false, socket, now); ep != netip.MustParseAddrPort("9.8.7.5:4662") {
+		t.Fatalf("best-known address not advertised: %v", ep)
+	}
+	var q Observer
+	public := netip.MustParseAddrPort("9.1.1.1:4662")
+	if ep := q.Advertised(false, public, now); ep != public {
+		t.Fatalf("acceptable socket address not advertised: %v", ep)
+	}
+}
+
+func (o *Observer) adoptForTest(ipv6 bool, s State) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.forFamily(ipv6).adopted = s
+}
+
+func TestProvenClosed(t *testing.T) {
+	var o Observer
+	now := time.Now()
+	a := netip.MustParseAddrPort("8.8.8.1:1")
+	if o.ProvenClosed(false, now) {
+		t.Fatal("closed without a test")
+	}
+	o.Probe(a, false, now)
+	if !o.ProvenClosed(false, now) || o.ProvenClosed(true, now) {
+		t.Fatal("asked test without PROBE not closed")
+	}
+	o.Probe(a, true, now)
+	if o.ProvenClosed(false, now) {
+		t.Fatal("PROBE did not clear closed")
+	}
+}

@@ -107,7 +107,7 @@ var familyStatus = (*Node).sourceFamily
 // unreachableSource applies §10.4 Unreachable source: no relay reservation
 // held and every family the node takes part in proven closed.
 func (n *Node) unreachableSource() bool {
-	if len(n.relayContacts(false))+len(n.relayContacts(true)) > 0 {
+	if len(n.heldRelays()) > 0 {
 		return false
 	}
 	now := time.Now()

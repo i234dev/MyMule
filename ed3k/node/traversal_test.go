@@ -1,0 +1,161 @@
+package node
+
+import (
+	"context"
+	"net"
+	"net/netip"
+	"testing"
+	"time"
+
+	"mymule/ed3k/identity"
+	"mymule/ed3k/internal/endpoint"
+	"mymule/ed3k/kad"
+	"mymule/ed3k/nat"
+)
+
+func testNodeAt(t *testing.T, ip net.IP, cfg Config) (*Node, kad.Contact) {
+	t.Helper()
+	key, err := identity.GenerateNodeKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return testNodeKey(t, ip, cfg, key)
+}
+
+func testNodeKey(t *testing.T, ip net.IP, cfg Config, key *identity.NodeKey) (*Node, kad.Contact) {
+	t.Helper()
+	pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: ip})
+	if err != nil {
+		t.Skip("loopback address unavailable:", err)
+	}
+	t.Cleanup(func() { pc.Close() })
+	address, err := endpoint.UDP(pc.LocalAddr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.NetworkName = "runtime-test"
+	n, err := Start(pc, key, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { n.Close() })
+	return n, kad.Contact{ID: key.NodeID(), Endpoint: address}
+}
+
+// Review X10: a queued source is redialled by itself, by node ID at the
+// address of its old connection, after that connection closed.
+func TestRedialQueuedSource(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	client, _ := testNode(t, false)
+	_, source := testNode(t, false)
+	old, err := client.Connect(ctx, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.Close()
+	<-old.Context().Done()
+	for client.liveSession(source.ID) != nil {
+		time.Sleep(5 * time.Millisecond)
+	}
+	s, err := client.redial(ctx, old)
+	if err != nil || s == old || s.PeerNodeID() != source.ID {
+		t.Fatalf("redial: %v", err)
+	}
+}
+
+// Review N12, §9.4 Listing: relays verified in both families first, then
+// the ones chosen last; relays6 gets one when neither family is open.
+func TestRelayListing(t *testing.T) {
+	v4only := heldRelay{id: kad.ID{1}, verified: [2]netip.AddrPort{netip.MustParseAddrPort("10.0.0.1:1")}}
+	dual := heldRelay{id: kad.ID{2}, verified: [2]netip.AddrPort{netip.MustParseAddrPort("10.0.0.2:1"), netip.MustParseAddrPort("[fd00::2]:1")}}
+	v6only := heldRelay{id: kad.ID{3}, verified: [2]netip.AddrPort{{}, netip.MustParseAddrPort("[fd00::3]:1")}}
+	other := heldRelay{id: kad.ID{4}, verified: [2]netip.AddrPort{netip.MustParseAddrPort("10.0.0.4:1")}}
+	r4, r6 := listRelays([]heldRelay{v4only, other, v6only, dual}, true, true)
+	if len(r4) != 2 || r4[0].ID != dual.id || r4[1].ID != v4only.id || len(r6) != 1 || r6[0].ID != dual.id {
+		t.Fatalf("both not open: %v %v", r4, r6)
+	}
+	r4, r6 = listRelays([]heldRelay{v4only, v6only}, false, true)
+	if len(r4) != 0 || len(r6) != 1 || r6[0].ID != v6only.id {
+		t.Fatalf("IPv6 not open: %v %v", r4, r6)
+	}
+	if r4, r6 = listRelays([]heldRelay{dual}, false, false); r4 != nil || r6 != nil {
+		t.Fatal("open node listed relays")
+	}
+}
+
+// Review N13, §9.4: a leaf reserving again in the same family keeps its
+// slot instead of getting BUSY for 30 min.
+func TestRelaySameFamilyReservation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	_, relay := testNode(t, true)
+	key, err := identity.GenerateNodeKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// One leaf node ID on two sockets of one host, as after a rebind while
+	// the old connection lingers.
+	leaf, _ := testNodeKey(t, net.IPv4(127, 0, 0, 1), Config{}, key)
+	again, _ := testNodeKey(t, net.IPv4(127, 0, 0, 1), Config{}, key)
+	if err := leaf.ReserveRelay(ctx, relay); err != nil {
+		t.Fatal(err)
+	}
+	if err := again.ReserveRelay(ctx, relay); err != nil {
+		t.Fatalf("second reservation in the same family: %v", err)
+	}
+}
+
+// Review N1, §2: ROUTER while open with the opt-in, RELAY while open with
+// a free slot; never ROUTER or RELAY while not open.
+func TestHelloRouterAndRelayBits(t *testing.T) {
+	router, _ := testNodeAt(t, net.IPv4(127, 0, 0, 1), Config{Router: true, Address4: netip.MustParseAddrPort("127.0.0.1:4662")})
+	if caps := router.hello(false).Caps; caps&3 != 3 {
+		t.Fatalf("open router caps %b", caps)
+	}
+	closed, _ := testNodeAt(t, net.IPv4(127, 0, 0, 1), Config{Router: true})
+	if caps := closed.hello(false).Caps; caps&3 != 0 {
+		t.Fatalf("router not open set caps %b", caps)
+	}
+	leaf, _ := testNodeAt(t, net.IPv4(127, 0, 0, 1), Config{Address4: netip.MustParseAddrPort("127.0.0.1:4662")})
+	if caps := leaf.hello(false).Caps; caps&3 != 0 {
+		t.Fatalf("node without the opt-in set caps %b", caps)
+	}
+}
+
+// Review N8, §9.2: two connections arriving unasked from different hosts
+// (sites, in a named network) are evidence for open; a dial back to a host
+// the node contacted first is not.
+func TestUnaskedConnectionsMakeOpen(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	target, contact := testNodeAt(t, net.IPv4(127, 0, 0, 1), Config{})
+	_, neighbour := testNodeAt(t, net.IPv4(127, 0, 0, 2), Config{})
+	first, _ := testNodeAt(t, net.IPv4(127, 0, 0, 2), Config{})
+	second, _ := testNodeAt(t, net.IPv4(127, 0, 0, 3), Config{})
+	// The target contacted first's host before: first's dial-in is not unasked.
+	if _, err := target.Connect(ctx, neighbour); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.Connect(ctx, contact); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := second.Connect(ctx, contact); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if target.Observed(false).Class == nat.Open {
+		t.Fatal("a reply to an earlier contact counted as unasked")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	third, _ := testNodeAt(t, net.IPv4(127, 0, 0, 4), Config{})
+	if _, err := third.Connect(ctx, contact); err != nil {
+		t.Fatal(err)
+	}
+	for target.Observed(false).Class != nat.Open {
+		if time.Now().After(deadline) {
+			t.Fatal("two unasked connections did not make the node open")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}

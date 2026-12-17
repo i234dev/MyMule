@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	mathrand "math/rand/v2"
 	"net/netip"
 	"sync"
 	"time"
@@ -27,54 +28,32 @@ type ratePeriod struct {
 	count uint8
 }
 
-type pendingProbe struct {
-	ipv6  bool
-	inbox chan transport.Probe
-}
-
 // ReachTester implements the three roles of a direct ReachTest (§9.3).
 // Applications still decide whether the returned observations establish openness.
 type ReachTester struct {
 	tr      *transport.Transport
+	inbox   *ProbeInbox
 	named   bool
 	table   func(bool) *kad.Table
 	connect func(context.Context, kad.Contact) (*protocol.Session, error)
 
-	mu      sync.Mutex
-	pending map[uint64]pendingProbe
-	rates   map[rateKey]ratePeriod
+	mu    sync.Mutex
+	rates map[rateKey]ratePeriod
 }
 
-func NewReachTester(ctx context.Context, tr *transport.Transport, named bool, table func(bool) *kad.Table, connect func(context.Context, kad.Contact) (*protocol.Session, error)) *ReachTester {
-	r := &ReachTester{tr: tr, named: named, table: table, connect: connect, pending: make(map[uint64]pendingProbe),
+func NewReachTester(tr *transport.Transport, inbox *ProbeInbox, named bool, table func(bool) *kad.Table, connect func(context.Context, kad.Contact) (*protocol.Session, error)) *ReachTester {
+	return &ReachTester{tr: tr, inbox: inbox, named: named, table: table, connect: connect,
 		rates: make(map[rateKey]ratePeriod)}
-	go r.dispatch(ctx)
-	return r
 }
 
-func (r *ReachTester) dispatch(ctx context.Context) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case probe := <-r.tr.Probes():
-			if !endpoint.Allowed(probe.Source, r.named) {
-				continue
-			}
-			r.mu.Lock()
-			if pending, ok := r.pending[probe.Nonce]; ok && pending.ipv6 == probe.Source.Addr().Is6() {
-				select {
-				case pending.inbox <- probe:
-				default:
-				}
-			}
-			r.mu.Unlock()
-		}
-	}
-}
+const (
+	askerWait  = 10 * time.Second // §9.3 step 4: asker waits for A
+	probeAfter = 5 * time.Second  // §9.3 step 5: PROBE counts until 5 s after the answer
+)
 
 // Ask requests a direct reachability test from an authenticated outgoing peer.
-// A matching PROBE is evidence from the named source, before openness checks.
+// asked reports that a prober was asked or a PROBE with the nonce arrived;
+// source is the PROBE's source, before openness checks.
 func (r *ReachTester) Ask(ctx context.Context, peer *protocol.Session) (bool, netip.AddrPort, error) {
 	if !peer.Initiated() {
 		return false, netip.AddrPort{}, protocol.ErrUnsupported
@@ -86,42 +65,56 @@ func (r *ReachTester) Ask(ctx context.Context, peer *protocol.Session) (bool, ne
 	var random [8]byte
 	rand.Read(random[:])
 	nonce := binary.BigEndian.Uint64(random[:])
-	inbox := make(chan transport.Probe, 1)
-	r.mu.Lock()
-	if _, exists := r.pending[nonce]; exists || len(r.pending) >= 128 {
-		r.mu.Unlock()
+	inbox, done, ok := r.inbox.Expect(nonce, 4)
+	if !ok {
 		return false, netip.AddrPort{}, &protocol.RemoteError{Code: wire.Error_BUSY}
 	}
-	r.pending[nonce] = pendingProbe{remote.Addr().Is6(), inbox}
-	r.mu.Unlock()
-	defer func() { r.mu.Lock(); delete(r.pending, nonce); r.mu.Unlock() }()
+	defer done()
 
 	reply := new(wire.ReachTest)
-	requestCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	requestCtx, cancel := context.WithTimeout(ctx, askerWait)
 	err = peer.Request(requestCtx, &wire.ReachTest{Nonce: nonce}, reply, false)
 	cancel()
-	if reply.TargetId != nil || reply.TargetEp != nil || reply.Nonce != 0 {
-		return false, netip.AddrPort{}, protocol.ErrMalformed
+	if err == nil && (reply.TargetId != nil || reply.TargetEp != nil || reply.Nonce != 0) {
+		err = protocol.ErrMalformed
 	}
-	var source netip.AddrPort
-	if err != nil {
-		select {
-		case probe := <-inbox:
-			source = probe.Source
-		default:
+	var wait <-chan time.Time
+	if err == nil && reply.Ok {
+		timer := time.NewTimer(probeAfter)
+		defer timer.Stop()
+		wait = timer.C
+	}
+	asked, source := probeResult(ctx, inbox, remote.Addr().Is6(), err == nil && reply.Ok, wait)
+	if asked {
+		return true, source, nil
+	}
+	return false, netip.AddrPort{}, err
+}
+
+// probeResult waits on wait (nil: no wait) for a PROBE of the tested family.
+// A PROBE that arrived while A did not answer still counts: B may probe
+// before answering, and the window then ends 10 s after the request (N11).
+func probeResult(ctx context.Context, inbox <-chan transport.Probe, ipv6, ok bool, wait <-chan time.Time) (bool, netip.AddrPort) {
+	for {
+		var probe transport.Probe
+		if wait == nil {
+			select {
+			case probe = <-inbox:
+			default:
+				return ok, netip.AddrPort{}
+			}
+		} else {
+			select {
+			case probe = <-inbox:
+			case <-wait:
+				return ok, netip.AddrPort{}
+			case <-ctx.Done():
+				return ok, netip.AddrPort{}
+			}
 		}
-		return false, source, err
-	}
-	if !reply.Ok {
-		return false, netip.AddrPort{}, nil
-	}
-	wait, stop := context.WithTimeout(ctx, 5*time.Second)
-	defer stop()
-	select {
-	case probe := <-inbox:
-		return true, probe.Source, nil
-	case <-wait.Done():
-		return true, netip.AddrPort{}, context.Cause(wait)
+		if probe.Source.Addr().Is6() == ipv6 {
+			return true, probe.Source
+		}
 	}
 }
 
@@ -145,11 +138,12 @@ func (r *ReachTester) Handle(ctx context.Context, session *protocol.Session, fra
 }
 
 func (r *ReachTester) forwarded(request *wire.ReachTest, peer netip.AddrPort) (*wire.ReachTest, error) {
-	target, err := endpoint.Parse(request.TargetEp)
-	if len(request.TargetId) != 16 || err != nil {
+	if len(request.TargetId) != 16 || len(request.TargetEp) != 6 && len(request.TargetEp) != 18 {
 		return nil, protocol.ErrMalformed
 	}
-	if target.Addr().Is6() != peer.Addr().Is6() || !endpoint.Allowed(target, r.named) {
+	// A target at a non-acceptable address is no layout error: B declines.
+	target, err := endpoint.Parse(request.TargetEp)
+	if err != nil || target.Addr().Is6() != peer.Addr().Is6() || !endpoint.Allowed(target, r.named) {
 		return &wire.ReachTest{}, nil
 	}
 	if !r.allow(rateKey{'a', r.host(peer.Addr())}, 4,
@@ -167,7 +161,7 @@ func (r *ReachTester) fromAsker(ctx context.Context, session *protocol.Session, 
 	asker := session.PeerNodeID()
 	forwarded := &wire.ReachTest{TargetId: asker[:], TargetEp: endpoint.Append(nil, peer), Nonce: request.Nonce}
 	tried := 0
-	for _, prober := range r.table(peer.Addr().Is6()).Closest(asker, 16) {
+	for _, prober := range r.probers(peer.Addr().Is6()) {
 		if prober.ID == asker || r.host(prober.Endpoint.Addr()) == r.host(peer.Addr()) {
 			continue
 		}
@@ -188,6 +182,17 @@ func (r *ReachTester) fromAsker(ctx context.Context, session *protocol.Session, 
 		}
 	}
 	return &wire.ReachTest{}, nil
+}
+
+// probers lists ROUTER contacts of the table at random. The contacts closest
+// to the asker are the ones its own lookups dialled, whose PROBEs would not
+// count (§9.3 step 5), so B is not chosen by distance to the asker.
+func (r *ReachTester) probers(ipv6 bool) []kad.Contact {
+	var target kad.ID
+	rand.Read(target[:])
+	contacts := r.table(ipv6).Closest(target, 32)
+	mathrand.Shuffle(len(contacts), func(i, j int) { contacts[i], contacts[j] = contacts[j], contacts[i] })
+	return contacts
 }
 
 func (r *ReachTester) host(ip netip.Addr) netip.Prefix {

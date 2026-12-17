@@ -2,8 +2,6 @@ package nat
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/binary"
 	"errors"
 	mathrand "math/rand/v2"
 	"net/netip"
@@ -20,7 +18,19 @@ import (
 	"mymule/ed3k/transport"
 )
 
-const relayCapacity = 32
+const (
+	relayCapacity  = 32
+	slotsPerLeaf   = 4  // connections holding one leaf's slot
+	punchProbes    = 50 // §9.5 Who may ask: PROBEs per punch
+	unseenProbes   = 3  // §9.5 step 3: PROBEs to an endpoint seen does not mark
+	punchesPerMin  = 30
+	punchesPerHost = 3
+)
+
+// ErrDeclined is a Punch answer leaving no endpoint I can dial: T declined
+// every family, or the families left are ones I cannot dial (§9.5 Class and
+// family).
+var ErrDeclined = errors.New("ed3k nat: punch declined")
 
 type reservation struct {
 	session *protocol.Session
@@ -35,24 +45,33 @@ type relayRate struct {
 // RelayService forwards authenticated rendezvous signalling. The transport
 // established after a punch runs directly between the endpoints.
 type RelayService struct {
-	tr           *transport.Transport
-	observe      *Observer
-	named, serve bool
-	mu           sync.Mutex
-	held         map[kad.ID][]reservation
-	reserved     map[*protocol.Session]context.CancelFunc
-	rates        map[relayRate]ratePeriod
+	tr        *transport.Transport
+	observe   *Observer
+	named     bool
+	serve     func() bool
+	advertise func(ipv6 bool) netip.AddrPort
+	mu        sync.Mutex
+	held      map[kad.ID][]reservation
+	reserved  map[*protocol.Session]context.CancelFunc
+	rates     map[relayRate]ratePeriod
 }
 
-func NewRelayService(tr *transport.Transport, observe *Observer, named, serve bool) *RelayService {
-	return &RelayService{tr: tr, observe: observe, named: named, serve: serve, held: make(map[kad.ID][]reservation),
+// NewRelayService serves relay reservations while serve reports true (a
+// ROUTER, or an index node offering relays, §9.4, §11). advertise returns the
+// node's advertised endpoint in a family (§9.2), invalid when it has none.
+func NewRelayService(tr *transport.Transport, observe *Observer, named bool, serve func() bool, advertise func(ipv6 bool) netip.AddrPort) *RelayService {
+	return &RelayService{tr: tr, observe: observe, named: named, serve: serve, advertise: advertise, held: make(map[kad.ID][]reservation),
 		reserved: make(map[*protocol.Session]context.CancelFunc), rates: make(map[relayRate]ratePeriod)}
 }
 
+// Available reports a free relay slot while the service is offered.
 func (r *RelayService) Available() bool {
+	if !r.serve() {
+		return false
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.serve && len(r.held) < relayCapacity
+	return len(r.held) < relayCapacity
 }
 
 func (r *RelayService) Handle(ctx context.Context, s *protocol.Session, frame protocol.Frame) (proto.Message, error) {
@@ -85,7 +104,7 @@ func validPunchFields(p *wire.Punch) bool {
 }
 
 func (r *RelayService) handleReserve(s *protocol.Session, request *wire.Relay) (*wire.Relay, error) {
-	if !r.serve {
+	if !r.serve() {
 		return nil, protocol.ErrUnsupported
 	}
 	remote, err := endpoint.UDP(s.RemoteAddr())
@@ -104,10 +123,18 @@ func (r *RelayService) handleReserve(s *protocol.Session, request *wire.Relay) (
 	if index >= 0 {
 		return &wire.Relay{Ttl: 30}, nil
 	}
-	if len(known) == 0 && len(r.held) >= relayCapacity ||
-		slices.ContainsFunc(known, func(x reservation) bool { return x.address.Addr().Is6() == remote.Addr().Is6() }) ||
-		!r.reservationAllowedLocked(remote.Addr()) {
+	// One slot per leaf node ID, held by all its connections (§9.4). A leaf
+	// moving its reservation off a losing duplicate connection keeps the
+	// slot without a limit check: same family, same host.
+	moving := slices.ContainsFunc(known, func(x reservation) bool {
+		return x.address.Addr().Is6() == remote.Addr().Is6() && r.host(x.address.Addr()) == r.host(remote.Addr())
+	})
+	if len(known) == 0 && len(r.held) >= relayCapacity || !moving && !r.reservationAllowedLocked(remote.Addr()) {
 		return nil, &protocol.RemoteError{Code: wire.Error_BUSY, RetryAfter: 30 * time.Minute}
+	}
+	known = slices.DeleteFunc(known, func(x reservation) bool { return x.session.Context().Err() != nil })
+	if len(known) >= slotsPerLeaf {
+		known = known[1:]
 	}
 	r.held[id] = append(known, reservation{s, remote})
 	context.AfterFunc(s.Context(), func() {
@@ -128,9 +155,9 @@ func (r *RelayService) removeLocked(id kad.ID, s *protocol.Session) {
 }
 
 func (r *RelayService) reservationAllowedLocked(ip netip.Addr) bool {
-	if r.named && endpoint.Private(ip) {
-		return true
-	}
+	// In a named network a private address is its own host, site and
+	// block: only the host limit binds (§9.2).
+	private := r.named && endpoint.Private(ip)
 	siteBits, blockBits := 24, 16
 	if ip.Is6() {
 		siteBits, blockBits = 48, 32
@@ -156,6 +183,9 @@ func (r *RelayService) reservationAllowedLocked(ip netip.Addr) bool {
 				b++
 			}
 		}
+	}
+	if private {
+		return h < 2
 	}
 	return h < 2 && s < 4 && b < relayCapacity/2
 }
@@ -221,7 +251,7 @@ func (r *RelayService) Reserve(ctx context.Context, s *protocol.Session) error {
 }
 
 func (r *RelayService) forward(ctx context.Context, s *protocol.Session, p *wire.Punch) (*wire.Punch, error) {
-	if !r.serve {
+	if !r.serve() {
 		return nil, protocol.ErrUnsupported
 	}
 	observed, err := endpoint.UDP(s.RemoteAddr())
@@ -294,9 +324,33 @@ func (r *RelayService) receivePunch(s *protocol.Session, p *wire.Punch) (*wire.P
 	if !reserved {
 		return nil, &protocol.RemoteError{Code: wire.Error_DENIED}
 	}
-	reply := &wire.Punch{PeerId: slices.Clone(p.PeerId)}
-	now := time.Now()
 	remote, _ := endpoint.UDP(s.RemoteAddr())
+	reply, targets := r.punchAnswer(p, remote, s.PeerHello().Observed, time.Now())
+	if len(targets) == 0 {
+		return reply, nil // declined: no endpoint
+	}
+	if err := r.admitPunch(p, targets); err != nil {
+		return nil, err
+	}
+	for _, target := range targets {
+		go r.probeUntil(s.Context(), target.ep, kad.ID(p.PeerId), p.Nonce, target.count)
+	}
+	return reply, nil
+}
+
+type probeTarget struct {
+	ep    netip.AddrPort
+	seen  bool
+	count int
+}
+
+// punchAnswer builds T's answer and the endpoints of I to probe: families
+// both share that T does not decline (§9.5 step 3, Class and family).
+// relay is the reservation connection's remote address, observed the relay
+// Hello's observed endpoint.
+func (r *RelayService) punchAnswer(p *wire.Punch, relay netip.AddrPort, observed []byte, now time.Time) (*wire.Punch, []probeTarget) {
+	reply := &wire.Punch{PeerId: slices.Clone(p.PeerId)}
+	var targets []probeTarget
 	for _, destination := range r.endpoints(p) {
 		isV6 := destination.Addr().Is6()
 		seen := uint32(1)
@@ -304,15 +358,12 @@ func (r *RelayService) receivePunch(s *protocol.Session, p *wire.Punch) (*wire.P
 			seen = 2
 		}
 		local := r.observe.State(isV6, now)
-		advertise := local.Endpoint
-		if !advertise.IsValid() && remote.IsValid() && remote.Addr().Is6() == isV6 {
-			advertise, _ = endpoint.Parse(s.PeerHello().Observed)
+		advertise := r.advertise(isV6)
+		if !advertise.IsValid() && relay.IsValid() && relay.Addr().Is6() == isV6 {
+			advertise, _ = endpoint.Parse(observed)
 		}
 		if !endpoint.Allowed(advertise, r.named) || advertise.Addr().Is6() != isV6 ||
 			(p.Seen == seen && p.Nat == uint32(Symmetric) && local.Class == Symmetric) {
-			continue
-		}
-		if !r.limit(relayRate{task: 'p'}, 30, relayRate{host: r.host(destination.Addr()), task: 'h'}, 3) {
 			continue
 		}
 		if isV6 {
@@ -320,16 +371,35 @@ func (r *RelayService) receivePunch(s *protocol.Session, p *wire.Punch) (*wire.P
 		} else {
 			reply.Ep4 = endpoint.Append(nil, advertise)
 		}
-		if remote.IsValid() && remote.Addr().Is6() == isV6 {
+		if relay.IsValid() && relay.Addr().Is6() == isV6 {
 			reply.Nat = uint32(local.Class)
 		}
-		count := 25
-		if p.Seen != seen {
-			count = 3
-		}
-		go r.probeUntil(s.Context(), destination, kad.ID(p.PeerId), p.Nonce, count)
+		targets = append(targets, probeTarget{ep: destination, seen: p.Seen == seen})
 	}
-	return reply, nil
+	for i := range targets {
+		targets[i].count = punchProbes / len(targets)
+		if !targets[i].seen {
+			targets[i].count = min(targets[i].count, unseenProbes)
+		}
+	}
+	return reply, targets
+}
+
+// admitPunch charges one punch, not one per endpoint, against T's limits
+// (§9.5 Who may ask). The host is I's endpoint the relay observed, or I's
+// claimed one if it sent none there. Over a limit the answer is BUSY, not a
+// declining Punch, so I does not mark T unreachable.
+func (r *RelayService) admitPunch(p *wire.Punch, targets []probeTarget) error {
+	host := targets[0].ep
+	for _, target := range targets {
+		if target.seen {
+			host = target.ep
+		}
+	}
+	if !r.limit(relayRate{task: 'p'}, punchesPerMin, relayRate{host: r.host(host.Addr()), task: 'h'}, punchesPerHost) {
+		return &protocol.RemoteError{Code: wire.Error_BUSY, RetryAfter: time.Minute}
+	}
+	return nil
 }
 
 func (r *RelayService) probeUntil(ctx context.Context, ep netip.AddrPort, target kad.ID, nonce uint64, count int) {
@@ -363,20 +433,18 @@ func (r *RelayService) endpoints(p *wire.Punch) []netip.AddrPort {
 	return result
 }
 
-// Punch asks one relay to introduce target and returns its usable endpoints,
-// preferring IPv6. The caller authenticates target on the ensuing direct dial.
-func (r *RelayService) Punch(ctx context.Context, s *protocol.Session, target kad.ID) ([]netip.AddrPort, error) {
-	request := &wire.Punch{PeerId: target[:]}
-	var nonce [8]byte
-	rand.Read(nonce[:])
-	request.Nonce = binary.BigEndian.Uint64(nonce[:])
+// Punch asks one relay to introduce target with the caller's fresh nonce and
+// returns target's endpoints I can dial, IPv6 first. The caller registers
+// nonce for PROBEs before calling and authenticates target on the direct
+// dial. ErrDeclined: the answer leaves no family to try.
+func (r *RelayService) Punch(ctx context.Context, s *protocol.Session, target kad.ID, nonce uint64) ([]netip.AddrPort, error) {
+	request := &wire.Punch{PeerId: target[:], Nonce: nonce}
 	remote, err := endpoint.UDP(s.RemoteAddr())
 	if err != nil {
 		return nil, err
 	}
 	for _, v6 := range []bool{false, true} {
-		local := r.observe.State(v6, time.Now())
-		ep := local.Endpoint
+		ep := r.advertise(v6)
 		if !ep.IsValid() && v6 == remote.Addr().Is6() {
 			ep, _ = endpoint.Parse(s.PeerHello().Observed)
 		}
@@ -389,7 +457,7 @@ func (r *RelayService) Punch(ctx context.Context, s *protocol.Session, target ka
 			request.Ep4 = endpoint.Append(nil, ep)
 		}
 		if v6 == remote.Addr().Is6() {
-			request.Nat = uint32(local.Class)
+			request.Nat = uint32(r.observe.State(v6, time.Now()).Class)
 		}
 	}
 	reply := new(wire.Punch)
@@ -398,6 +466,10 @@ func (r *RelayService) Punch(ctx context.Context, s *protocol.Session, target ka
 	if err := s.Request(wait, request, reply, false); err != nil {
 		return nil, err
 	}
+	return r.punchCandidates(request, reply, target, time.Now())
+}
+
+func (r *RelayService) punchCandidates(request, reply *wire.Punch, target kad.ID, now time.Time) ([]netip.AddrPort, error) {
 	if len(reply.PeerId) != 16 || kad.ID(reply.PeerId) != target || (reply.Seen != 1 && reply.Seen != 2) || !validPunchFields(reply) {
 		return nil, protocol.ErrMalformed
 	}
@@ -407,10 +479,13 @@ func (r *RelayService) Punch(ctx context.Context, s *protocol.Session, target ka
 		if v6 && len(request.Ep6) == 0 || !v6 && len(request.Ep4) == 0 {
 			continue
 		}
-		if (reply.Seen == 2) == v6 && reply.Nat == uint32(Symmetric) && r.observe.State(v6, time.Now()).Class == Symmetric {
+		if (reply.Seen == 2) == v6 && reply.Nat == uint32(Symmetric) && r.observe.State(v6, now).Class == Symmetric {
 			continue
 		}
 		candidates = append(candidates, ep)
+	}
+	if len(candidates) == 0 {
+		return nil, ErrDeclined
 	}
 	return candidates, nil
 }

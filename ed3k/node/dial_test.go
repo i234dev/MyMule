@@ -1,0 +1,298 @@
+package node
+
+import (
+	"context"
+	"errors"
+	"net/netip"
+	"sync"
+	"testing"
+	"time"
+
+	"mymule/ed3k/kad"
+	"mymule/ed3k/nat"
+	wire "mymule/ed3k/proto"
+	"mymule/ed3k/protocol"
+	"mymule/ed3k/transport"
+)
+
+// Scaled timings: the tests check order and lower bounds, which timers
+// guarantee, and loose upper bounds.
+var testTiming = dialTiming{
+	headStart:   40 * time.Millisecond,
+	relayAfter:  150 * time.Millisecond,
+	direct:      3 * time.Second,
+	relayDial:   time.Second,
+	answerWait:  400 * time.Millisecond,
+	probeWindow: 300 * time.Millisecond,
+	restartAge:  50 * time.Millisecond,
+	tries:       3,
+	mark:        30 * time.Minute,
+}
+
+type dialEvent struct {
+	ep        netip.AddrPort
+	at        time.Time
+	cancelled time.Time
+}
+
+// fakeNet answers dials per endpoint: a delay then success, or hang until
+// cancelled when the endpoint is not listed.
+type fakeNet struct {
+	mu      sync.Mutex
+	start   time.Time
+	succeed map[netip.AddrPort]time.Duration
+	events  []*dialEvent
+	dropped []*protocol.Session
+	punches []punchCall
+	answer  func(relay kad.Contact, nonce uint64) ([]netip.AddrPort, error)
+	probes  map[uint64]chan transport.Probe
+}
+
+type punchCall struct {
+	relay kad.Contact
+	at    time.Time
+	nonce uint64
+}
+
+func newFakeNet() *fakeNet {
+	return &fakeNet{start: time.Now(), succeed: map[netip.AddrPort]time.Duration{}, probes: map[uint64]chan transport.Probe{}}
+}
+
+func (f *fakeNet) dialer() *dialer {
+	book := &traversal{timing: testTiming, marks: map[kad.ID]punchMark{}, retryAfter: map[[2]kad.ID]time.Time{}}
+	return &dialer{
+		timing: testTiming,
+		dial: func(ctx context.Context, c kad.Contact) (*protocol.Session, error) {
+			e := &dialEvent{ep: c.Endpoint, at: time.Now()}
+			f.mu.Lock()
+			f.events = append(f.events, e)
+			delay, ok := f.succeed[c.Endpoint]
+			f.mu.Unlock()
+			if ok {
+				select {
+				case <-time.After(delay):
+					return &protocol.Session{}, nil
+				case <-ctx.Done():
+				}
+			} else {
+				<-ctx.Done()
+			}
+			f.mu.Lock()
+			e.cancelled = time.Now()
+			f.mu.Unlock()
+			return nil, ctx.Err()
+		},
+		punch: func(ctx context.Context, relay kad.Contact, target kad.ID, nonce uint64) ([]netip.AddrPort, error) {
+			f.mu.Lock()
+			f.punches = append(f.punches, punchCall{relay, time.Now(), nonce})
+			answer := f.answer
+			f.mu.Unlock()
+			if answer == nil {
+				return nil, nat.ErrDeclined
+			}
+			return answer(relay, nonce)
+		},
+		expect: func(nonce uint64) (<-chan transport.Probe, func(), bool) {
+			ch := make(chan transport.Probe, 4)
+			f.mu.Lock()
+			f.probes[nonce] = ch
+			f.mu.Unlock()
+			return ch, func() {}, true
+		},
+		drop: func(s *protocol.Session) {
+			f.mu.Lock()
+			f.dropped = append(f.dropped, s)
+			f.mu.Unlock()
+		},
+		named: true,
+		book:  book,
+		own:   func() uint64 { return 0 },
+	}
+}
+
+func (f *fakeNet) event(ep netip.AddrPort) *dialEvent {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, e := range f.events {
+		if e.ep == ep {
+			return e
+		}
+	}
+	return nil
+}
+
+var (
+	ep4a = netip.MustParseAddrPort("10.0.0.1:1")
+	ep4b = netip.MustParseAddrPort("10.0.0.2:1")
+	ep6a = netip.MustParseAddrPort("[fd00::1]:1")
+	ep6b = netip.MustParseAddrPort("[fd00::2]:1")
+	relA = kad.Contact{ID: kad.ID{0xa}, Endpoint: netip.MustParseAddrPort("10.0.1.1:1")}
+	relB = kad.Contact{ID: kad.ID{0xb}, Endpoint: netip.MustParseAddrPort("10.0.1.2:1")}
+	peer = kad.ID{0x77}
+)
+
+// Review N5, §8.3: IPv6 first, IPv4 250 ms (scaled) later; the first
+// completed handshake wins and the other attempt is cancelled.
+func TestDialIPv6HeadStart(t *testing.T) {
+	f := newFakeNet()
+	f.succeed[ep4a] = 0
+	s, err := f.dialer().connect(t.Context(), peer, []netip.AddrPort{ep4a, ep6a}, nil)
+	if err != nil || s == nil {
+		t.Fatal(err)
+	}
+	v6, v4 := f.event(ep6a), f.event(ep4a)
+	if v6 == nil || v4 == nil {
+		t.Fatal("both families not dialled")
+	}
+	if gap := v4.at.Sub(v6.at); gap < testTiming.headStart {
+		t.Fatalf("IPv4 started %v after IPv6, head start %v", gap, testTiming.headStart)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if f.event(ep6a).cancelled.IsZero() {
+		t.Fatal("losing IPv6 attempt not cancelled")
+	}
+}
+
+// Review N5: addresses of one family are dialled in parallel, not one
+// after another with a 5 s timeout each.
+func TestDialParallelAddresses(t *testing.T) {
+	f := newFakeNet()
+	f.succeed[ep4b] = 10 * time.Millisecond
+	begin := time.Now()
+	if _, err := f.dialer().connect(t.Context(), peer, []netip.AddrPort{ep4a, ep4b}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(begin); took > time.Second {
+		t.Fatalf("dial took %v: attempts ran serially", took)
+	}
+	if a, b := f.event(ep4a), f.event(ep4b); b.at.Sub(a.at) > 20*time.Millisecond {
+		t.Fatal("second address waited for the first")
+	}
+}
+
+// Review N5, §9.5 step 1: the relay is asked 2 s (scaled) after the first
+// direct attempt while that attempt goes on; T's answer endpoints and a
+// PROBE source are dialled at once, in parallel (step 4).
+func TestPunchWhileDirectContinues(t *testing.T) {
+	f := newFakeNet()
+	probeSrc := netip.MustParseAddrPort("10.0.0.9:7")
+	f.succeed[probeSrc] = 200 * time.Millisecond
+	f.answer = func(relay kad.Contact, nonce uint64) ([]netip.AddrPort, error) {
+		f.mu.Lock()
+		ch := f.probes[nonce]
+		f.mu.Unlock()
+		ch <- transport.Probe{Source: probeSrc, Nonce: nonce}
+		return []netip.AddrPort{ep4b, ep6b}, nil
+	}
+	s, err := f.dialer().connect(t.Context(), peer, []netip.AddrPort{ep4a}, []kad.Contact{relA})
+	if err != nil || s == nil {
+		t.Fatal(err)
+	}
+	direct := f.event(ep4a)
+	f.mu.Lock()
+	punch := f.punches[0]
+	f.mu.Unlock()
+	if gap := punch.at.Sub(direct.at); gap < testTiming.relayAfter {
+		t.Fatalf("relay asked %v after the direct attempt", gap)
+	}
+	if !direct.cancelled.IsZero() && direct.cancelled.Before(punch.at) {
+		t.Fatal("direct attempt cancelled before the relay was asked")
+	}
+	b, six, src := f.event(ep4b), f.event(ep6b), f.event(probeSrc)
+	if b == nil || six == nil || src == nil {
+		t.Fatalf("answer endpoints and PROBE source not all dialled: %v %v %v", b, six, src)
+	}
+	if b.at.Sub(six.at).Abs() > 20*time.Millisecond {
+		t.Fatal("answer endpoints dialled one after another")
+	}
+	if !b.cancelled.IsZero() && b.cancelled.Before(src.at) {
+		t.Fatal("answer endpoint dial ended before the PROBE source was tried")
+	}
+}
+
+// Review N6, §9.5 step 5: every relay declining marks T at once; a marked T
+// is not punched again; ErrDeclined, not NOT_FOUND.
+func TestPunchDeclineMarks(t *testing.T) {
+	f := newFakeNet()
+	d := f.dialer()
+	_, err := d.connect(t.Context(), peer, nil, []kad.Contact{relA, relB})
+	if !errors.Is(err, nat.ErrDeclined) || !errors.Is(err, ErrUnreachable) {
+		t.Fatalf("decline surfaced as %v", err)
+	}
+	if len(f.punches) != 2 {
+		t.Fatalf("%d punches: every listed relay is asked in the same try", len(f.punches))
+	}
+	if _, err = d.connect(t.Context(), peer, nil, []kad.Contact{relA, relB}); !errors.Is(err, ErrUnreachable) || len(f.punches) != 2 {
+		t.Fatalf("marked peer punched again: %v", err)
+	}
+	moved := uint64(1)
+	d.own = func() uint64 { return moved }
+	if _, err = d.connect(t.Context(), peer, nil, []kad.Contact{relA}); len(f.punches) != 3 {
+		t.Fatalf("own address change did not end the mark: %v", err)
+	}
+}
+
+// Review N6: BUSY sets a (R, T) retry_after and the next relay is asked; a
+// failed try is repeated up to 3 times, preferring relays not asked.
+func TestPunchBusyAndTries(t *testing.T) {
+	f := newFakeNet()
+	f.answer = func(relay kad.Contact, nonce uint64) ([]netip.AddrPort, error) {
+		if relay == relA {
+			return nil, &protocol.RemoteError{Code: wire.Error_BUSY, RetryAfter: time.Hour}
+		}
+		return []netip.AddrPort{ep4b}, nil // never completes
+	}
+	d := f.dialer()
+	_, err := d.connect(t.Context(), peer, nil, []kad.Contact{relA, relB})
+	if !errors.Is(err, ErrUnreachable) {
+		t.Fatal(err)
+	}
+	var askedA, askedB int
+	for _, p := range f.punches {
+		switch p.relay {
+		case relA:
+			askedA++
+		case relB:
+			askedB++
+		}
+	}
+	if askedA != 1 || askedB != 3 {
+		t.Fatalf("relay A asked %d times, B %d", askedA, askedB)
+	}
+	if !d.book.skip(relA.ID, peer, time.Now()) {
+		t.Fatal("no (R, T) retry_after")
+	}
+}
+
+// §9.5 step 4: an attempt already dialling an answer address restarts when
+// the answer arrives, so its Initials fall into T's PROBE window.
+func TestPunchRestartsStaleAttempt(t *testing.T) {
+	f := newFakeNet()
+	f.answer = func(kad.Contact, uint64) ([]netip.AddrPort, error) {
+		f.mu.Lock()
+		f.succeed[ep4a] = 0
+		f.mu.Unlock()
+		return []netip.AddrPort{ep4a}, nil
+	}
+	if _, err := f.dialer().connect(t.Context(), peer, []netip.AddrPort{ep4a}, []kad.Contact{relA}); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.events) != 2 || f.events[0].cancelled.IsZero() {
+		t.Fatalf("stale attempt not restarted: %d dials", len(f.events))
+	}
+}
+
+// §8.3: a second handshake completing after the winner is closed.
+func TestDialClosesSecondWinner(t *testing.T) {
+	f := newFakeNet()
+	d := f.dialer()
+	r := d.newRace(t.Context(), peer)
+	first, second := &protocol.Session{}, &protocol.Session{}
+	r.win(first)
+	r.win(second)
+	if got := <-r.won; got != first || len(f.dropped) != 1 || f.dropped[0] != second {
+		t.Fatal("second handshake not closed")
+	}
+}

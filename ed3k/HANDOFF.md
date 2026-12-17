@@ -21,8 +21,8 @@ al responsable de MyMule.
   fue `ecd1039` y `db2ad72` añadió documentación. **No aplicar el parche antiguo**
   sobre esta rama. El procedimiento con parche de `PARA-EL-AUTOR.md` solo sirve
   para reconstruir esa revisión desde la base antigua.
-- [Especificación fijada en UPSTREAM.lock](https://github.com/ed3k-protocol/ed3k-spec/blob/6609a35e2637ce11ed8d4b198c8901e4479510a8/Protocol.md)
-  del borrador 0.2, versión de protocolo 1, revisión `6609a35`. Si el autor usa otra
+- [Especificación fijada en UPSTREAM.lock](https://github.com/ed3k-protocol/ed3k-spec/blob/4e1f73e721434c67626f59fd0fa71853faea02b3/Protocol.md)
+  del borrador 0.2, versión de protocolo 1, revisión `4e1f73e` (antes `6609a35`). Si el autor usa otra
   revisión, anotar ambas y comparar los cambios antes de modificar el código.
 - [MyMule clásico v1.3.17](https://github.com/i234dev/MyMule/releases/tag/v1.3.17)
   se publicó desde `master` sin ed3k. Las opciones de eMule Security e Hispashare
@@ -88,6 +88,7 @@ los flujos manuales de ed3k. No lanzar una publicación desde esta rama.
 | Fecha | Referencia | Resultado y siguiente paso |
 |---|---|---|
 | 13/12/2026 | `db2ad72` | Código fuente disponible en GitHub. A la espera del autor. |
+| 17/12/2026 | `2ec3094` → `HEAD` | Revisión del autor: ~60 hallazgos (F1 y X1 graves). Todos atendidos salvo X14, N1 parcial (bloqueado por S-K1) y N9 sin la señal offline de Kad. La spec pasa a `4e1f73e`. |
 
 ---
 

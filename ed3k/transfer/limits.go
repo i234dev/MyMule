@@ -46,7 +46,9 @@ type hashBudget struct {
 	pruneAfter     time.Time
 }
 
-func (b *hashBudget) charge(id uploadID, addr netip.Addr, total, values uint64, named bool, now time.Time) bool {
+// charge counts cvs values served (proof values count nowhere, §12.4). When
+// a limit refuses, it returns the seconds until the request would fit.
+func (b *hashBudget) charge(id uploadID, addr netip.Addr, total, values uint64, named bool, now time.Time) (bool, uint32) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.byFile == nil {
@@ -59,24 +61,57 @@ func (b *hashBudget) charge(id uploadID, addr netip.Addr, total, values uint64, 
 		pruneUsage(b.bySite, now, time.Minute)
 		b.pruneAfter = now.Add(time.Minute)
 	}
-	f, ok := addUsage(b.byFile[id], values, total*2, now, 24*time.Hour)
-	g, globalOK := addUsage(b.total, values, 512000, now, time.Minute)
-	if !ok || !globalOK || len(b.byFile) >= 8192 && b.byFile[id].since.IsZero() {
-		return false
+	var retry time.Duration
+	refuse := func(u usage, window time.Duration) {
+		retry = max(retry, u.since.Add(window).Sub(now))
 	}
-	if !(named && endpoint.Private(addr)) {
-		host, site := addressGroups(addr)
-		h, hostOK := addUsage(b.byHost[host], values, 64000, now, time.Minute)
-		s, siteOK := addUsage(b.bySite[site], values, 256000, now, time.Minute)
-		if !hostOK || !siteOK || len(b.byHost) >= 8192 && b.byHost[host].since.IsZero() ||
-			len(b.bySite) >= 8192 && b.bySite[site].since.IsZero() {
-			return false
+	f, ok := addUsage(b.byFile[id], values, total*2, now, 24*time.Hour)
+	if !ok {
+		refuse(f, 24*time.Hour)
+	}
+	// The global cap admits at least one full request per minute.
+	g, globalOK := addUsage(b.total, values, globalHashCap, now, time.Minute)
+	if !globalOK {
+		refuse(g, time.Minute)
+	}
+	if len(b.byFile) >= 8192 && b.byFile[id].since.IsZero() {
+		ok = false
+		retry = max(retry, time.Minute)
+	}
+	var h, s usage
+	var host, site netip.Prefix
+	exempt := named && endpoint.Private(addr)
+	if !exempt {
+		host, site = addressGroups(addr)
+		var hostOK, siteOK bool
+		h, hostOK = addUsage(b.byHost[host], values, 64000, now, time.Minute)
+		s, siteOK = addUsage(b.bySite[site], values, 256000, now, time.Minute)
+		if !hostOK {
+			refuse(h, time.Minute)
 		}
+		if !siteOK {
+			refuse(s, time.Minute)
+		}
+		if len(b.byHost) >= 8192 && b.byHost[host].since.IsZero() ||
+			len(b.bySite) >= 8192 && b.bySite[site].since.IsZero() {
+			hostOK = false
+			retry = max(retry, time.Minute)
+		}
+		ok = ok && hostOK && siteOK
+	}
+	if !ok || !globalOK {
+		return false, uint32((retry + time.Second - 1) / time.Second)
+	}
+	if !exempt {
 		b.byHost[host], b.bySite[site] = h, s
 	}
 	b.byFile[id], b.total = f, g
-	return true
+	return true, 0
 }
+
+// globalHashCap is the local cap on values served per minute, all node IDs
+// and files together; at least 32,000 (§12.4).
+const globalHashCap = 512000
 
 func addUsage(u usage, n, max uint64, now time.Time, window time.Duration) (usage, bool) {
 	if u.since.IsZero() || now.Sub(u.since) >= window {

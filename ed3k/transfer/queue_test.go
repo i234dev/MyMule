@@ -35,11 +35,21 @@ func TestQueueRotationAndIdentity(t *testing.T) {
 	if u.turnOver(time.Second, 17<<20) || u.turnOver(time.Minute, 15<<20) || !u.turnOver(time.Minute, 16<<20) || !u.turnOver(time.Hour, 0) {
 		t.Fatal("turn boundaries")
 	}
-	delete(u.active, a.peer)
-	if _, _, code := u.assign(b, netip.MustParseAddr("1.1.1.1"), now); code != wire.Error_BUSY {
+	// X3: a queued downloader may come back from another address, within
+	// the per-host bound of the new one.
+	other := netip.MustParseAddr("1.1.1.1")
+	for i := range 16 {
+		u.waiting = append(u.waiting, waitingUpload{id: uploadID{peer: nodeID{2, byte(i)}}, address: other, expires: now.Add(time.Hour)})
+	}
+	if _, _, code := u.assign(b, other, now); code != wire.Error_BUSY || u.waiting[0].address != host {
 		t.Fatal("address switched without validating queue limits")
 	}
-	if _, rank, code := u.assign(b, host, now.Add(30*time.Minute)); rank != 0 || code != 0 || len(u.waiting) != 0 {
+	u.waiting = u.waiting[:1]
+	if _, rank, code := u.assign(b, other, now); rank != 1 || code != 0 || u.waiting[0].address != other {
+		t.Fatal("queued downloader refused at a new address", rank, code)
+	}
+	delete(u.active, a.peer)
+	if _, rank, code := u.assign(b, other, now.Add(30*time.Minute)); rank != 0 || code != 0 || len(u.waiting) != 0 {
 		t.Fatal(rank, code)
 	}
 }
@@ -222,7 +232,7 @@ func TestSlotOfferContinuesAsFileStream(t *testing.T) {
 	u.Share(f)
 	u.active[nodeID{77}] = true
 	for i := range 16 {
-		u.waiting = append(u.waiting, waitingUpload{id: uploadID{nodeID{byte(i)}, f.Root()}, last: time.Now()})
+		u.waiting = append(u.waiting, waitingUpload{id: uploadID{nodeID{byte(i)}, f.Root()}, expires: time.Now().Add(time.Hour)})
 	}
 	d := new(Downloader)
 	go incoming.Serve(ctx, nil, u.Handler(incoming))

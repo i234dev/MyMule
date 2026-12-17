@@ -165,21 +165,25 @@ func (u *Uploader) RunOffers(ctx context.Context, dial Callback) {
 	for ctx.Err() == nil {
 		u.mu.Lock()
 		changed := u.changed
-		u.waiting = slices.DeleteFunc(u.waiting, func(w waitingUpload) bool { return time.Since(w.last) >= time.Hour && u.owners[w.id.peer] == nil })
+		u.pruneLocked(time.Now())
 		free := u.slots - len(u.active)
-		for i, w := range u.waiting {
-			if free <= 0 {
-				break
+		// Entries skipped after their turn get a slot left free by
+		// everyone else (§12.5: contact the next downloader at once).
+		for _, skipped := range []bool{false, true} {
+			for i, w := range u.waiting {
+				if free <= 0 {
+					break
+				}
+				if w.skip != skipped || w.failures >= 2 {
+					continue
+				}
+				free--
+				if u.owners[w.id.peer] != nil || u.switching[w.id.peer] || w.offering || !w.endpoint.IsValid() {
+					continue
+				}
+				u.waiting[i].offering = true
+				go u.offerSlot(ctx, w, dial)
 			}
-			if w.skip || w.failures >= 2 {
-				continue
-			}
-			free--
-			if u.owners[w.id.peer] != nil || u.switching[w.id.peer] || w.offering || !w.endpoint.IsValid() {
-				continue
-			}
-			u.waiting[i].offering = true
-			go u.offerSlot(ctx, w, dial)
 		}
 		u.mu.Unlock()
 		select {
@@ -201,8 +205,13 @@ func (u *Uploader) offerSlot(ctx context.Context, w waitingUpload, dial Callback
 			}
 			entry.offering = false
 			if u.owners[w.id.peer] == nil {
+				// An entry told to stay connected has no come-back
+				// time; it ends 30 min after the failed offer (§12.5).
 				entry.failures++
 				entry.skip = true
+				if keep := time.Now().Add(entryGrace); entry.expires.Before(keep) {
+					entry.expires = keep
+				}
 			}
 			u.waiting[i] = entry
 		}

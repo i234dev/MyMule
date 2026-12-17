@@ -31,7 +31,7 @@ type owner struct {
 
 // attach serializes admission for one identity without holding the queue lock
 // during network I/O. The former stream finishes any block already in flight.
-func (u *Uploader) attach(o *owner, addr netip.AddrPort, brief bool) (*SharedFile, uint32, error) {
+func (u *Uploader) attach(o *owner, addr netip.AddrPort, brief bool, want uint32) (*SharedFile, uint32, error) {
 	u.mu.Lock()
 	old := u.owners[o.id.peer]
 	if u.switching[o.id.peer] {
@@ -67,8 +67,13 @@ func (u *Uploader) attach(o *owner, addr netip.AddrPort, brief bool) (*SharedFil
 			status.Ed2K = file.alias[:]
 		}
 	}
-	if rank > 16 {
-		status.Recheck = proto.Uint32(1800)
+	if recheck := recheckFor(rank); rank > 0 && recheck > 0 {
+		status.Recheck = proto.Uint32(uint32(recheck / time.Second))
+	}
+	if want > 0 {
+		u.mu.Lock()
+		status.Sources = u.pickSourcesLocked(o.id, want, now)
+		u.mu.Unlock()
 	}
 	_ = o.stream.SetWriteDeadline(time.Now().Add(30 * time.Second))
 	err := protocol.WriteFrame(o.stream, status, true)
@@ -100,6 +105,7 @@ func (u *Uploader) attach(o *owner, addr netip.AddrPort, brief bool) (*SharedFil
 		u.active[o.id.peer] = true
 	}
 	u.owners[o.id.peer] = o
+	u.recordSourceLocked(o, addr, now)
 	for i, w := range u.waiting {
 		if w.id == o.id {
 			u.waiting[i].session = o.session
@@ -135,6 +141,13 @@ func (u *Uploader) detach(o *owner, hold bool) {
 		return
 	}
 	delete(u.owners, o.id.peer)
+	// A queued entry whose connection ends is kept 30 min (§12.5).
+	keep := time.Now().Add(entryGrace)
+	for i := range u.waiting {
+		if u.waiting[i].id.peer == o.id.peer && u.waiting[i].expires.Before(keep) {
+			u.waiting[i].expires = keep
+		}
+	}
 	if o.turn != nil {
 		delete(u.active, o.id.peer)
 		for i := range u.waiting {

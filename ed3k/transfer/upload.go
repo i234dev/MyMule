@@ -5,9 +5,9 @@ import (
 	"errors"
 	"io"
 	"net/netip"
-	"os"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -23,7 +23,28 @@ import (
 const (
 	maxRanges  = 16
 	maxWaiting = 256
+	// DefaultSlots is the upload slot count when none is configured; an
+	// uploader SHOULD offer at least 2 (§12.5).
+	DefaultSlots = 2
+	// Queued downloaders up to this rank stay connected (recheck 0); the
+	// others come back after comeBack.
+	connectedRanks = 16
+	comeBack       = 1800 * time.Second
+	// An entry is kept this long after the come-back time it was told, or
+	// after the connection of an entry told to stay connected ends (§12.5).
+	entryGrace = 30 * time.Minute
+	// Lingering hung reads per stream; beyond, a block counts as unreadable
+	// without a further read.
+	maxHungReads = 4
+	// §12.5: a slot with no outstanding range for this time is taken away.
+	slotIdle = 30 * time.Second
+	// §12.5: a changed have while a slot is held, at most once per this.
+	haveInterval = 5 * time.Minute
 )
+
+// diskTimeout: a block not read within this time is a hung disk (§12.2).
+// A variable for tests.
+var diskTimeout = 15 * time.Second
 
 type uploadID struct {
 	peer [identity.NodeIDSize]byte
@@ -40,7 +61,7 @@ type waitingUpload struct {
 	skip             bool
 	id               uploadID
 	address          netip.Addr
-	last             time.Time
+	expires          time.Time
 }
 
 // Uploader serves locally indexed complete files and bounds concurrent uploads.
@@ -58,10 +79,17 @@ type Uploader struct {
 	slots        int
 	named        bool
 	hashes       hashBudget
+	sources      map[filehash.Digest]map[nodeID]sourceRecord
+	sourcesSent  map[nodeID]time.Time
 }
 
+// NewUploader makes an uploader with the given slot count; 0 or less means
+// DefaultSlots.
 func NewUploader(slots int, named bool) *Uploader {
-	return &Uploader{owners: make(map[nodeID]*owner), switching: make(map[nodeID]bool), changed: make(chan struct{}), files: make(map[filehash.Digest]*SharedFile), active: make(map[[identity.NodeIDSize]byte]bool), slots: max(slots, 1), named: named}
+	if slots <= 0 {
+		slots = DefaultSlots
+	}
+	return &Uploader{owners: make(map[nodeID]*owner), switching: make(map[nodeID]bool), changed: make(chan struct{}), files: make(map[filehash.Digest]*SharedFile), active: make(map[[identity.NodeIDSize]byte]bool), slots: slots, named: named}
 }
 
 func (u *Uploader) Share(file *SharedFile) {
@@ -74,8 +102,47 @@ func (u *Uploader) Unshare(root filehash.Digest) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	delete(u.files, root)
+	delete(u.sources, root)
 	u.notify()
 	u.waiting = slices.DeleteFunc(u.waiting, func(entry waitingUpload) bool { return entry.id.root == root })
+}
+
+// Holds reports whether the peer with this derived user hash holds a queue
+// place or slot at this uploader, connected or not (§14.4).
+func (u *Uploader) Holds(user [16]byte) bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	for peer := range u.active {
+		if identity.ED2KUserHash(peer) == user {
+			return true
+		}
+	}
+	for peer := range u.owners {
+		if identity.ED2KUserHash(peer) == user {
+			return true
+		}
+	}
+	now := time.Now()
+	for _, w := range u.waiting {
+		if now.Before(w.expires) && identity.ED2KUserHash(w.id.peer) == user {
+			return true
+		}
+	}
+	return false
+}
+
+// recheckFor is the recheck told to a queued downloader at rank.
+func recheckFor(rank uint32) time.Duration {
+	if rank <= connectedRanks {
+		return 0
+	}
+	return comeBack
+}
+
+func (u *Uploader) pruneLocked(now time.Time) {
+	u.waiting = slices.DeleteFunc(u.waiting, func(entry waitingUpload) bool {
+		return !now.Before(entry.expires) && u.owners[entry.id.peer] == nil
+	})
 }
 
 func (u *Uploader) assign(id uploadID, address netip.Addr, now time.Time) (*SharedFile, uint32, wire.Error_Code) {
@@ -85,9 +152,7 @@ func (u *Uploader) assign(id uploadID, address netip.Addr, now time.Time) (*Shar
 }
 
 func (u *Uploader) assignLocked(id uploadID, address netip.Addr, now time.Time) (*SharedFile, uint32, wire.Error_Code) {
-	u.waiting = slices.DeleteFunc(u.waiting, func(entry waitingUpload) bool {
-		return !now.Before(entry.last.Add(time.Hour)) && u.owners[entry.id.peer] == nil
-	})
+	u.pruneLocked(now)
 	file := u.files[id.root]
 	if file == nil {
 		return nil, 0, wire.Error_NOT_FOUND
@@ -97,7 +162,15 @@ func (u *Uploader) assignLocked(id uploadID, address netip.Addr, now time.Time) 
 	}
 	index := slices.IndexFunc(u.waiting, func(entry waitingUpload) bool { return entry.id.peer == id.peer })
 	if index >= 0 && u.waiting[index].address != address {
-		return nil, 0, wire.Error_BUSY
+		// A queued downloader may come back from another address or
+		// family (§12.5); the new address must fit the address bounds.
+		old := u.waiting[index].address
+		u.waiting[index].address = netip.Addr{}
+		if !u.queueAddressAllowed(address) {
+			u.waiting[index].address = old
+			return nil, 0, wire.Error_BUSY
+		}
+		u.waiting[index].address = address
 	}
 	if index >= 0 && u.waiting[index].id.root != id.root {
 		if now.Sub(u.waiting[index].switched) < 30*time.Minute {
@@ -127,11 +200,11 @@ func (u *Uploader) assignLocked(id uploadID, address netip.Addr, now time.Time) 
 			return nil, 0, wire.Error_BUSY
 		}
 		index = len(u.waiting)
-		u.waiting = append(u.waiting, waitingUpload{id: id, address: address, last: now})
-	} else {
-		u.waiting[index].last = now
+		u.waiting = append(u.waiting, waitingUpload{id: id, address: address})
 	}
-	return file, uint32(index + 1), wire.Error_UNKNOWN
+	rank := uint32(index + 1)
+	u.waiting[index].expires = now.Add(recheckFor(rank) + entryGrace)
+	return file, rank, wire.Error_UNKNOWN
 }
 
 // Handler handles the file-stream branch of Session.ServeExchange.
@@ -153,7 +226,7 @@ func (u *Uploader) Handler(session *protocol.Session) protocol.FileHandler {
 		}
 		o := &owner{id: id, stream: stream, session: session}
 		o.updateRelays(request)
-		file, rank, err := u.attach(o, address, request.Brief)
+		file, rank, err := u.attach(o, address, request.Brief, request.WantSources)
 		if err != nil || file == nil {
 			return err
 		}
@@ -164,7 +237,7 @@ func (u *Uploader) Handler(session *protocol.Session) protocol.FileHandler {
 				stream.CancelRead(0)
 			}
 		}()
-		if rank > 16 {
+		if rank > connectedRanks {
 			return stream.Close()
 		}
 		if rank > 0 {
@@ -181,94 +254,91 @@ func (u *Uploader) Handler(session *protocol.Session) protocol.FileHandler {
 	}
 }
 
+// blockRange is one outstanding range of a BlockRequest (§12.2).
+type blockRange struct {
+	offset uint64
+	length uint32
+}
+
+// disk tracks reads of one stream that outlived diskTimeout.
+type disk struct {
+	hung     atomic.Int32
+	restored chan uint64 // pieces readable again
+}
+
+// serveFile serves a slot. A reader runs one frame ahead of the blocks being
+// sent, so ranges outstanding across BlockRequests are counted (§12.2) and
+// a FileRequest or BadBlock is read between blocks.
 func (u *Uploader) serveFile(ctx context.Context, stream *transport.Stream, file *SharedFile, id uploadID, address netip.Addr, o *owner, hold *bool) error {
-	idle := time.Now().Add(30 * time.Second)
+	idle := time.NewTimer(slotIdle)
+	defer idle.Stop()
 	recent := make(map[uint64]time.Time)
 	have := append([]byte{}, file.have...)
+	var pending []blockRange
+	lastHave := time.Now() // the granting FileStatus carried have
+	dirty := false
+	var haveDue <-chan time.Time
+	reads := &disk{restored: make(chan uint64, 64)}
+	sendHave := func() error {
+		lastHave, dirty, haveDue = time.Now(), false, nil
+		_ = stream.SetWriteDeadline(time.Now().Add(time.Minute))
+		return protocol.WriteFrame(stream, &wire.FileStatus{Have: slices.Clone(have)}, true)
+	}
+	if o.read == nil {
+		o.read = readNext(stream)
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := stream.SetReadDeadline(idle); err != nil {
-			return err
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
 		if !u.current(o) {
 			return stream.Close()
 		}
-		var frame protocol.Frame
-		var err error
-		if o.read != nil {
-			res := <-o.read
-			frame, err = res.frame, res.err
-			o.read = nil
-		} else {
-			frame, err = protocol.ReadFrame(stream)
-		}
-		if !u.current(o) {
-			return stream.Close()
-		}
-		if errors.Is(err, os.ErrDeadlineExceeded) && ctx.Err() == nil {
-			return u.rotate(stream, id, address)
-		}
-		if err == nil {
-			_ = stream.SetWriteDeadline(time.Now().Add(time.Minute))
-		}
-		if err != nil {
-			*hold = true
-		}
-		if err == io.EOF {
-			return stream.Close()
-		}
-		if err != nil {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		switch frame.Type {
-		case protocol.TypeFileRequest:
-			next := new(wire.FileRequest)
-			if err := frame.Decode(next); err != nil {
-				return finishError(stream, wire.Error_MALFORMED)
+		// Pieces readable again go out in a have update, at most once
+		// per haveInterval (§12.5).
+		for drained := false; !drained; {
+			select {
+			case piece := <-reads.restored:
+				for uint64(len(have)) <= piece/8 {
+					have = append(have, 0xff)
+				}
+				have[piece/8] |= 1 << (piece % 8)
+				dirty = true
+			default:
+				drained = true
 			}
-			if !o.updateRelays(next) {
-				return finishError(stream, wire.Error_MALFORMED)
+		}
+		if dirty {
+			if wait := haveInterval - time.Since(lastHave); wait <= 0 {
+				if err := sendHave(); err != nil {
+					return err
+				}
+			} else if haveDue == nil {
+				haveDue = time.After(wait)
 			}
-			if next.Done {
-				return stream.Close()
-			}
-		case protocol.TypeHashRequest:
-			if done, err := u.sendProof(stream, frame, file, id, address); done || err != nil {
-				return err
-			}
-		case protocol.TypeBlockRequest:
-			request := new(wire.BlockRequest)
-			if err := frame.Decode(request); err != nil || !validRanges(request, file.Size()) {
-				return finishError(stream, wire.Error_MALFORMED)
-			}
-			if len(request.Offset) > maxRanges {
-				return finishError(stream, wire.Error_DENIED)
-			}
-			for i, offset := range request.Offset {
-				if !u.current(o) {
-					return stream.Close()
+		}
+		var result readResult
+		if len(pending) > 0 {
+			select {
+			case result = <-o.read:
+			default:
+				r := pending[0]
+				pending = pending[1:]
+				if len(pending) == 0 {
+					idle.Reset(slotIdle)
 				}
 				if u.turnOver(time.Since(o.turn.start), o.turn.bytes.Load()) {
 					return u.rotate(stream, id, address)
 				}
-				if !hasPiece(have, offset) {
-					if err := protocol.WriteFrame(stream, &wire.FileStatus{Have: have}, true); err != nil {
+				if !hasPiece(have, r.offset) {
+					if err := sendHave(); err != nil {
 						return err
 					}
 					continue
 				}
-				block := make([]byte, request.Length[i])
-				if n, err := file.reader.ReadAt(block, int64(offset)); n != len(block) || err != nil && !errors.Is(err, io.EOF) ||
-					file.tree.VerifyBlock(offset/filehash.BlockSize, block) != nil {
-					piece := offset / filehash.PieceSize
+				block, ok := readVerified(file, r, reads)
+				if !ok {
+					piece := r.offset / filehash.PieceSize
 					if piece/8 >= 512<<10 {
 						return finishError(stream, wire.Error_DENIED)
 					}
@@ -276,38 +346,89 @@ func (u *Uploader) serveFile(ctx context.Context, stream *transport.Stream, file
 						have = append(have, 0xff)
 					}
 					have[piece/8] &^= 1 << (piece % 8)
-					if err := protocol.WriteFrame(stream, &wire.FileStatus{Have: have}, true); err != nil {
+					if err := sendHave(); err != nil {
 						return err
 					}
 					continue
 				}
-				if err := protocol.WriteFrame(stream, &wire.Block{Offset: offset, Size: uint32(len(block))}, false); err != nil {
+				_ = stream.SetWriteDeadline(time.Now().Add(time.Minute))
+				if err := protocol.WriteFrame(stream, &wire.Block{Offset: r.offset, Size: uint32(len(block))}, false); err != nil {
 					return err
 				}
 				if err := writeBlock(stream, block); err != nil {
 					return err
 				}
 				o.turn.bytes.Add(uint64(len(block)))
-				if len(recent) >= 32768 {
-					for off, at := range recent {
-						if time.Since(at) >= 10*time.Minute {
-							delete(recent, off)
-						}
-					}
-					if len(recent) >= 32768 {
-						for off := range recent {
-							delete(recent, off)
-							break
-						}
-					}
-				}
-				recent[offset] = time.Now()
-				idle = time.Now().Add(30 * time.Second)
+				remember(recent, r.offset)
+				continue
 			}
+		} else {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-idle.C:
+				return u.rotate(stream, id, address)
+			case piece := <-reads.restored:
+				reads.restored <- piece // handled at the top of the loop
+				continue
+			case <-haveDue:
+				haveDue = nil
+				continue
+			case result = <-o.read:
+			}
+		}
+		o.read = nil
+		if !u.current(o) {
+			return stream.Close()
+		}
+		_ = stream.SetWriteDeadline(time.Now().Add(time.Minute))
+		if result.err != nil {
+			*hold = true
+			if result.err == io.EOF {
+				return stream.Close()
+			}
+			return result.err
+		}
+		frame := result.frame
+		switch frame.Type {
+		case protocol.TypeFileRequest:
+			next := new(wire.FileRequest)
+			if err := frame.Decode(next); err != nil || !o.updateRelays(next) {
+				return u.refuse(stream, o, wire.Error_MALFORMED)
+			}
+			if next.Done {
+				return stream.Close()
+			}
+			if next.WantSources > 0 {
+				if err := u.answerSources(stream, id, next.WantSources, time.Now()); err != nil {
+					return err
+				}
+			}
+		case protocol.TypeHashRequest:
+			if done, err := u.sendProof(stream, frame, file, id, address, false); done || err != nil {
+				return err
+			}
+		case protocol.TypeBlockRequest:
+			request := new(wire.BlockRequest)
+			if err := frame.Decode(request); err != nil || !validRanges(request, file.Size()) {
+				return u.refuse(stream, o, wire.Error_MALFORMED)
+			}
+			for _, offset := range request.Offset {
+				if slices.ContainsFunc(pending, func(r blockRange) bool { return r.offset == offset }) {
+					return u.refuse(stream, o, wire.Error_MALFORMED)
+				}
+			}
+			if len(pending)+len(request.Offset) > maxRanges {
+				return u.refuse(stream, o, wire.Error_DENIED)
+			}
+			for i, offset := range request.Offset {
+				pending = append(pending, blockRange{offset, request.Length[i]})
+			}
+			idle.Stop()
 		case protocol.TypeBadBlock:
 			report := new(wire.BadBlock)
 			if err := frame.Decode(report); err != nil {
-				return finishError(stream, wire.Error_MALFORMED)
+				return u.refuse(stream, o, wire.Error_MALFORMED)
 			}
 			u.report(file, id, report.Offset, recent, time.Now())
 		case protocol.TypeError:
@@ -315,7 +436,87 @@ func (u *Uploader) serveFile(ctx context.Context, stream *transport.Stream, file
 		default:
 			return finishError(stream, wire.Error_UNSUPPORTED)
 		}
+		o.read = readNext(stream)
 	}
+}
+
+// readVerified reads and checks one block. A read not done within
+// diskTimeout counts as unreadable; if it completes later with good data,
+// the piece is offered again (§12.2: set again once readable).
+func readVerified(file *SharedFile, r blockRange, reads *disk) ([]byte, bool) {
+	if reads.hung.Load() >= maxHungReads {
+		return nil, false
+	}
+	done := make(chan []byte, 1)
+	go func() {
+		block := make([]byte, r.length)
+		n, err := file.reader.ReadAt(block, int64(r.offset))
+		if n != len(block) || err != nil && !errors.Is(err, io.EOF) ||
+			file.tree.VerifyBlock(r.offset/filehash.BlockSize, block) != nil {
+			block = nil
+		}
+		done <- block
+	}()
+	timer := time.NewTimer(diskTimeout)
+	defer timer.Stop()
+	select {
+	case block := <-done:
+		return block, block != nil
+	case <-timer.C:
+		reads.hung.Add(1)
+		go func() {
+			block := <-done
+			reads.hung.Add(-1)
+			if block != nil {
+				select {
+				case reads.restored <- r.offset / filehash.PieceSize:
+				default:
+				}
+			}
+		}()
+		return nil, false
+	}
+}
+
+func remember(recent map[uint64]time.Time, offset uint64) {
+	if len(recent) >= 32768 {
+		for off, at := range recent {
+			if time.Since(at) >= 10*time.Minute {
+				delete(recent, off)
+			}
+		}
+		if len(recent) >= 32768 {
+			for off := range recent {
+				delete(recent, off)
+				break
+			}
+		}
+	}
+	recent[offset] = time.Now()
+}
+
+// refuse ends a slot's stream with an error; the queue entry is kept
+// 30 min, as after a lost connection (§12.2).
+func (u *Uploader) refuse(stream *transport.Stream, o *owner, code wire.Error_Code) error {
+	address, err := endpoint.UDP(o.session.RemoteAddr())
+	if err == nil {
+		u.requeue(o, address, time.Now().Add(entryGrace), false)
+	}
+	return finishError(stream, code)
+}
+
+// requeue puts a slot holder back at the end of the queue.
+func (u *Uploader) requeue(o *owner, ep netip.AddrPort, expires time.Time, skip bool) (uint32, bool) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.owners[o.id.peer] != o || slices.ContainsFunc(u.waiting, func(w waitingUpload) bool { return w.id.peer == o.id.peer }) {
+		return 0, false
+	}
+	if len(u.waiting) >= maxWaiting || !u.queueAddressAllowed(ep.Addr()) {
+		return 0, false
+	}
+	u.waiting = append(u.waiting, waitingUpload{id: o.id, address: ep.Addr(), expires: expires, session: o.session, endpoint: ep, skip: skip, relays4: o.relays4, relays6: o.relays6})
+	return uint32(len(u.waiting)), true
 }
 
 func validRanges(r *wire.BlockRequest, size uint64) bool {
@@ -356,22 +557,26 @@ func (u *Uploader) turnOver(age time.Duration, sent uint64) bool {
 	return len(u.waiting) > 0
 }
 
+// rotate takes the slot away: the downloader goes to the end of the queue,
+// skipped while others wait, and comes back after comeBack unless offered a
+// slot first (RunOffers offers skipped entries when slots stay free).
 func (u *Uploader) rotate(stream *transport.Stream, id uploadID, address netip.Addr) error {
 	u.mu.Lock()
-	if len(u.waiting) >= maxWaiting || !u.queueAddressAllowed(address) {
-		u.mu.Unlock()
-		return finishError(stream, wire.Error_BUSY)
-	}
 	o := u.owners[id.peer]
+	u.mu.Unlock()
 	if o == nil || o.stream != stream {
-		u.mu.Unlock()
 		return stream.Close()
 	}
 	ep, _ := endpoint.UDP(o.session.RemoteAddr())
-	u.waiting = append(u.waiting, waitingUpload{id: id, address: address, last: time.Now(), session: o.session, endpoint: ep, skip: true, relays4: o.relays4, relays6: o.relays6})
-	rank := uint32(len(u.waiting))
-	u.mu.Unlock()
-	if err := protocol.WriteFrame(stream, &wire.FileStatus{Rank: &rank, Recheck: proto.Uint32(1800)}, false); err != nil {
+	if !ep.IsValid() {
+		ep = netip.AddrPortFrom(address, 0)
+	}
+	rank, ok := u.requeue(o, ep, time.Now().Add(comeBack+entryGrace), true)
+	if !ok {
+		return finishError(stream, wire.Error_BUSY)
+	}
+	_ = stream.SetWriteDeadline(time.Now().Add(time.Minute))
+	if err := protocol.WriteFrame(stream, &wire.FileStatus{Rank: &rank, Recheck: proto.Uint32(uint32(comeBack / time.Second))}, false); err != nil {
 		return err
 	}
 	return stream.Close()

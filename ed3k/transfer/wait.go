@@ -94,7 +94,7 @@ func (u *Uploader) wait(ctx context.Context, o *owner, ip netip.Addr, file *Shar
 			}
 			switch result.frame.Type {
 			case protocol.TypeHashRequest:
-				if done, err := u.sendProof(stream, result.frame, file, id, ip); done || err != nil {
+				if done, err := u.sendProof(stream, result.frame, file, id, ip, true); done || err != nil {
 					return nil, err
 				}
 			case protocol.TypeFileRequest:
@@ -115,7 +115,7 @@ func (u *Uploader) wait(ctx context.Context, o *owner, ip netip.Addr, file *Shar
 					return nil, stream.Close()
 				}
 				if req.WantSources > 0 {
-					if err := protocol.WriteFrame(stream, &wire.FileStatus{}, false); err != nil {
+					if err := u.answerSources(stream, id, req.WantSources, time.Now()); err != nil {
 						return nil, err
 					}
 				}
@@ -132,8 +132,8 @@ func (u *Uploader) wait(ctx context.Context, o *owner, ip netip.Addr, file *Shar
 }
 
 // sendProof is shared by queued and active peers. BUSY and NOT_FOUND are
-// recoverable hash errors and never close the exchange.
-func (u *Uploader) sendProof(stream *transport.Stream, frame protocol.Frame, file *SharedFile, id uploadID, address netip.Addr) (bool, error) {
+// recoverable hash errors and never close the exchange (§12.4).
+func (u *Uploader) sendProof(stream *transport.Stream, frame protocol.Frame, file *SharedFile, id uploadID, address netip.Addr, queued bool) (bool, error) {
 	request := new(wire.HashRequest)
 	if frame.Decode(request) != nil {
 		return true, finishError(stream, wire.Error_MALFORMED)
@@ -148,15 +148,20 @@ func (u *Uploader) sendProof(stream *transport.Stream, frame protocol.Frame, fil
 	}
 	_ = stream.SetWriteDeadline(time.Now().Add(30 * time.Second))
 	defer stream.SetWriteDeadline(time.Time{})
-	if !u.hashes.charge(id, address, n, count, u.named, time.Now()) {
+	if queued && count > filehash.MaxQueuedHashCount {
+		// No fault: a lower count fits at once.
 		return false, protocol.WriteFrame(stream, &wire.Error{Code: wire.Error_BUSY}, false)
 	}
+	// Values not held are refused before anything is charged.
 	proof, err := file.tree.Proof(request.First, request.Count)
 	if errors.Is(err, filehash.ErrUnavailable) {
 		return false, protocol.WriteFrame(stream, &wire.Error{Code: wire.Error_NOT_FOUND}, false)
 	}
 	if err != nil {
 		return true, finishError(stream, wire.Error_MALFORMED)
+	}
+	if ok, retry := u.hashes.charge(id, address, n, count, u.named, time.Now()); !ok {
+		return false, protocol.WriteFrame(stream, &wire.Error{Code: wire.Error_BUSY, RetryAfter: retry}, false)
 	}
 	return false, protocol.WriteFrame(stream, proof, true)
 }

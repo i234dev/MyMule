@@ -3,6 +3,7 @@ package nat
 
 import (
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -19,14 +20,25 @@ const (
 	Symmetric
 )
 
-const observationLifetime = time.Hour
+const (
+	observationLifetime = time.Hour        // §9.2: counted reports, PROBE and unasked evidence
+	movedWindow         = 10 * time.Minute // §9.2 Address moved
+	leadReports         = 3
+)
 
 type observation struct {
 	endpoint netip.AddrPort
 	at       time.Time
 }
 
-// State reports the endpoint and address that currently have the lead.
+type siteTime struct {
+	site netip.Prefix
+	at   time.Time
+}
+
+func (s siteTime) valid() bool { return s.site.IsValid() }
+
+// State reports the class and the endpoint or address adopted as own.
 type State struct {
 	Class    Class
 	Endpoint netip.AddrPort
@@ -34,17 +46,27 @@ type State struct {
 }
 
 type family struct {
-	open, miss bool
-	first      netip.Prefix
-	since      time.Time
-	reports    map[netip.Prefix]observation
-	last       State
-	lastReport time.Time
-	declared   netip.AddrPort
+	reports map[netip.Prefix]observation
+	// adopted holds the class from the current leads and the endpoint and
+	// address that last had the lead. Without a lead all of it is retained
+	// (§9.2 Retention while quiet).
+	adopted  State
+	changes  uint64
+	signal   time.Time
+	declared netip.AddrPort
+
+	open        bool
+	first       siteTime // first PROBE of a pending pair of tests
+	miss        siteTime // first test of an open node that got no PROBE
+	unasked     []siteTime
+	lastUnasked time.Time
 }
 
 // Observer keeps at most one recent report per remote site and family.
+// Named must be set before use in a named network (§9.2: a private address is
+// its own site there).
 type Observer struct {
+	Named  bool
 	mu     sync.Mutex
 	v4, v6 family
 }
@@ -80,6 +102,22 @@ func (o *Observer) Observe(session *protocol.Session, now time.Time) bool {
 	return err == nil && o.record(peer, observed, now)
 }
 
+func reportSite(ip netip.Addr) netip.Prefix {
+	if ip.Is6() {
+		return netip.PrefixFrom(ip, 48).Masked()
+	}
+	return netip.PrefixFrom(ip, 24).Masked()
+}
+
+// site is the ip-diversity site of a peer; in a named network a private
+// address is its own site (§9.2).
+func (o *Observer) site(ip netip.Addr) netip.Prefix {
+	if o.Named && endpoint.Private(ip) {
+		return netip.PrefixFrom(ip, ip.BitLen())
+	}
+	return reportSite(ip)
+}
+
 func (o *Observer) record(peer, observed netip.AddrPort, now time.Time) bool {
 	if !endpoint.Allowed(peer, false) || !endpoint.Allowed(observed, false) || peer.Addr().Is6() != observed.Addr().Is6() {
 		return false
@@ -90,49 +128,29 @@ func (o *Observer) record(peer, observed netip.AddrPort, now time.Time) bool {
 	if f.reports == nil {
 		f.reports = make(map[netip.Prefix]observation)
 	}
-	for site, report := range f.reports {
-		if now.Sub(report.at) > observationLifetime {
-			delete(f.reports, site)
-		}
-	}
-	mask := 24
-	if peer.Addr().Is6() {
-		mask = 48
-	}
-	site := netip.PrefixFrom(peer.Addr(), mask).Masked()
+	f.prune(now)
+	site := reportSite(peer.Addr())
 	previous, exists := f.reports[site]
 	if exists && previous.at.After(now) || !exists && len(f.reports) >= 4096 {
 		return false
 	}
 	f.reports[site] = observation{observed, now}
-	if now.After(f.lastReport) {
-		f.lastReport = now
-	}
-	oldEndpoint := f.last.Endpoint
-	f.last = f.classify(now)
-	if oldEndpoint != f.last.Endpoint {
-		f.open = false
-		f.miss = false
-		f.first = netip.Prefix{}
-	}
+	f.update(now)
 	return true
 }
 
-func (o *Observer) State(ipv6 bool, now time.Time) State {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	f := o.forFamily(ipv6)
-	if f.declared.IsValid() {
-		return State{Open, f.declared, f.declared.Addr()}
+func (f *family) prune(now time.Time) {
+	for site, report := range f.reports {
+		if now.Sub(report.at) > observationLifetime {
+			delete(f.reports, site)
+		}
 	}
-	if !f.lastReport.IsZero() && now.Sub(f.lastReport) > observationLifetime {
-		return f.current()
-	}
-	f.last = f.classify(now)
-	return f.current()
 }
 
-func (f *family) classify(now time.Time) State {
+// update applies Address moved, then the lead rule. Without a lead the
+// adopted endpoint or address stays.
+func (f *family) update(now time.Time) {
+	f.moved(now)
 	byEndpoint := make(map[netip.AddrPort]int)
 	byAddress := make(map[netip.Addr]int)
 	for _, report := range f.reports {
@@ -142,13 +160,71 @@ func (f *family) classify(now time.Time) State {
 		byEndpoint[report.endpoint]++
 		byAddress[report.endpoint.Addr()]++
 	}
+	next := f.adopted
 	if ep, ok := lead(byEndpoint); ok {
-		return State{Cone, ep, ep.Addr()}
+		next = State{Cone, ep, ep.Addr()}
+	} else if addr, ok := lead(byAddress); ok {
+		// Symmetric. The adopted endpoint stays unless another address
+		// took the lead: only an endpoint or address taking the lead
+		// replaces it (§9.2 Retention while quiet).
+		next.Class = Symmetric
+		if addr != next.Address {
+			next = State{Class: Symmetric, Address: addr}
+		}
 	}
-	if addr, ok := lead(byAddress); ok {
-		return State{Class: Symmetric, Address: addr}
+	if next != f.adopted {
+		if next.Endpoint != f.adopted.Endpoint || next.Address != f.adopted.Address {
+			f.changes++
+			f.first = siteTime{}
+		}
+		f.adopted = next
 	}
-	return State{}
+}
+
+// moved implements §9.2 Address moved: within 10 min of a local network
+// signal, the 3 newest counted reports, all after the signal, naming one
+// endpoint (or, for a symmetric node, one address) other than the adopted
+// one, make older reports naming others stop counting.
+func (f *family) moved(now time.Time) {
+	if f.adopted.Class == Unknown || f.signal.IsZero() || now.Sub(f.signal) > movedWindow || now.Before(f.signal) {
+		return
+	}
+	var newest []observation
+	for _, report := range f.reports {
+		if now.Sub(report.at) <= observationLifetime {
+			newest = append(newest, report)
+		}
+	}
+	if len(newest) < leadReports {
+		return
+	}
+	slices.SortFunc(newest, func(a, b observation) int { return b.at.Compare(a.at) })
+	cut := leadReports
+	for cut < len(newest) && newest[cut].at.Equal(newest[leadReports-1].at) {
+		cut++ // tie at the third report: all of that time count as newest
+	}
+	newest = newest[:cut]
+	sameEndpoint, sameAddress := true, true
+	for _, report := range newest {
+		if !report.at.After(f.signal) {
+			return
+		}
+		sameEndpoint = sameEndpoint && report.endpoint == newest[0].endpoint
+		sameAddress = sameAddress && report.endpoint.Addr() == newest[0].endpoint.Addr()
+	}
+	keep := func(report observation) bool { return report.endpoint == newest[0].endpoint }
+	switch {
+	case sameEndpoint && newest[0].endpoint != f.adopted.Endpoint:
+	case !sameEndpoint && sameAddress && f.adopted.Class == Symmetric && newest[0].endpoint.Addr() != f.adopted.Address:
+		keep = func(report observation) bool { return report.endpoint.Addr() == newest[0].endpoint.Addr() }
+	default:
+		return
+	}
+	for site, report := range f.reports {
+		if !keep(report) {
+			delete(f.reports, site)
+		}
+	}
 }
 
 func lead[T comparable](reports map[T]int) (T, bool) {
@@ -161,50 +237,154 @@ func lead[T comparable](reports map[T]int) (T, bool) {
 			second = count
 		}
 	}
-	return winner, first >= 3 && first >= 2*second
+	return winner, first >= leadReports && first >= 2*second
 }
 
-func (f *family) current() State {
-	s := f.last
+func (o *Observer) State(ipv6 bool, now time.Time) State {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	f := o.forFamily(ipv6)
+	if f.declared.IsValid() {
+		return State{Open, f.declared, f.declared.Addr()}
+	}
+	s := f.adopted
 	if f.open {
 		s.Class = Open
 	}
 	return s
 }
 
-// Probe records only completed tests with a prober requested. The caller
-// excludes sources with a recent outbound mapping before reporting success.
+// Changes counts adopted endpoint or address changes in a family; a change
+// is an own address change (§9.2, §9.5, §10.4).
+func (o *Observer) Changes(ipv6 bool) uint64 {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.forFamily(ipv6).changes
+}
+
+// Signal records a local network signal in a family (§9.2 Address moved):
+// a local address, link or network change, end of offline, resume from
+// sleep or a port mapping change.
+func (o *Observer) Signal(ipv6 bool, now time.Time) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.forFamily(ipv6).signal = now
+}
+
+// Advertised returns the endpoint to advertise in a family (§9.2 Advertised
+// endpoint): the adopted endpoint; else the best-known address with the
+// socket's port; else the socket's own address if acceptable. socket is the
+// local socket address (its port is used in both families, §8.2 (2)).
+func (o *Observer) Advertised(ipv6 bool, socket netip.AddrPort, now time.Time) netip.AddrPort {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	f := o.forFamily(ipv6)
+	if f.declared.IsValid() {
+		return f.declared
+	}
+	if f.adopted.Endpoint.IsValid() {
+		return f.adopted.Endpoint
+	}
+	address := f.adopted.Address
+	if !address.IsValid() {
+		counts := make(map[netip.Addr]int)
+		newest := make(map[netip.Addr]time.Time)
+		for _, report := range f.reports {
+			if now.Sub(report.at) > observationLifetime {
+				continue
+			}
+			a := report.endpoint.Addr()
+			counts[a]++
+			if report.at.After(newest[a]) {
+				newest[a] = report.at
+			}
+		}
+		for a, count := range counts {
+			if count > counts[address] || count == counts[address] && newest[a].After(newest[address]) {
+				address = a
+			}
+		}
+	}
+	if address.IsValid() && socket.Port() != 0 {
+		return netip.AddrPortFrom(address, socket.Port())
+	}
+	local := netip.AddrPortFrom(socket.Addr().Unmap(), socket.Port())
+	if local.Addr().Is6() == ipv6 && endpoint.Allowed(local, o.Named) {
+		return local
+	}
+	return netip.AddrPort{}
+}
+
+// Probe records a completed test whose prober was asked (ok = true):
+// received reports whether a PROBE from a host the node had not sent to in
+// 60 min arrived (§9.3 step 5). peer is A; tests count only when asked of A
+// in different sites. The result is the delay before the next test.
 func (o *Observer) Probe(peer netip.AddrPort, received bool, now time.Time) time.Duration {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	f := o.forFamily(peer.Addr().Is6())
-	bits := 24
-	if peer.Addr().Is6() {
-		bits = 48
-	}
-	site := netip.PrefixFrom(peer.Addr(), bits).Masked()
+	site := o.site(peer.Addr())
 	if received {
-		f.miss = false
-		if !f.open {
-			if !f.first.IsValid() || now.Sub(f.since) > time.Hour {
-				f.first = site
-				f.since = now
-				return 0
-			}
-			if site == f.first {
-				return 30 * time.Second
-			}
+		f.miss = siteTime{}
+		if f.open {
+			return time.Hour
+		}
+		if f.first.valid() && now.Sub(f.first.at) <= observationLifetime && f.first.site != site {
 			f.open = true
+			f.first = siteTime{}
+			return time.Hour
 		}
-	} else if f.open {
-		if !f.miss || site == f.first {
-			f.miss = true
-			f.first = site
-			return 5 * time.Minute
+		if !f.first.valid() || now.Sub(f.first.at) > observationLifetime {
+			f.first = siteTime{site, now}
 		}
-		f.open = false
-		f.miss = false
-		f.first = netip.Prefix{}
+		return 0 // the second test at once, of a peer in another site
 	}
+	if !f.open {
+		return time.Hour
+	}
+	if f.miss.valid() && f.lastUnasked.After(f.miss.at) {
+		f.miss = siteTime{} // an unasked connection since the first miss
+	}
+	if !f.miss.valid() || f.miss.site == site {
+		f.miss = siteTime{site, now}
+		return 5 * time.Minute
+	}
+	f.open = false
+	f.miss = siteTime{}
+	f.first = siteTime{}
 	return time.Hour
+}
+
+// Unasked records a direct connection completing from a host the node sent
+// nothing to in the last 60 min (§9.2 Unasked connections). Two from
+// different sites within 60 min are evidence for open.
+func (o *Observer) Unasked(peer netip.AddrPort, now time.Time) {
+	if !endpoint.Allowed(peer, o.Named) {
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	f := o.forFamily(peer.Addr().Is6())
+	site := o.site(peer.Addr())
+	f.unasked = slices.DeleteFunc(f.unasked, func(e siteTime) bool {
+		return now.Sub(e.at) > observationLifetime || e.site == site
+	})
+	if len(f.unasked) > 0 {
+		f.open = true
+		f.miss = siteTime{}
+	}
+	if len(f.unasked) >= 16 {
+		f.unasked = f.unasked[1:]
+	}
+	f.unasked = append(f.unasked, siteTime{site, now})
+	if now.After(f.lastUnasked) {
+		f.lastUnasked = now
+	}
+}
+
+// UnaskedAt returns when the last unasked connection arrived in a family.
+func (o *Observer) UnaskedAt(ipv6 bool) time.Time {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.forFamily(ipv6).lastUnasked
 }

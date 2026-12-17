@@ -144,9 +144,13 @@ func busyClose(err error) bool {
 	return errors.As(err, &closed) && closed.Remote && transport.ReadCloseCode(closed.ErrorCode) == transport.CodeBusy
 }
 
+// outcome counts a request's result for the contact (§10.2). An Error answer
+// neither counts nor resets; nor does a dial the local transport refused
+// because the peer is already connected in that family (the contact is
+// alive, the inbound connection just cannot be used from here).
 func (t *Table) outcome(ctx context.Context, c Contact, answer *wire.KadAnswer, err error) {
 	var remote *protocol.RemoteError
-	if ctx.Err() == nil && !errors.As(err, &remote) {
+	if ctx.Err() == nil && !errors.As(err, &remote) && !errors.Is(err, transport.ErrPeerConnected) {
 		t.report(c, answer != nil, time.Now())
 	}
 }

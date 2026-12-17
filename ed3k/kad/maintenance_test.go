@@ -4,6 +4,8 @@ import (
 	"net/netip"
 	"testing"
 	"time"
+
+	"mymule/ed3k/transport"
 )
 
 func TestMaintenance(t *testing.T) {
@@ -76,5 +78,15 @@ func TestEmptyBucketRefreshed(t *testing.T) {
 	tab.refresh[40] = now
 	if _, targets := tab.dueWork(now); len(targets) != 0 {
 		t.Fatal("refresh far past the occupied buckets", targets)
+	}
+}
+
+func TestPeerConnectedIsNoFailedAttempt(t *testing.T) {
+	tab := NewTable(ID{}, false, true)
+	c := Contact{ID{1}, netip.MustParseAddrPort("127.0.0.1:42")}
+	tab.insert(tableEntry{contact: c})
+	tab.outcome(t.Context(), c, nil, transport.ErrPeerConnected)
+	if !tab.entries[0].failed.IsZero() {
+		t.Fatal("refused local dial counted as failed attempt")
 	}
 }

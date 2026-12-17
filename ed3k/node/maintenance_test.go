@@ -1,11 +1,19 @@
 package node
 
 import (
+	"bufio"
+	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -57,5 +65,82 @@ func TestRejectUnsafeSeed(t *testing.T) {
 	n.socket.mu.Unlock()
 	if n.socket.fresh(ip, time.Now()) {
 		t.Fatal("outbound NAT mapping used as evidence")
+	}
+}
+
+// Review K11: at most 200 saved contacts in all, from both families.
+func TestSavedContactsInAll(t *testing.T) {
+	var families [2][]kad.Contact
+	for i := range 300 {
+		families[0] = append(families[0], kad.Contact{ID: kad.ID{0, byte(i), byte(i >> 8)}})
+		families[1] = append(families[1], kad.Contact{ID: kad.ID{1, byte(i), byte(i >> 8)}})
+	}
+	saved := pickSaved(families)
+	v6 := 0
+	for _, c := range saved {
+		v6 += int(c.ID[0])
+	}
+	if len(saved) != 200 || v6 != 100 {
+		t.Fatal(len(saved), v6)
+	}
+}
+
+// Review K11: node lists are fetched while the table holds fewer than 10
+// contacts, also when a seed authenticated.
+func TestFetchBelowTenContacts(t *testing.T) {
+	n, _ := testNode(t, false)
+	_, seed := testNode(t, true)
+	var warnings []error
+	d := Discovery{Seeds: []kad.Contact{seed}, Sources: []SeedSource{{"http://example.invalid/", make(ed25519.PublicKey, 32)}}}
+	js := joinState{delay: 5 * time.Minute}
+	n.firstContact(t.Context(), d, &js, nil, func(err error) {
+		if err != nil {
+			warnings = append(warnings, err)
+		}
+	})
+	if js.nextFetch.IsZero() || !slices.ContainsFunc(warnings, func(err error) bool { return errors.Is(err, kad.ErrNodeFile) }) {
+		t.Fatal("no fetch with fewer than 10 contacts", warnings)
+	}
+}
+
+// Review K11: node list fetches follow the user's proxy.
+func TestFetchFollowsProxy(t *testing.T) {
+	n, _ := testNode(t, false)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	got := make(chan string, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		line, _ := bufio.NewReader(conn).ReadString('\n')
+		got <- line
+	}()
+	proxy := func(*http.Request) (*url.URL, error) { return &url.URL{Scheme: "http", Host: ln.Addr().String()}, nil }
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	n.fetchVia(ctx, SeedSource{"https://example.com/nodes.ed3knod", make(ed25519.PublicKey, 32)}, proxy)
+	select {
+	case line := <-got:
+		if !strings.HasPrefix(line, "CONNECT example.com:443") {
+			t.Fatal(line)
+		}
+	case <-ctx.Done():
+		t.Fatal("proxy not used")
+	}
+	if _, err := n.fetchVia(ctx, SeedSource{"https://127.0.0.1/", make(ed25519.PublicKey, 32)}, proxy); err == nil {
+		t.Fatal("private target through a proxy")
+	}
+}
+
+func TestOwnEndpointSkipped(t *testing.T) {
+	n, self := testNode(t, true)
+	if !n.ownEndpoint(self.Endpoint) || n.ownEndpoint(netip.MustParseAddrPort("127.0.0.1:1")) {
+		t.Fatal("own endpoint")
 	}
 }

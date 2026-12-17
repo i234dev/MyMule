@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
 	"net/netip"
 	"time"
 
@@ -64,7 +65,7 @@ func (n *Node) bootstrapFamily(ctx context.Context, ipv6 bool, lists [][]kad.Con
 				contact := list[positions[i]]
 				positions[i]++
 				ip := contact.Endpoint.Addr()
-				if ip.Is6() != ipv6 || contact.ID == n.id || dialled[contact.ID] ||
+				if ip.Is6() != ipv6 || contact.ID == n.id || n.ownEndpoint(contact.Endpoint) || dialled[contact.ID] ||
 					!endpoint.Allowed(contact.Endpoint, n.config.NetworkName != "") {
 					continue
 				}
@@ -126,4 +127,62 @@ func (n *Node) bootstrapFamily(ctx context.Context, ipv6 bool, lists [][]kad.Con
 		}
 	}
 	return out, nil
+}
+
+// ownEndpoint reports one of this node's adopted public endpoints: a list it
+// wrote itself names it, and such an entry is never dialled (bootstrap.md §4).
+func (n *Node) ownEndpoint(ep netip.AddrPort) bool {
+	if ep == n.config.Address4 || ep == n.config.Address6 {
+		return true
+	}
+	state := n.observed.State(ep.Addr().Is6(), time.Now())
+	return state.Endpoint.IsValid() && state.Endpoint == ep
+}
+
+// joinState carries first contact between rounds of Maintain.
+type joinState struct {
+	next, nextFetch time.Time
+	delay           time.Duration // rejoin back-off
+	fetched         [][]kad.Contact
+}
+
+// verifiedContacts counts routing-table contacts of both families, up to 10
+// each: every table contact is a verified ROUTER (§10.2).
+func (n *Node) verifiedContacts() int {
+	return len(n.routing.Table(false).Closest(n.id, 10)) + len(n.routing.Table(true).Closest(n.id, 10))
+}
+
+// firstContact tries saved contacts, the shipped seeds and earlier lists,
+// then fetches node lists when the table still holds fewer than 10 verified
+// ROUTER contacts, at most once per 6 h (bootstrap.md §1, review K11): a
+// seed that answers no longer prevents the fetch.
+func (n *Node) firstContact(ctx context.Context, d Discovery, js *joinState, cached []kad.Contact, warn func(error)) {
+	lists := append([][]kad.Contact{cached, d.Seeds}, js.fetched...)
+	_, err := n.Bootstrap(ctx, lists...)
+	now := time.Now()
+	if n.verifiedContacts() < 10 && len(d.Sources) > 0 && !now.Before(js.nextFetch) {
+		js.nextFetch = now.Add(6 * time.Hour)
+		var fresh [][]kad.Contact
+		for _, i := range rand.Perm(len(d.Sources)) {
+			contacts, e := n.fetchVia(ctx, d.Sources[i], d.Proxy)
+			warn(e)
+			if len(contacts) > 0 {
+				fresh = append(fresh, contacts)
+			}
+			if len(fresh) == 2 || ctx.Err() != nil {
+				break
+			}
+		}
+		if len(fresh) > 0 {
+			js.fetched = fresh
+			_, e := n.Bootstrap(ctx, fresh...)
+			err = errors.Join(err, e)
+			if n.verifiedContacts() > 0 {
+				err = nil
+			}
+		}
+	}
+	warn(err)
+	js.next = time.Now().Add(js.delay)
+	js.delay = min(6*time.Hour, max(15*time.Minute, js.delay*2))
 }

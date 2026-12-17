@@ -23,57 +23,93 @@ func publicationWords(name string) []string {
 	return words[:min(len(words), 40)]
 }
 
-// PublishName sends signed metadata only to explicitly configured indexes.
+// PublishName stores the file's signed keyword records at the index node in
+// use (§11). Levels move down on FULL at that index node; after it became
+// unreachable the remaining keywords go to the next usable one, never by a
+// redial inside the back-off (review K3, K13).
 func (n *Node) PublishName(ctx context.Context, root filehash.Digest) error {
 	info := n.uploads.Info(root)
 	if info == nil {
 		return errors.New("ed3k: file not shared")
 	}
+	if len(n.config.Indexes) == 0 {
+		return ErrNoIndex
+	}
 	record := &wire.Record{File: info, Expires: uint64(time.Now().Add(24 * time.Hour).Unix())}
 	var failures []error
 	for _, word := range publicationWords(info.Name) {
-		for _, c := range n.config.Indexes {
-			for level := uint8(0); level <= 15; level++ {
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				target := kad.KeywordTarget(word, level)
-				envelope, err := kad.SignRecord(n.key, wire.Kind_KEYWORD, target, level, record)
-				if err != nil {
-					return err
-				}
-				a, err := n.index(ctx, c, &wire.KadRequest{Target: target[:], Kind: wire.Kind_KEYWORD, Level: uint32(level), Store: &wire.Store{Files: []*wire.Signed{envelope}}})
-				if err != nil {
-					failures = append(failures, err)
-					break
-				}
-				if len(a.Results) == 0 || len(a.Results) == 1 && (a.Results[0] == wire.StoreResult_STORED || a.Results[0] == wire.StoreResult_OLDER) {
-					break
-				}
-				if len(a.Results) == 1 && a.Results[0] == wire.StoreResult_FULL && level < 15 {
-					continue
-				}
-				failures = append(failures, errors.New("ed3k: keyword declined"))
-				break
-			}
+		err := n.publishKeyword(ctx, word, record)
+		if err != nil {
+			failures = append(failures, err)
+		}
+		if errors.Is(err, ErrNoIndex) || ctx.Err() != nil {
+			break
 		}
 	}
 	return errors.Join(failures...)
 }
 
+func (n *Node) publishKeyword(ctx context.Context, word string, record *wire.Record) error {
+	request := func(level uint8) (*wire.KadRequest, error) {
+		target := kad.KeywordTarget(word, level)
+		envelope, err := kad.SignRecord(n.key, wire.Kind_KEYWORD, target, level, record)
+		if err != nil {
+			return nil, err
+		}
+		return &wire.KadRequest{Target: target[:], Kind: wire.Kind_KEYWORD, Level: uint32(level), Store: &wire.Store{Files: []*wire.Signed{envelope}}}, nil
+	}
+	r, err := request(0)
+	if err != nil {
+		return err
+	}
+	a, c, err := n.indexRequest(ctx, r)
+	for level := uint8(0); ; {
+		if err != nil {
+			return err
+		}
+		if len(a.Results) == 0 || len(a.Results) == 1 && (a.Results[0] == wire.StoreResult_STORED || a.Results[0] == wire.StoreResult_OLDER) {
+			return nil
+		}
+		if len(a.Results) != 1 || a.Results[0] != wire.StoreResult_FULL || level == 15 {
+			return errors.New("ed3k: keyword declined")
+		}
+		level++
+		if r, err = request(level); err != nil {
+			return err
+		}
+		a, err = n.index(ctx, c, r)
+	}
+}
+
+// searchTerms derives the keyword search of §10.3: the target from the
+// longest word of 3 bytes or more (the first if equally long), from a 2-byte
+// word only if there is no longer one; the other words go in `all`.
+func searchTerms(text string) (target string, all []string, ok bool) {
+	words, _ := kad.Words(text)
+	at := -1
+	for i, w := range words {
+		if len(w) >= 2 && (at < 0 || len(w) > len(words[at])) {
+			at = i
+		}
+	}
+	if at < 0 {
+		return "", nil, false
+	}
+	for i, w := range words {
+		if i != at {
+			all = append(all, w)
+		}
+	}
+	return words[at], all, true
+}
+
 // Search returns verified keyword claims. Sizes and aliases still require
 // verification against file contents. Bound paging and deduplicate by root.
+// It asks the index node in use; Kad is the fallback (§10.5).
 func (n *Node) Search(ctx context.Context, text string) ([]*wire.FileInfo, error) {
-	words, _ := kad.Words(text)
-	keywords := publicationWords(text)
-	if len(text) > 255 || len(words) > 64 || len(keywords) == 0 {
+	word, others, ok := searchTerms(text)
+	if len(text) > 255 || len(others) > 64 || !ok {
 		return nil, protocol.ErrMalformed
-	}
-	word := keywords[0]
-	for _, w := range keywords[1:] {
-		if len(w) > len(word) {
-			word = w
-		}
 	}
 	results := make([]*wire.FileInfo, 0)
 	seen := map[filehash.Digest]bool{}
@@ -92,18 +128,28 @@ func (n *Node) Search(ctx context.Context, text string) ([]*wire.FileInfo, error
 		}
 	}
 	var failures []error
-	for _, c := range n.config.Indexes {
+	answered := false
+	if len(n.config.Indexes) > 0 {
+		var c kad.Contact
+	levels:
 		for level := uint8(0); level <= 15 && len(results) < 100; level++ {
 			target := kad.KeywordTarget(word, level)
-			q := &wire.Query{All: words}
+			q := &wire.Query{All: others}
 			r := &wire.KadRequest{Target: target[:], Kind: wire.Kind_KEYWORD, Level: uint32(level), Search: q}
 			spill := false
 			for page := 0; page < 4; page++ {
-				a, err := n.index(ctx, c, r)
+				var a *wire.KadAnswer
+				var err error
+				if level == 0 && page == 0 {
+					a, c, err = n.indexRequest(ctx, r)
+				} else {
+					a, err = n.index(ctx, c, r)
+				}
 				if err != nil {
 					failures = append(failures, err)
-					break
+					break levels
 				}
+				answered = true
 				add(a)
 				spill = a.Spill
 				if !a.More || len(a.Files) == 0 || len(results) >= 100 {
@@ -116,10 +162,10 @@ func (n *Node) Search(ctx context.Context, text string) ([]*wire.FileInfo, error
 			}
 		}
 	}
-	if len(n.config.Indexes) == 0 {
+	if !answered {
 		target := kad.KeywordTarget(word, 0)
 		for _, v6 := range []bool{false, true} {
-			hits, err := n.Lookup(ctx, &wire.KadRequest{Kind: wire.Kind_KEYWORD, Target: target[:], Search: &wire.Query{All: words}}, v6, nil)
+			hits, err := n.Lookup(ctx, &wire.KadRequest{Kind: wire.Kind_KEYWORD, Target: target[:], Search: &wire.Query{All: others}}, v6, nil)
 			if err != nil {
 				failures = append(failures, err)
 			}

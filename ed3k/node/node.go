@@ -358,7 +358,8 @@ func (n *Node) Punch(ctx context.Context, relay kad.Contact, target kad.ID) (*pr
 }
 
 // PreferED3K is the opt-in coexistence decision for a classic peer (§14.4).
-// Match an authenticated session or queue place, never just a shared address.
+// Match an authenticated session or a queue place or slot held over ed3k in
+// either direction, connected or not, never just a shared address.
 func (n *Node) PreferED3K(user [16]byte) bool {
 	if _, ok := identity.ED2KHint(user); !ok || n.ctx.Err() != nil {
 		return false
@@ -375,5 +376,5 @@ func (n *Node) PreferED3K(user [16]byte) bool {
 			return true
 		}
 	}
-	return n.downloads.WaitingFor(user)
+	return n.downloads.WaitingFor(user) || n.uploads.Holds(user)
 }

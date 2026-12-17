@@ -152,7 +152,9 @@ func (s *Session) RequestChecked(ctx context.Context, request, answer proto.Mess
 // Other errors reset the exchange. A nil Handler rejects every request type.
 type Handler func(context.Context, Frame) (proto.Message, error)
 
-const requestTimeout = 30 * time.Second
+// requestTimeout bounds reading a request and writing its answer (a variable
+// only for tests).
+var requestTimeout = 30 * time.Second
 
 // ServeOne accepts and handles one request/answer exchange. It discards bytes
 // following the request. Handlers should observe ctx during their work.
@@ -260,6 +262,11 @@ func (s *Session) serveStream(ctx context.Context, stream *transport.Stream, han
 	if t := TypeOf(answer); t != TypeError && !requestAnswerType(t) {
 		reset(stream)
 		return ErrUnsupported
+	}
+	// A peer that stops reading must not hold this exchange, its answer and
+	// one of its 64 places for longer than a request may take (review F4).
+	if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > requestTimeout {
+		_ = stream.SetWriteDeadline(time.Now().Add(requestTimeout))
 	}
 	if err := sendAndClose(stream, answer, false); err != nil {
 		reset(stream)

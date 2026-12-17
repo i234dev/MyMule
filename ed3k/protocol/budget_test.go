@@ -116,3 +116,39 @@ func TestSessionBodyBudgetBoundsDeclaredBodies(t *testing.T) {
 		t.Fatalf("budget %d", free)
 	}
 }
+
+// Review F4: an answer the peer never reads ends with the request timeout
+// even when the serving context has no deadline.
+func TestServeAnswerHasWriteDeadline(t *testing.T) {
+	saved := requestTimeout
+	requestTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { requestTimeout = saved })
+	ctx := testContext(t)
+	server, key := testTransport(t)
+	l := testListener(t, server)
+	client, _ := testTransport(t)
+	conn := dialRaw(t, ctx, client, l.Addr(), key)
+	rawHello(t, ctx, conn)
+	session, err := l.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := openTestStream(t, ctx, conn)
+	if err := sendAndClose(stream, &wire.KadRequest{}, false); err != nil {
+		t.Fatal(err)
+	}
+	served := make(chan error, 1)
+	go func() {
+		served <- session.ServeOne(context.Background(), func(context.Context, Frame) (proto.Message, error) {
+			return &wire.KadAnswer{Nodes4: make([]byte, MaxBodySize-64)}, nil
+		})
+	}()
+	select {
+	case err := <-served:
+		if err == nil {
+			t.Fatal("unread answer reported as sent")
+		}
+	case <-ctx.Done():
+		t.Fatal("unread answer held the exchange")
+	}
+}

@@ -23,6 +23,18 @@ func publicationWords(name string) []string {
 	return words[:min(len(words), 40)]
 }
 
+// sevenDaySwitch is when publishers move from 24 h to 7-day keyword records
+// (§10.3 7-day switch, §16); storing nodes accept 7 days already.
+var sevenDaySwitch = time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+
+// keywordExpiry is the lifetime a publisher signs for a keyword record.
+func keywordExpiry(now time.Time) time.Duration {
+	if now.Before(sevenDaySwitch) {
+		return 24 * time.Hour
+	}
+	return 7 * 24 * time.Hour
+}
+
 // PublishName stores the file's signed keyword records at the index node in
 // use (§11). Levels move down on FULL at that index node; after it became
 // unreachable the remaining keywords go to the next usable one, never by a
@@ -35,7 +47,8 @@ func (n *Node) PublishName(ctx context.Context, root filehash.Digest) error {
 	if len(n.config.Indexes) == 0 {
 		return ErrNoIndex
 	}
-	record := &wire.Record{File: info, Expires: uint64(time.Now().Add(24 * time.Hour).Unix())}
+	now := time.Now()
+	record := &wire.Record{File: info, Expires: uint64(now.Add(keywordExpiry(now)).Unix())}
 	var failures []error
 	for _, word := range publicationWords(info.Name) {
 		err := n.publishKeyword(ctx, word, record)

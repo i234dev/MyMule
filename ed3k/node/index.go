@@ -206,7 +206,9 @@ func (n *Node) advertiseRound(ctx context.Context, roots []filehash.Digest, st *
 		}
 		if n.config.PublishNames && !time.Now().Before(st.nextName[root]) {
 			if err := n.PublishName(ctx, root); err == nil {
-				st.nextName[root] = time.Now().Add(20 * time.Hour)
+				// Stored again a few hours before expires (§10.3, 2 h).
+				now := time.Now()
+				st.nextName[root] = now.Add(keywordExpiry(now) - 2*time.Hour)
 			} else {
 				st.failed = st.failed || errors.Is(err, ErrNoIndex) || unreachableIndex(err)
 				if report != nil {

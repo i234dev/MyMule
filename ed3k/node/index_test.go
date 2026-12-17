@@ -113,3 +113,9 @@ func TestSearchTerms(t *testing.T) {
 		t.Fatal("search without a keyword")
 	}
 }
+
+func TestKeywordExpirySwitch(t *testing.T) {
+	if keywordExpiry(sevenDaySwitch.Add(-time.Second)) != 24*time.Hour || keywordExpiry(sevenDaySwitch) != 7*24*time.Hour {
+		t.Fatal("7-day switch")
+	}
+}

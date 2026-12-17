@@ -32,10 +32,19 @@ type Frame struct {
 	body       []byte
 }
 
+// bodyChunk is the first allocation for a frame body. More memory is
+// allocated only as the peer's bytes arrive, at most doubling each time, so
+// a header declaring 1 MiB costs nothing until its body is sent (§5.2).
+const bodyChunk = 16 << 10
+
 // ReadFrame consumes exactly one frame. It preserves any following raw bytes
 // and returns io.EOF at a clean frame boundary. On a body error it still
 // returns the type read from the header.
-func ReadFrame(r io.Reader) (Frame, error) {
+func ReadFrame(r io.Reader) (Frame, error) { return readFrame(r, nil) }
+
+// readFrame calls reserve, when set, with the declared body length before it
+// reads the first body byte, and the returned release once the body is read.
+func readFrame(r io.Reader, reserve func(int) (func(), error)) (Frame, error) {
 	tag, err := readVarint(r)
 	if err != nil {
 		return Frame{}, err
@@ -56,14 +65,42 @@ func ReadFrame(r io.Reader) (Frame, error) {
 			return f, ErrMalformed
 		}
 	}
-	f.body = make([]byte, int(length))
-	if _, err := io.ReadFull(r, f.body); err != nil {
+	if reserve != nil && length != 0 {
+		release, err := reserve(int(length))
+		if err != nil {
+			return f, err
+		}
+		defer release()
+	}
+	f.body, err = readBody(r, int(length))
+	if err != nil {
 		if err == io.EOF || err == io.ErrUnexpectedEOF {
 			return f, ErrMalformed
 		}
 		return f, err
 	}
 	return f, nil
+}
+
+// readBody never reads past n bytes and grows its buffer only when full.
+func readBody(r io.Reader, n int) ([]byte, error) {
+	body := make([]byte, 0, min(n, bodyChunk))
+	for len(body) < n {
+		if len(body) == cap(body) {
+			grown := make([]byte, len(body), min(n, 2*cap(body)))
+			copy(grown, body)
+			body = grown
+		}
+		read, err := r.Read(body[len(body):cap(body)])
+		body = body[:len(body)+read]
+		if err != nil && len(body) < n {
+			if err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			return nil, err
+		}
+	}
+	return body, nil
 }
 
 func readVarint(r io.Reader) (value uint64, err error) {

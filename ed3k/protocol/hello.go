@@ -146,7 +146,9 @@ func exchangeHello(ctx context.Context, conn *transport.Conn, template *wire.Hel
 		}
 	}
 
-	frame, err := ReadFrame(stream)
+	// Stream 0 is read within the same body budget as the exchanges after it.
+	bodies := newBodyBudget()
+	frame, err := readFrame(stream, bodies.reserver(ctx))
 	var peer *wire.Hello
 	if err == nil {
 		peer, err = readHello(frame, observed)
@@ -172,5 +174,5 @@ func exchangeHello(ctx context.Context, conn *transport.Conn, template *wire.Hel
 	// The peer's Hello is already available. Finish the stream independently
 	// of the others, using the existing deadline if its FIN is still in flight.
 	go finishRead(stream)
-	return &Session{conn: conn, peer: peer, initiated: initiator}, nil
+	return &Session{conn: conn, peer: peer, initiated: initiator, bodies: bodies}, nil
 }

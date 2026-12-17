@@ -23,6 +23,7 @@ type Session struct {
 	conn      *transport.Conn
 	peer      *wire.Hello
 	initiated bool
+	bodies    *bodyBudget
 
 	mu        sync.Mutex
 	malformed [8]time.Time
@@ -121,7 +122,7 @@ func (s *Session) RequestChecked(ctx context.Context, request, answer proto.Mess
 		reset(stream)
 		return err
 	}
-	frame, err := ReadFrame(stream)
+	frame, err := s.readFrame(ctx, stream)
 	if err == nil {
 		switch frame.Type {
 		case TypeError:
@@ -195,9 +196,12 @@ func (s *Session) Serve(ctx context.Context, handler Handler, files FileHandler)
 }
 
 func (s *Session) serveStream(ctx context.Context, stream *transport.Stream, handler Handler, files FileHandler) error {
-	stop := setStreamDeadline(ctx, stream, stream.OpenedAt().Add(requestTimeout))
+	readBy := stream.OpenedAt().Add(requestTimeout)
+	stop := setStreamDeadline(ctx, stream, readBy)
 	defer stop()
-	frame, err := ReadFrame(stream)
+	readCtx, cancel := context.WithDeadline(ctx, readBy)
+	frame, err := s.readFrame(readCtx, stream)
+	cancel()
 	if err == nil && (frame.Type == TypeFileRequest || frame.Type == TypeSlotOffer) && files != nil {
 		deadline, _ := ctx.Deadline()
 		if ctx.Err() != nil {
@@ -263,6 +267,15 @@ func (s *Session) serveStream(ctx context.Context, stream *transport.Stream, han
 	}
 	finishRead(stream)
 	return nil
+}
+
+// readFrame reads one frame within the connection's body budget, waiting
+// for room at most until ctx is done.
+func (s *Session) readFrame(ctx context.Context, stream *transport.Stream) (Frame, error) {
+	if s.bodies == nil {
+		return ReadFrame(stream)
+	}
+	return readFrame(stream, s.bodies.reserver(ctx))
 }
 
 // OpenFile starts a file exchange after Hello and leaves both halves open.

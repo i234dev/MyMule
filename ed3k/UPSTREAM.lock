@@ -108,12 +108,12 @@
   },
   "ed3k_spec": {
     "repo": "https://github.com/ed3k-protocol/ed3k-spec",
-    "commit": "6609a35e2637ce11ed8d4b198c8901e4479510a8",
+    "commit": "4e1f73e721434c67626f59fd0fa71853faea02b3",
     "version": "draft 0.2, wire version 1",
     "license": "public domain",
     "protobuf": {
       "source": "proto/ed3k.proto",
-      "sha256": "62b83dd1edd509d22cb46301e60328fa80f871bbe49198c84fd152254678fb3e",
+      "sha256": "2e7652ea8b371082fd7ac0d5321955d013e7a1c2f826310e204e5f5073c88211",
       "protoc": "37.0",
       "protoc-gen-go": "v1.36.12"
     }

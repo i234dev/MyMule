@@ -3327,7 +3327,7 @@ func (x *Block) GetPlain() uint32 {
 type HashRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	First         uint64                 `protobuf:"varint,1,opt,name=first,proto3" json:"first,omitempty"` // first block index                             Protocol.md §12.4
-	Count         uint32                 `protobuf:"varint,2,opt,name=count,proto3" json:"count,omitempty"` // number of blocks; at most 32,000
+	Count         uint32                 `protobuf:"varint,2,opt,name=count,proto3" json:"count,omitempty"` // number of blocks; at most 32,000, while queued 1,024
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -7598,7 +7598,7 @@ func (x *Ban) GetUntil() uint64 {
 
 type Presence struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Issued        uint64                 `protobuf:"varint,1,opt,name=issued,proto3" json:"issued,omitempty"`   // room.md §2.4
+	Issued        uint64                 `protobuf:"varint,1,opt,name=issued,proto3" json:"issued,omitempty"`   // rounded and shifted clock (room.md §1.1)   room.md §2.4
 	Expires       uint64                 `protobuf:"varint,2,opt,name=expires,proto3" json:"expires,omitempty"` // at most issued + 15 min
 	Nick          string                 `protobuf:"bytes,3,opt,name=nick,proto3" json:"nick,omitempty"`        // at most 64 B of UTF-8
 	Left          bool                   `protobuf:"varint,4,opt,name=left,proto3" json:"left,omitempty"`
@@ -7690,7 +7690,7 @@ func (x *Presence) GetMember() []byte {
 
 type RoomPost struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Sent          uint64                 `protobuf:"varint,1,opt,name=sent,proto3" json:"sent,omitempty"`               // Unix time in seconds, by the author's clock   room.md §2.5
+	Sent          uint64                 `protobuf:"varint,1,opt,name=sent,proto3" json:"sent,omitempty"`               // Unix time in seconds, member key's rounded and shifted clock   room.md §1.1, §2.5
 	Text          *RoomText              `protobuf:"bytes,2,opt,name=text,proto3" json:"text,omitempty"`                // public room
 	Sealed        []byte                 `protobuf:"bytes,3,opt,name=sealed,proto3" json:"sealed,omitempty"`            // private and closed room: nonce(12) ‖ ChaCha20(k_msg, nonce, serialised RoomText), k_msg = H("ed3k v1 room post key", k_post ‖ member key ‖ nonce)   room.md §3
 	Gen           uint64                 `protobuf:"varint,4,opt,name=gen,proto3" json:"gen,omitempty"`                 // closed room: the generation of k_post; 0 otherwise
@@ -7770,7 +7770,7 @@ type RoomText struct {
 	ReplyTo       []byte                 `protobuf:"bytes,2,opt,name=reply_to,json=replyTo,proto3" json:"reply_to,omitempty"` // 16 B post id; absent = none
 	Media         *RoomMedia             `protobuf:"bytes,3,opt,name=media,proto3" json:"media,omitempty"`                    // a file: media or, with RoomInfo.files, another small file   room.md §2.6; absent = none
 	Invite        []byte                 `protobuf:"bytes,4,opt,name=invite,proto3" json:"invite,omitempty"`                  // 384 B: e(32) ‖ ChaCha20-Poly1305(kw, 0, len(2) ‖ RoomInvite ‖ zeros)   room.md §2.7; absent = none
-	Edits         []byte                 `protobuf:"bytes,5,opt,name=edits,proto3" json:"edits,omitempty"`                    // 16 B id of the author's own post this one changes; checked when used   room.md §2.8; absent = none
+	Edits         []byte                 `protobuf:"bytes,5,opt,name=edits,proto3" json:"edits,omitempty"`                    // 16 B id of the author's own post this one changes, or a moderator takes back; checked when used   room.md §2.8; absent = none
 	Retract       bool                   `protobuf:"varint,6,opt,name=retract,proto3" json:"retract,omitempty"`               // with `edits`: that post is taken back
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -9048,7 +9048,7 @@ func (x *HopJoin) GetGate() []byte {
 
 type Gates struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Issued        uint64                 `protobuf:"varint,1,opt,name=issued,proto3" json:"issued,omitempty"` // Unix time; the later record replaces the earlier   hops.md §4.3
+	Issued        uint64                 `protobuf:"varint,1,opt,name=issued,proto3" json:"issued,omitempty"` // Unix time, anonymous key's rounded clock (hops.md §1); the later record replaces the earlier   hops.md §4.3
 	Gates         []*Gate                `protobuf:"bytes,2,rep,name=gates,proto3" json:"gates,omitempty"`    // 1 to 4
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -9655,7 +9655,7 @@ type Offer struct {
 	Scope         []byte                 `protobuf:"bytes,1,opt,name=scope,proto3" json:"scope,omitempty"`                            // 16 B                                          subscription.md §3
 	Issued        uint64                 `protobuf:"varint,2,opt,name=issued,proto3" json:"issued,omitempty"`                         // Unix time in seconds; a later offer replaces an earlier one; at most 1 h ahead (subscription.md §3)
 	T0            uint64                 `protobuf:"varint,3,opt,name=t0,proto3" json:"t0,omitempty"`                                 // start of epoch 0, Unix time in seconds; never changes
-	Period        uint32                 `protobuf:"varint,4,opt,name=period,proto3" json:"period,omitempty"`                         // epoch length in seconds, 60 to 2,678,400; never changes
+	Period        uint32                 `protobuf:"varint,4,opt,name=period,proto3" json:"period,omitempty"`                         // epoch length in seconds, 600 to 2,678,400; never changes
 	Chain         *SignedChain           `protobuf:"bytes,5,opt,name=chain,proto3" json:"chain,omitempty"`                            // the current season                            subscription.md §4.2
 	Issuers       [][]byte               `protobuf:"bytes,6,rep,name=issuers,proto3" json:"issuers,omitempty"`                        // 32 B Ed25519 keys that may sign passes; at most 8
 	Price         string                 `protobuf:"bytes,7,opt,name=price,proto3" json:"price,omitempty"`                            // for display, at most 128 B
@@ -13592,7 +13592,7 @@ type GwHold struct {
 	K             []byte                 `protobuf:"bytes,3,opt,name=k,proto3" json:"k,omitempty"`     // 32 B, private and closed room (room.md §1.2); never `s`
 	Delegation    *GwDelegation          `protobuf:"bytes,4,opt,name=delegation,proto3" json:"delegation,omitempty"`
 	Nick          string                 `protobuf:"bytes,5,opt,name=nick,proto3" json:"nick,omitempty"`        // at most 64 B, for delegated presence
-	Since         uint64                 `protobuf:"varint,6,opt,name=since,proto3" json:"since,omitempty"`     // client's last post time of this room; history after it follows
+	Since         uint64                 `protobuf:"varint,6,opt,name=since,proto3" json:"since,omitempty"`     // client's clock when it last had this room, as RoomJoin.since; posts with sent ≥ since − 1 h follow   room.md §4.3
 	Admit         *RoomItem              `protobuf:"bytes,7,opt,name=admit,proto3" json:"admit,omitempty"`      // closed or `moderated` room: the member's admit (room.md §2.2), if it has one
 	Invites       bool                   `protobuf:"varint,8,opt,name=invites,proto3" json:"invites,omitempty"` // of the delegated presence                     room.md §2.7
 	unknownFields protoimpl.UnknownFields

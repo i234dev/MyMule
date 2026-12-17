@@ -2,9 +2,11 @@ package protocol
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 
 	wire "mymule/ed3k/proto"
+	quic "mymule/ed3k/third_party/gen/quic"
 	"mymule/ed3k/transport"
 )
 
@@ -83,9 +85,17 @@ func TestHelloEndpointOfWrongLengthIsMalformed(t *testing.T) {
 		if err := sendAndClose(stream, hello, false); err != nil {
 			t.Fatal(err)
 		}
-		failure := new(wire.Error)
-		if err := readTestFrame(t, stream).Decode(failure); err != nil || failure.Code != wire.Error_MALFORMED {
-			t.Fatalf("Hello %v answered %v (%v)", hello, failure, err)
+		// The responder closes with PROTOCOL once the Error is acknowledged
+		// (§5.5). Acknowledged is not read: quic-go fails a Read once the
+		// close arrives, even over buffered data, so either outcome is valid.
+		frame, err := ReadFrame(stream)
+		if err == nil {
+			failure := new(wire.Error)
+			if err := frame.Decode(failure); err != nil || failure.Code != wire.Error_MALFORMED {
+				t.Fatalf("Hello %v answered %v (%v)", hello, failure, err)
+			}
+		} else if closeErr := (*quic.ApplicationError)(nil); !errors.As(err, &closeErr) || closeErr.ErrorCode != transport.CodeProtocol {
+			t.Fatalf("Hello %v: reading the answer failed with %v", hello, err)
 		}
 		requireCloseCode(t, ctx, conn, transport.CodeProtocol)
 	}

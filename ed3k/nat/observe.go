@@ -60,6 +60,7 @@ type family struct {
 	miss        siteTime // first test of an open node that got no PROBE
 	unasked     []siteTime
 	lastUnasked time.Time
+	noProbe     time.Time // last asked test that got no PROBE; zero after one that did
 }
 
 // Observer keeps at most one recent report per remote site and family.
@@ -325,6 +326,7 @@ func (o *Observer) Probe(peer netip.AddrPort, received bool, now time.Time) time
 	f := o.forFamily(peer.Addr().Is6())
 	site := o.site(peer.Addr())
 	if received {
+		f.noProbe = time.Time{}
 		f.miss = siteTime{}
 		if f.open {
 			return time.Hour
@@ -339,6 +341,7 @@ func (o *Observer) Probe(peer netip.AddrPort, received bool, now time.Time) time
 		}
 		return 0 // the second test at once, of a peer in another site
 	}
+	f.noProbe = now
 	if !f.open {
 		return time.Hour
 	}
@@ -380,6 +383,17 @@ func (o *Observer) Unasked(peer netip.AddrPort, now time.Time) {
 	if now.After(f.lastUnasked) {
 		f.lastUnasked = now
 	}
+}
+
+// ProvenClosed reports a family whose last ReachTest asked a prober and got
+// no PROBE, with no unasked connection since, while the node is not open
+// there (§10.4: no SOURCE at index nodes while every family is proven closed
+// and no relay is held).
+func (o *Observer) ProvenClosed(ipv6 bool, now time.Time) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	f := o.forFamily(ipv6)
+	return !f.declared.IsValid() && !f.open && !f.noProbe.IsZero() && !now.Before(f.noProbe) && !f.lastUnasked.After(f.noProbe)
 }
 
 // UnaskedAt returns when the last unasked connection arrived in a family.

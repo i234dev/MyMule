@@ -162,6 +162,7 @@ func (n *Node) Maintain(ctx context.Context, d Discovery) {
 	delay := 5 * time.Minute
 	retry := make(map[kad.Contact]time.Time)
 	var probes [2]probeSchedule
+	var watch netWatch
 	tick := time.NewTicker(15 * time.Second)
 	defer tick.Stop()
 	for ctx.Err() == nil {
@@ -170,7 +171,7 @@ func (n *Node) Maintain(ctx context.Context, d Discovery) {
 			warn(n.saveIndex())
 			nextIndex = now.Add(time.Minute)
 		}
-		n.maintainRelays(ctx, retry)
+		n.watchNetwork(&watch, 15*time.Second, now)
 		count := 0
 		for i, v6 := range []bool{false, true} {
 			n.probe(ctx, v6, &probes[i])
@@ -180,6 +181,8 @@ func (n *Node) Maintain(ctx context.Context, d Discovery) {
 				return s, nil, err
 			})
 		}
+		// Initial ReachTests before relays (§9.3 step 1).
+		n.maintainRelaysFor(ctx, retry, [2]bool{probes[0].tried, probes[1].tried})
 		if count == 0 && !now.Before(nextJoin) {
 			lists := append([][]kad.Contact{cached, d.Seeds}, fetched...)
 			_, err := n.Bootstrap(ctx, lists...)

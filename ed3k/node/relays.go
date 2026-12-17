@@ -14,55 +14,128 @@ import (
 	"mymule/ed3k/protocol"
 )
 
-// Only list relays that granted us a reservation on a live, outbound session.
-func (n *Node) relayContacts(v6 bool) []kad.Contact {
+// heldRelay is a relay holding our reservation, with its endpoints verified
+// as RELAY and nat = 1 on a live direct connection we opened (§9.4 Listing).
+type heldRelay struct {
+	id       kad.ID
+	verified [2]netip.AddrPort // by family: 0 = IPv4, 1 = IPv6
+}
+
+func familyIndex(v6 bool) int {
+	if v6 {
+		return 1
+	}
+	return 0
+}
+
+func verifiedRelay(c kad.Contact, s *protocol.Session) bool {
+	if s == nil || s.Context().Err() != nil || !s.Initiated() {
+		return false
+	}
+	hello := s.PeerHello()
+	observed, err := endpoint.UDP(s.RemoteAddr())
+	return err == nil && observed == c.Endpoint && hello.Caps&2 != 0 && hello.Nat == 1
+}
+
+// heldRelays lists relays holding a live reservation, the one chosen last
+// first.
+func (n *Node) heldRelays() []heldRelay {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	var result []kad.Contact
+	var out []heldRelay
 	for _, c := range n.reservations {
-		if c.Endpoint.Addr().Is6() != v6 {
+		if s := n.live[c]; s == nil || s.Context().Err() != nil {
 			continue
 		}
-		if s := n.live[c]; s != nil && s.Context().Err() == nil {
-			if observed, err := endpoint.UDP(s.RemoteAddr()); err == nil && observed == c.Endpoint {
-				result = append(result, c)
-				if len(result) == 2 {
-					break
-				}
+		if slices.ContainsFunc(out, func(h heldRelay) bool { return h.id == c.ID }) {
+			continue
+		}
+		h := heldRelay{id: c.ID}
+		for contact, s := range n.live {
+			if contact.ID == c.ID && verifiedRelay(contact, s) {
+				h.verified[familyIndex(contact.Endpoint.Addr().Is6())] = contact.Endpoint
 			}
 		}
+		out = append(out, h)
 	}
-	return result
+	return out
+}
+
+// relayNeeds reports the families where the node has an address and is not
+// open (§9.4: reservations kept while there is one).
+func (n *Node) relayNeeds() (v4, v6 bool) {
+	now := time.Now()
+	v4 = n.advertised(false).IsValid() && n.observed.State(false, now).Class != nat.Open
+	v6 = n.advertised(true).IsValid() && n.observed.State(true, now).Class != nat.Open
+	return
+}
+
+// relayLists builds relays4 and relays6 by the table of §9.4 Listing: up to
+// 2 relays in the list of each family not open, 1 in relays6 when neither
+// family is open; relays verified in both families first, then the ones
+// chosen last.
+func (n *Node) relayLists() (relays4, relays6 []kad.Contact) {
+	need4, need6 := n.relayNeeds()
+	return listRelays(n.heldRelays(), need4, need6)
+}
+
+func listRelays(held []heldRelay, need4, need6 bool) (relays4, relays6 []kad.Contact) {
+	held = slices.Clone(held)
+	slices.SortStableFunc(held, func(a, b heldRelay) int {
+		dual := func(h heldRelay) int {
+			if h.verified[0].IsValid() && h.verified[1].IsValid() {
+				return 0
+			}
+			return 1
+		}
+		return dual(a) - dual(b)
+	})
+	pick := func(v6 bool, limit int) []kad.Contact {
+		var out []kad.Contact
+		for _, h := range held {
+			if ep := h.verified[familyIndex(v6)]; ep.IsValid() && len(out) < limit {
+				out = append(out, kad.Contact{ID: h.id, Endpoint: ep})
+			}
+		}
+		return out
+	}
+	switch {
+	case need4 && need6:
+		return pick(false, 2), pick(true, 1)
+	case need4:
+		return pick(false, 2), nil
+	case need6:
+		return nil, pick(true, 2)
+	}
+	return nil, nil
 }
 
 func (n *Node) sourcePeer() *wire.Peer {
 	p := new(wire.Peer)
-	for _, v6 := range []bool{false, true} {
-		state := n.Observed(v6)
-		if state.Endpoint.IsValid() {
-			if v6 {
-				p.Ep6 = endpoint.Append(nil, state.Endpoint)
-			} else {
-				p.Ep4 = endpoint.Append(nil, state.Endpoint)
-			}
-		}
-		if state.Class == nat.Open {
-			continue
-		}
-		var list []byte
-		for _, c := range n.relayContacts(v6) {
-			list = endpoint.Append(append(list, c.ID[:]...), c.Endpoint)
-		}
-		if v6 {
-			p.Relays6 = list
-		} else {
-			p.Relays4 = list
-		}
+	if ep := n.advertised(false); ep.IsValid() {
+		p.Ep4 = endpoint.Append(nil, ep)
+	}
+	if ep := n.advertised(true); ep.IsValid() {
+		p.Ep6 = endpoint.Append(nil, ep)
+	}
+	relays4, relays6 := n.relayLists()
+	for _, c := range relays4 {
+		p.Relays4 = endpoint.Append(append(p.Relays4, c.ID[:]...), c.Endpoint)
+	}
+	for _, c := range relays6 {
+		p.Relays6 = endpoint.Append(append(p.Relays6, c.ID[:]...), c.Endpoint)
 	}
 	return p
 }
 
 func (n *Node) maintainRelays(ctx context.Context, retry map[kad.Contact]time.Time) {
+	n.maintainRelaysFor(ctx, retry, [2]bool{true, true})
+}
+
+// maintainRelaysFor keeps reservations at 2 relays, in different sites when
+// it can, and a further relay where a needed list would be empty (§9.4).
+// allowed gates a family until its initial ReachTests ran (§9.3 step 1).
+func (n *Node) maintainRelaysFor(ctx context.Context, retry map[kad.Contact]time.Time, allowed [2]bool) {
 	if n.config.Index {
 		return
 	}
@@ -71,36 +144,74 @@ func (n *Node) maintainRelays(ctx context.Context, retry map[kad.Contact]time.Ti
 			delete(retry, c)
 		}
 	}
+	need4, need6 := n.relayNeeds()
 	for _, v6 := range []bool{false, true} {
-		if n.Observed(v6).Class == nat.Open {
+		if !allowed[familyIndex(v6)] || v6 && !need6 || !v6 && !need4 {
 			continue
 		}
-		candidates := append(slices.Clone(n.config.Indexes), n.routing.Table(v6).Closest(n.id, 16)...)
-		held := n.relayContacts(v6)
+		candidates := n.relayCandidates(v6)
 		attempts := 0
-		for _, c := range candidates {
-			if len(held) >= 2 || attempts >= 4 || ctx.Err() != nil {
-				break
+		for pass := 0; pass < 2; pass++ {
+			for _, c := range candidates {
+				held := n.heldRelays()
+				satisfied := len(held) >= 2 && slices.ContainsFunc(held, func(h heldRelay) bool { return h.verified[familyIndex(v6)].IsValid() })
+				if satisfied || attempts >= 4 || ctx.Err() != nil {
+					break
+				}
+				if time.Now().Before(retry[c]) || slices.ContainsFunc(held, func(h heldRelay) bool {
+					return h.id == c.ID && (h.verified[familyIndex(v6)].IsValid() || len(held) < 2)
+				}) {
+					continue
+				}
+				if pass == 0 && slices.ContainsFunc(held, func(h heldRelay) bool { return n.sameRelaySite(h, c.Endpoint) }) {
+					continue // §9.4: relays SHOULD be in different sites
+				}
+				attempts++
+				trial, cancel := context.WithTimeout(ctx, 5*time.Second)
+				err := n.ReserveRelay(trial, c)
+				cancel()
+				if err == nil {
+					continue
+				}
+				delay := time.Minute
+				var remote *protocol.RemoteError
+				if errors.As(err, &remote) && remote.Code == wire.Error_BUSY {
+					delay = 30 * time.Minute
+				}
+				retry[c] = time.Now().Add(delay)
 			}
-			if c.Endpoint.Addr().Is6() != v6 || time.Now().Before(retry[c]) || slices.ContainsFunc(held, func(old kad.Contact) bool { return old.ID == c.ID }) {
-				continue
-			}
-			attempts++
-			trial, cancel := context.WithTimeout(ctx, 5*time.Second)
-			err := n.ReserveRelay(trial, c)
-			cancel()
-			if err == nil {
-				held = append(held, c)
-				continue
-			}
-			delay := time.Minute
-			var remote *protocol.RemoteError
-			if errors.As(err, &remote) && remote.Code == wire.Error_BUSY {
-				delay = 30 * time.Minute
-			}
-			retry[c] = time.Now().Add(delay)
 		}
 	}
+}
+
+// relayCandidates: connected and configured index nodes first, then
+// ROUTER contacts of the family's table (§9.4 Finding relays).
+func (n *Node) relayCandidates(v6 bool) []kad.Contact {
+	var out []kad.Contact
+	for _, c := range n.config.Indexes {
+		if c.Endpoint.Addr().Is6() == v6 {
+			out = append(out, c)
+		}
+	}
+	return append(out, n.routing.Table(v6).Closest(n.id, 16)...)
+}
+
+func (n *Node) sameRelaySite(h heldRelay, ep netip.AddrPort) bool {
+	site := func(a netip.Addr) netip.Prefix {
+		if n.config.NetworkName != "" && endpoint.Private(a) {
+			return netip.PrefixFrom(a, a.BitLen())
+		}
+		if a.Is6() {
+			return netip.PrefixFrom(a, 48).Masked()
+		}
+		return netip.PrefixFrom(a, 24).Masked()
+	}
+	for _, v := range h.verified {
+		if v.IsValid() && v.Addr().Is6() == ep.Addr().Is6() && site(v.Addr()) == site(ep.Addr()) {
+			return true
+		}
+	}
+	return false
 }
 
 func (n *Node) rememberRelay(c kad.Contact, s *protocol.Session) {
@@ -139,21 +250,17 @@ func (n *Node) routes(p *wire.Peer) []relayRoute {
 	return out
 }
 
+// callback dials a queued downloader for a free slot (§12.5): at its last
+// observed endpoint and, from 2 s on while that dial goes on, by Punch
+// through the relays its FileRequest named (§9.5 step 1).
 func (n *Node) callback(ctx context.Context, id kad.ID, ep netip.AddrPort, r4, r6 []byte) (*protocol.Session, error) {
-	trial, cancel := context.WithTimeout(ctx, 5*time.Second)
-	s, err := n.Connect(trial, kad.Contact{ID: id, Endpoint: ep})
-	cancel()
-	if err == nil {
-		return s, nil
+	var eps []netip.AddrPort
+	if endpoint.Allowed(ep, n.config.NetworkName != "") {
+		eps = append(eps, ep)
 	}
+	var relays []kad.Contact
 	for _, route := range n.routes(&wire.Peer{Id: id[:], Relays4: r4, Relays6: r6}) {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		s, err = n.Punch(ctx, route.via, id)
-		if err == nil {
-			return s, nil
-		}
+		relays = append(relays, route.via)
 	}
-	return nil, err
+	return n.reachPeer(ctx, id, eps, relays)
 }

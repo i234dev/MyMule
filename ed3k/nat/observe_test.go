@@ -187,3 +187,26 @@ func TestAdvertisedEndpoint(t *testing.T) {
 		t.Fatalf("acceptable socket address not advertised: %v", ep)
 	}
 }
+
+func (o *Observer) adoptForTest(ipv6 bool, s State) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.forFamily(ipv6).adopted = s
+}
+
+func TestProvenClosed(t *testing.T) {
+	var o Observer
+	now := time.Now()
+	a := netip.MustParseAddrPort("8.8.8.1:1")
+	if o.ProvenClosed(false, now) {
+		t.Fatal("closed without a test")
+	}
+	o.Probe(a, false, now)
+	if !o.ProvenClosed(false, now) || o.ProvenClosed(true, now) {
+		t.Fatal("asked test without PROBE not closed")
+	}
+	o.Probe(a, true, now)
+	if o.ProvenClosed(false, now) {
+		t.Fatal("PROBE did not clear closed")
+	}
+}

@@ -36,6 +36,11 @@ type Config struct {
 	Index              bool
 	Address4, Address6 netip.AddrPort
 	UploadSlots        int
+	// Router advertises ROUTER while open (§2) and serves relays then
+	// (§9.4). Experimental, off by default: a ROUTER must store every
+	// version-1 record kind, extensions' included (§10.3), which kad/
+	// does not yet do.
+	Router bool
 }
 
 type pendingDial struct {
@@ -100,6 +105,7 @@ func Start(pc net.PacketConn, key *identity.NodeKey, config Config) (*Node, erro
 	}
 	n.downloads.Bind(tr)
 	n.downloads.Source = n.sourcePeer
+	n.downloads.Redial = n.redial
 	socket.routing = n.routing
 	if config.IndexPath != "" {
 		if !config.Index {
@@ -121,7 +127,7 @@ func Start(pc net.PacketConn, key *identity.NodeKey, config Config) (*Node, erro
 	}
 	n.observed.Named = config.NetworkName != ""
 	n.traversal.init(n.ctx, tr.Probes(), n.observed.Named)
-	n.relays = nat.NewRelayService(n.tr, &n.observed, config.NetworkName != "", config.Index)
+	n.relays = nat.NewRelayService(n.tr, &n.observed, config.NetworkName != "", n.servesRelay, n.advertised)
 	if err := protocol.ValidateHello(n.hello(false)); err != nil {
 		cancel()
 		tr.Close()
@@ -147,22 +153,47 @@ func (n *Node) hello(ipv6 bool) *wire.Hello {
 	now := time.Now()
 	v4, v6 := n.observed.State(false, now), n.observed.State(true, now)
 	local := &wire.Hello{Agent: n.config.Agent, Nick: n.config.Nick, Nat: uint32(v4.Class)}
-	if v4.Endpoint.IsValid() {
-		local.Ep4 = endpoint.Append(nil, v4.Endpoint)
+	if ep := n.advertised(false); ep.IsValid() {
+		local.Ep4 = endpoint.Append(nil, ep)
 	}
-	if v6.Endpoint.IsValid() {
-		local.Ep6 = endpoint.Append(nil, v6.Endpoint)
+	if ep := n.advertised(true); ep.IsValid() {
+		local.Ep6 = endpoint.Append(nil, ep)
 	}
 	if ipv6 {
 		local.Nat = uint32(v6.Class)
 	}
+	open := v4.Class == nat.Open || v6.Class == nat.Open
+	if n.config.Router && open {
+		local.Caps |= 1 << 0 // §2: ROUTER while open in ≥ 1 family
+	}
 	if n.config.Index {
 		local.Caps |= 1 << 2
 	}
-	if n.relays.Available() {
-		local.Caps |= 1 << 1
+	if open && n.relays.Available() {
+		local.Caps |= 1 << 1 // §9.4: RELAY while open and with a free slot
 	}
 	return local
+}
+
+// servesRelay: a ROUTER offers the relay service (§9), an index node
+// offers it too (§11).
+func (n *Node) servesRelay() bool {
+	if n.config.Index {
+		return true
+	}
+	now := time.Now()
+	return n.config.Router && (n.observed.State(false, now).Class == nat.Open || n.observed.State(true, now).Class == nat.Open)
+}
+
+// advertised is the endpoint the node advertises in a family (§9.2), or
+// invalid when the socket cannot send in that family.
+func (n *Node) advertised(ipv6 bool) netip.AddrPort {
+	v4, v6 := n.families()
+	if ipv6 && !v6 || !ipv6 && !v4 {
+		return netip.AddrPort{}
+	}
+	local, _ := endpoint.UDP(n.socket.LocalAddr())
+	return n.observed.Advertised(ipv6, local, time.Now())
 }
 
 func (n *Node) accept() {
@@ -171,6 +202,7 @@ func (n *Node) accept() {
 		if err != nil {
 			return
 		}
+		n.noteInbound(session)
 		n.mu.Lock()
 		n.inbound[session] = true
 		n.mu.Unlock()
@@ -332,32 +364,20 @@ func (n *Node) ReserveRelay(ctx context.Context, contact kad.Contact) error {
 }
 
 // Punch asks a verified relay to introduce target, then authenticates target
-// directly at the endpoints returned by the relay.
+// directly at the endpoints returned by the relay and at a PROBE's source,
+// all dialled at once (§9.5 step 4). It is one try through one relay.
 func (n *Node) Punch(ctx context.Context, relay kad.Contact, target kad.ID) (*protocol.Session, error) {
-	session, err := n.Connect(ctx, relay)
-	if err != nil {
-		return nil, err
+	if s := n.liveSession(target); s != nil {
+		return s, nil
 	}
-	endpoints, err := n.relays.Punch(ctx, session, target)
-	if err != nil {
-		return nil, err
+	s, out := n.dialer().try(ctx, target, nil, []kad.Contact{relay})
+	if s != nil {
+		return s, nil
 	}
-	wait, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
-	var failed []error
-	for _, address := range endpoints {
-		try, stop := context.WithTimeout(wait, 4*time.Second)
-		direct, err := n.Connect(try, kad.Contact{ID: target, Endpoint: address})
-		stop()
-		if err == nil {
-			return direct, nil
-		}
-		failed = append(failed, err)
+	if len(out.errs) == 0 {
+		return nil, ErrUnreachable
 	}
-	if len(failed) == 0 {
-		return nil, &protocol.RemoteError{Code: wire.Error_NOT_FOUND}
-	}
-	return nil, errors.Join(failed...)
+	return nil, errors.Join(out.errs...)
 }
 
 // PreferED3K is the opt-in coexistence decision for a classic peer (§14.4).

@@ -55,3 +55,26 @@ func TestOfflineVoidsFailures(t *testing.T) {
 		}
 	}
 }
+
+// Review K8: a bucket with no contact still gets its refresh lookup.
+func TestEmptyBucketRefreshed(t *testing.T) {
+	tab := NewTable(ID{}, false, true)
+	now := time.Now()
+	// One contact in bucket 7; buckets 0..6 and 8 are empty.
+	tab.insert(tableEntry{contact: Contact{ID{1}, netip.MustParseAddrPort("127.0.0.1:42")}, due: now.Add(time.Hour)})
+	for b := range tab.refresh {
+		tab.refresh[b] = now.Add(time.Hour)
+	}
+	tab.refresh[3] = now
+	if _, targets := tab.dueWork(now); len(targets) != 1 || bucketIndex(tab.self, targets[0]) != 3 {
+		t.Fatal("empty bucket not refreshed", targets)
+	}
+	tab.refresh[8] = now
+	if _, targets := tab.dueWork(now); len(targets) != 1 || bucketIndex(tab.self, targets[0]) != 8 {
+		t.Fatal("bucket past the deepest not refreshed", targets)
+	}
+	tab.refresh[40] = now
+	if _, targets := tab.dueWork(now); len(targets) != 0 {
+		t.Fatal("refresh far past the occupied buckets", targets)
+	}
+}

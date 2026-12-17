@@ -31,9 +31,18 @@ type savedSpill struct {
 	Kind   wire.Kind
 	Until  time.Time
 }
+type savedQuota struct {
+	Target ID
+	Kind   wire.Kind
+	Pub    [32]byte
+	Site   netip.Prefix
+	Root   [32]byte
+	Until  time.Time
+}
 type savedIndex struct {
 	Records []savedRecord
 	Spill   []savedSpill
+	Quota   []savedQuota
 }
 
 func (n *Node) SaveIndex(file checkpoint.File, now time.Time) error {
@@ -60,12 +69,22 @@ func (n *Node) SaveIndex(file checkpoint.File, now time.Time) error {
 			state.Spill = append(state.Spill, savedSpill{t.target, t.kind, until})
 		}
 	}
+	for t, ledger := range s.ledgers {
+		for k, until := range ledger {
+			if now.Before(until) {
+				state.Quota = append(state.Quota, savedQuota{t.target, t.kind, k.pub, k.site, k.root, until})
+			}
+		}
+	}
 	s.mu.Unlock()
 	return file.Save(state)
 }
 
 // LoadIndex runs before Listen. Rebuild through admission, preserving original
 // expiry even when the remaining lifetime is less than a full refresh period.
+// The checkpoint as a whole is authenticated; a single record that no longer
+// passes admission (clock change, rotated keep rank, changed limits) is
+// skipped rather than discarding everything else (review K15).
 func (n *Node) LoadIndex(file checkpoint.File, now time.Time) error {
 	var state savedIndex
 	if err := file.Load(&state); errors.Is(err, os.ErrNotExist) {
@@ -73,42 +92,43 @@ func (n *Node) LoadIndex(file checkpoint.File, now time.Time) error {
 	} else if err != nil {
 		return err
 	}
-	if len(state.Records) > maxStoredRecords || len(state.Spill) > maxStoredRecords {
+	if len(state.Records) > maxStoredRecords || len(state.Spill) > maxStoredRecords || len(state.Quota) > maxLedgerEntries {
 		return checkpoint.ErrInvalid
 	}
 	tmp := NewNode(n.config)
+	for _, q := range state.Quota {
+		if now.Before(q.Until) && !q.Until.After(now.Add(keywordLifetime/2)) {
+			tmp.records.charge(recordTarget{q.Target, q.Kind}, quotaKey{q.Pub, q.Site, q.Root}, q.Until.Add(-keywordLifetime/2))
+		}
+	}
 	for _, r := range state.Records {
-		if !r.Expires.After(now) {
+		if !r.Expires.After(now) || !r.Host.IsValid() {
 			continue
 		}
 		target := recordTarget{r.Target, r.Kind}
-		if !r.Host.IsValid() {
-			return checkpoint.ErrInvalid
-		}
 		if r.Kind == wire.Kind_SOURCE {
 			p := new(wire.Peer)
 			if proto.Unmarshal(r.Data, p) != nil || !n.validSource(p) || r.Expires.After(now.Add(5*time.Hour)) || len(r.Name) > 255 {
-				return checkpoint.ErrInvalid
+				continue
 			}
 			if tmp.records.putSource(target, p, r.Name, r.Host, now) != wire.StoreResult_STORED {
-				return checkpoint.ErrInvalid
+				continue
 			}
 			key := recordKey{pub: r.Publisher}
-			saved, ok := tmp.records.sets[target][key]
-			if !ok {
-				return checkpoint.ErrInvalid
+			if saved, ok := tmp.records.sets[target][key]; ok {
+				saved.expires = r.Expires
+				tmp.records.sets[target][key] = saved
 			}
-			saved.expires = r.Expires
-			tmp.records.sets[target][key] = saved
 		} else {
 			envelope := new(wire.Signed)
 			if proto.Unmarshal(r.Data, envelope) != nil {
-				return checkpoint.ErrInvalid
+				continue
 			}
 			body, clean, err := VerifyRecord(r.Publisher[:], r.Kind, r.Target, r.Level, envelope, now, true)
-			if err != nil || !r.Expires.Equal(time.Unix(int64(body.Expires), 0)) || tmp.records.putSigned(target, r.Publisher, r.Host, clean, body, r.Level, r.Forwarded, now) != wire.StoreResult_STORED {
-				return checkpoint.ErrInvalid
+			if err != nil || !r.Expires.Equal(time.Unix(int64(body.Expires), 0)) {
+				continue
 			}
+			tmp.records.putSigned(target, r.Publisher, r.Host, clean, body, r.Level, r.Forwarded, now)
 		}
 	}
 	n.records.spill = make(map[recordTarget]time.Time)
@@ -118,5 +138,6 @@ func (n *Node) LoadIndex(file checkpoint.File, now time.Time) error {
 		}
 	}
 	n.records.sets, n.records.count, n.records.usage = tmp.records.sets, tmp.records.count, tmp.records.usage
+	n.records.ledgers, n.records.ledgerCount = tmp.records.ledgers, tmp.records.ledgerCount
 	return nil
 }

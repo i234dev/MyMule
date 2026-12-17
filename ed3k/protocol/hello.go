@@ -26,7 +26,8 @@ func ValidateHello(hello *wire.Hello) error {
 }
 
 // prepareHello owns a copy of the user's configuration and clears fields
-// supplied by this binding or reserved in version 1.
+// supplied by this binding or reserved in version 1. A local endpoint that
+// could not be dialled at all (port 0, IPv4-mapped, link-local) is an error.
 func prepareHello(hello *wire.Hello) (*wire.Hello, error) {
 	out := new(wire.Hello)
 	if hello != nil {
@@ -37,14 +38,22 @@ func prepareHello(hello *wire.Hello) (*wire.Hello, error) {
 	if err := normalizeHello(out); err != nil {
 		return nil, err
 	}
+	for _, ep := range [][]byte{out.Ep4, out.Ep6} {
+		if _, err := endpoint.Parse(ep); len(ep) != 0 && err != nil {
+			return nil, ErrMalformed
+		}
+	}
 	return out, nil
 }
 
+// normalizeHello applies the rules that make a Hello malformed and reads
+// out-of-range values as §5.5 says.
 func normalizeHello(hello *wire.Hello) error {
 	if len(hello.Agent) > 64 || len(hello.Nick) > 64 || !utf8.ValidString(hello.Agent) || !utf8.ValidString(hello.Nick) {
 		return ErrMalformed
 	}
-	if !validEndpoint(hello.Observed, 0) || !validEndpoint(hello.Ep4, 6) || !validEndpoint(hello.Ep6, 18) {
+	// Only a wrong length makes an endpoint field malformed (§0, §5.5).
+	if !endpointSize(hello.Observed, 6, 18) || !endpointSize(hello.Ep4, 6, 6) || !endpointSize(hello.Ep6, 18, 18) {
 		return ErrMalformed
 	}
 	if hello.Nat > 3 {
@@ -56,16 +65,16 @@ func normalizeHello(hello *wire.Hello) error {
 	return nil
 }
 
-// A zero size accepts either family. An absent endpoint is valid in both.
-func validEndpoint(body []byte, size int) bool {
-	if len(body) == 0 {
-		return true
-	}
-	if size != 0 && len(body) != size || len(body) != 6 && len(body) != 18 {
-		return false
-	}
-	_, err := endpoint.Parse(body)
-	return err == nil
+func endpointSize(body []byte, a, b int) bool {
+	return len(body) == 0 || len(body) == a || len(body) == b
+}
+
+// acceptable reports whether a wire endpoint may be used in this network:
+// an address §8.2 (7) accepts, or (8) in a named network, never port 0, an
+// IPv4-mapped IPv6 address or fe80::/10 (§5.5, §8.2).
+func acceptable(body []byte, named bool) bool {
+	ep, err := endpoint.Parse(body)
+	return err == nil && endpoint.Allowed(ep, named)
 }
 
 func observedEndpoint(conn *transport.Conn) ([]byte, error) {
@@ -76,7 +85,11 @@ func observedEndpoint(conn *transport.Conn) ([]byte, error) {
 	return endpoint.Append(nil, ep), nil
 }
 
-func readHello(frame Frame, observed []byte) (*wire.Hello, error) {
+// readHello decodes the peer's Hello. observed is the peer's endpoint as
+// this node sees it, so its length is the connection's family. An endpoint
+// field of the right length that is not acceptable, and an observed of the
+// other family, read as absent; the Hello stands (§5.5, review F3/F11).
+func readHello(frame Frame, observed []byte, named bool) (*wire.Hello, error) {
 	if frame.Type != TypeHello {
 		return nil, ErrMalformed
 	}
@@ -87,16 +100,21 @@ func readHello(frame Frame, observed []byte) (*wire.Hello, error) {
 	if err := normalizeHello(hello); err != nil {
 		return nil, err
 	}
-	sameFamily := hello.Ep6
-	if len(observed) == 6 {
-		sameFamily = hello.Ep4
+	if len(hello.Observed) != len(observed) || !acceptable(hello.Observed, named) {
+		hello.Observed = nil
 	}
-	if len(sameFamily) != 0 {
-		if !validEndpoint(observed, 0) {
-			// A link-local IPv6 address has no interface scope on the wire.
-			hello.Ep6 = nil
-		} else {
-			copy(sameFamily, observed[:len(observed)-2])
+	// In the connection's family the address is the observed one, whatever
+	// Hello says (§5.5): only the port and the observed address are judged.
+	sameFamily, otherFamily := &hello.Ep6, &hello.Ep4
+	if len(observed) == 6 {
+		sameFamily, otherFamily = &hello.Ep4, &hello.Ep6
+	}
+	if len(*sameFamily) != 0 {
+		copy(*sameFamily, observed[:len(observed)-2])
+	}
+	for _, ep := range []*[]byte{sameFamily, otherFamily} {
+		if !acceptable(*ep, named) {
+			*ep = nil
 		}
 	}
 	return hello, nil
@@ -123,7 +141,7 @@ func exchangeHello(ctx context.Context, conn *transport.Conn, template *wire.Hel
 		return nil, err
 	}
 	local := proto.CloneOf(template)
-	if validEndpoint(observed, 0) {
+	if acceptable(observed, conn.NamedNetwork()) {
 		local.Observed = observed
 	}
 	var stream *transport.Stream
@@ -151,7 +169,7 @@ func exchangeHello(ctx context.Context, conn *transport.Conn, template *wire.Hel
 	frame, err := readFrame(stream, bodies.reserver(ctx))
 	var peer *wire.Hello
 	if err == nil {
-		peer, err = readHello(frame, observed)
+		peer, err = readHello(frame, observed, conn.NamedNetwork())
 	}
 	if err != nil {
 		if !initiator && frame.Type != TypeError && (errors.Is(err, ErrMalformed) || errors.Is(err, ErrUnsupported)) {

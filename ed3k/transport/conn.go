@@ -24,6 +24,7 @@ type Conn struct {
 	id          [identity.NodeIDSize]byte
 	link        *connectionLink
 	handshakeAt time.Time
+	named       bool
 }
 
 // newConn wraps a QUIC connection once its handshake completed; only then is
@@ -48,6 +49,10 @@ func (c *Conn) PeerKey() ed25519.PublicKey { return bytes.Clone(c.pub) }
 
 // PeerNodeID returns the peer's authenticated node ID (§6.1).
 func (c *Conn) PeerNodeID() [identity.NodeIDSize]byte { return c.id }
+
+// NamedNetwork reports whether the connection belongs to a named network
+// (§4.3), where private addresses are acceptable (§8.2 (8)).
+func (c *Conn) NamedNetwork() bool { return c.named }
 
 // HandshakeTime returns when the authenticated QUIC handshake completed.
 func (c *Conn) HandshakeTime() time.Time { return c.handshakeAt }

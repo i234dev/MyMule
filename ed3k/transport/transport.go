@@ -238,6 +238,7 @@ func (l *Listener) Accept(ctx context.Context) (*Conn, error) {
 			qc.CloseWithError(CodeNoKey, "")
 			continue // OnRejected fires: a.accepted is still false
 		}
+		c.named = l.t.cfg.NetworkName != ""
 		if l.t.budget != nil {
 			c.link = l.t.budget.lookup(qc)
 			if c.link == nil {
@@ -333,6 +334,7 @@ func (t *Transport) dialTLS(ctx context.Context, addr *net.UDPAddr, expected [id
 		qc.CloseWithError(CodeNoKey, "")
 		return nil, err
 	}
+	c.named = t.cfg.NetworkName != ""
 	if t.budget != nil {
 		c.link, err = t.budget.connect(qc, c.id, false)
 		if err != nil {

@@ -65,6 +65,7 @@ type Node struct {
 	observed     nat.Observer
 	reach        *nat.ReachTester
 	relays       *nat.RelayService
+	traversal    traversal
 
 	mu      sync.Mutex
 	live    map[kad.Contact]*protocol.Session
@@ -118,6 +119,8 @@ func Start(pc net.PacketConn, key *identity.NodeKey, config Config) (*Node, erro
 	if config.Address6.Addr().Is6() {
 		n.observed.DeclareOpen(config.Address6, config.NetworkName != "")
 	}
+	n.observed.Named = config.NetworkName != ""
+	n.traversal.init(n.ctx, tr.Probes(), n.observed.Named)
 	n.relays = nat.NewRelayService(n.tr, &n.observed, config.NetworkName != "", config.Index)
 	if err := protocol.ValidateHello(n.hello(false)); err != nil {
 		cancel()
@@ -134,7 +137,7 @@ func Start(pc net.PacketConn, key *identity.NodeKey, config Config) (*Node, erro
 		return nil, err
 	}
 	n.listener = ln
-	n.reach = nat.NewReachTester(n.ctx, n.tr, config.NetworkName != "", n.routing.Table, n.Connect)
+	n.reach = nat.NewReachTester(n.tr, n.traversal.inbox, config.NetworkName != "", n.routing.Table, n.Connect)
 	go n.uploads.RunOffers(n.ctx, n.callback)
 	go n.accept()
 	return n, nil

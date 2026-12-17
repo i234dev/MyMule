@@ -53,6 +53,9 @@ func newCodec(networkName string) (codec, error) {
 }
 
 func (c codec) key(id [identity.ObfIDSize]byte, direction byte, salt [saltSize]byte) [32]byte {
+	if keyHook != nil {
+		keyHook()
+	}
 	var material [16 + identity.ObfIDSize + 1 + saltSize]byte
 	n := copy(material[:], c.netID)
 	n += copy(material[n:], id[:])
@@ -108,8 +111,19 @@ func maskedLen(k kind, payloadSize, paddingSize int) int {
 // open verifies the format before allocating the body. The result owns its
 // memory so that it can outlive the socket's receive buffer.
 func (c codec) open(packet []byte, id [identity.ObfIDSize]byte, direction byte) (kind, []byte, bool) {
+	k, body, _, ok := c.unmask(packet, id, direction)
+	return k, body, ok
+}
+
+// keyHook, when set by a test, observes each per-datagram key derivation.
+var keyHook func()
+
+// unmask is open that also reports whether magic matched with this key,
+// even when later checks fail (the datagram then still belongs to ed3k on a
+// shared socket, as matchesMagic says), deriving the key only once.
+func (c codec) unmask(packet []byte, id [identity.ObfIDSize]byte, direction byte) (k kind, body []byte, magicOK, ok bool) {
 	if len(packet) < overhead || len(packet) > maxWireSize {
-		return 0, nil, false
+		return 0, nil, false, false
 	}
 	key := c.key(id, direction, [saltSize]byte(packet[:saltSize]))
 	xof := blake3.New(32, key[:]).XOF()
@@ -117,41 +131,44 @@ func (c codec) open(packet []byte, id [identity.ObfIDSize]byte, direction byte) 
 	xof.Read(header[:])
 	subtle.XORBytes(header[:], header[:], packet[saltSize:overhead])
 	if [4]byte(header[:4]) != magic {
-		return 0, nil, false
+		return 0, nil, false, false
 	}
-	k := kind(header[4] >> 6)
+	k = kind(header[4] >> 6)
+	if direction == fromAcceptor && k == probe {
+		return 0, nil, false, false // falls through to step 2 (§4.5)
+	}
 	pad := int(header[4] & maxPadding)
 	bodyStart := overhead + pad
 	if bodyStart > len(packet) {
-		return 0, nil, false
+		return 0, nil, true, false
 	}
 	bodySize := len(packet) - bodyStart
 	switch k {
 	case data, handshake:
 		if bodySize == 0 || bodySize > maxQUICSize {
-			return 0, nil, false
+			return 0, nil, true, false
 		}
 	case fragment:
 		if bodySize < 2 || bodySize > 2+maxQUICSize {
-			return 0, nil, false
+			return 0, nil, true, false
 		}
 	case probe:
-		if bodySize != 8 || direction != toAcceptor {
-			return 0, nil, false
+		if bodySize != 8 {
+			return 0, nil, true, false
 		}
 	}
 	var mask [maxWireSize - overhead]byte
 	n := maskedLen(k, len(packet)-saltSize, pad) - headerSize
 	xof.Read(mask[:n])
-	body := append([]byte(nil), packet[bodyStart:]...)
+	body = append([]byte(nil), packet[bodyStart:]...)
 	subtle.XORBytes(body, body[:n-pad], mask[pad:n])
 	if (k == data || k == handshake) && (body[0]&0x80 != 0) != (k == handshake) {
-		return 0, nil, false
+		return 0, nil, true, false
 	}
 	if k == fragment && (body[1]&15 < 2 || body[1]>>4 >= body[1]&15) {
-		return 0, nil, false
+		return 0, nil, true, false
 	}
-	return k, body, true
+	return k, body, true, true
 }
 
 // matchesMagic keeps malformed ed3k payloads with this binding on a shared

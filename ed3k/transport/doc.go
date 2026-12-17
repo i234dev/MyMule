@@ -33,12 +33,29 @@
 // binding handles peer rebinding on the UDP socket used by NewTransport.
 //
 // QUIC starts at 1,200 bytes. The socket uses a conservative 1,232-byte UDP
-// payload limit and reserves framing space when padding. This phase keeps
-// PMTU discovery disabled. File-transfer code will own the post-handshake
-// delivery check before sending Block data. With a 1,200-byte QUIC ceiling,
-// the specification lets full file-data datagrams act as that path's probes.
+// payload limit and reserves framing space when padding. PMTU discovery
+// stays disabled. With a 1,200-byte QUIC ceiling no PING can exceed the
+// datagrams, so §4.4 lets full file-data datagrams act as the probes of the
+// 1,213-byte path check: QUIC loss detection and the idle timeout end a path
+// dropping them, and no separate check runs. That holds only while PMTU
+// discovery stays off; enabling it requires implementing the padded-PING
+// check of §4.4 (hold back file data until a datagram of at least 1,213
+// bytes is acknowledged, close after 3 lost probes) first (review T9).
 //
 // Resumption, 0-RTT and selective keepalive stay disabled. PROBE datagrams
-// are consumed at the UDP boundary. NAT traversal will use them in a later
-// phase.
+// are consumed at the UDP boundary and handed to the NAT code.
+//
+// # Known limits
+//
+// These are permitted by the specification and recorded here (review T7):
+//
+//   - No replay cache of salts on HANDSHAKE and FRAGMENT datagrams (a MAY of
+//     §4.4). QUIC drops replayed packets of an existing connection; a
+//     replayed Initial costs one handshake attempt.
+//   - Congestion control is quic-go's (NewReno-like); there is no BBR.
+//   - Private addresses are exempt from the host-address row and address
+//     bans only in a named network. The other case of §4.6, a peer found in
+//     the local network, needs LAN discovery, which is not built.
+//   - An address ban drops the address's new flows at the UDP binding,
+//     silently, before QUIC (§4.6); connections already open stay.
 package transport

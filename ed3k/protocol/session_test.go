@@ -17,7 +17,14 @@ import (
 	"mymule/ed3k/transport"
 )
 
+// testTransport joins a named network, where loopback endpoints are
+// acceptable (§8.2 (8)).
 func testTransport(t *testing.T) (*transport.Transport, *identity.NodeKey) {
+	t.Helper()
+	return testTransportIn(t, "protocol-tests")
+}
+
+func testTransportIn(t *testing.T, network string) (*transport.Transport, *identity.NodeKey) {
 	t.Helper()
 	pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -28,7 +35,7 @@ func testTransport(t *testing.T) (*transport.Transport, *identity.NodeKey) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tr, err := transport.NewTransport(pc, key, transport.Config{})
+	tr, err := transport.NewTransport(pc, key, transport.Config{NetworkName: network})
 	if err != nil {
 		t.Fatal(err)
 	}

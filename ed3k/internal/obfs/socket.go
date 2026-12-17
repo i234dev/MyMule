@@ -20,6 +20,12 @@ const (
 	creditLifetime     = 30 * time.Second
 	maxCredit          = 64 << 10 // Bound unused credit on established paths.
 	maxFragmentIDs     = 65536
+
+	// flightGap separates two flights of one long-header packet type (§4.4):
+	// QUIC writes the datagrams of a flight back to back, and resends one
+	// only after a probe timeout, which is 300 ms or more while the
+	// handshake has no answer (no RTT sample yet).
+	flightGap = 20 * time.Millisecond
 )
 
 // Socket adapts a UDP PacketConn to the QUIC stack. Its underlying socket
@@ -29,7 +35,12 @@ type Socket struct {
 	// Legacy receives non-ed3k datagrams synchronously. Set before starting
 	// the reader. The callback must not block or retain the borrowed slice.
 	Legacy func(netip.AddrPort, []byte)
+	// RefuseNewFlow, if set, is asked for each acceptor-side Initial or
+	// 0-RTT packet before QUIC sees it; true drops the datagram silently,
+	// as §4.6 wants for a banned address. Set before starting the reader.
+	RefuseNewFlow func(netip.AddrPort) bool
 	net.PacketConn
+	clock func() time.Time // tests only; nil reads time.Now
 	codec codec
 	local [identity.ObfIDSize]byte
 
@@ -134,16 +145,27 @@ func (s *Socket) ReadFrom(dst []byte) (int, net.Addr, error) {
 		if !ok {
 			continue
 		}
-		if s.Legacy != nil && n > 0 && s.isLegacy(source, s.readBuffer[:n]) {
-			s.Legacy(source, s.readBuffer[:n])
+		packet := s.readBuffer[:n]
+		if n < overhead || n > maxWireSize || excludedSaltPrefix(packet[0]) {
+			// Never ed3k (an excluded salt routes to eD2K, §14.1), except
+			// a malformed datagram too large for the format.
+			if s.Legacy != nil && n > 0 && s.isLegacy(source, packet) {
+				s.Legacy(source, packet)
+			}
 			continue
 		}
-		if n < overhead || n > maxWireSize {
+		now := s.now()
+		body, wireBytes, direction, matched := s.receive(source, packet, now)
+		if !matched {
+			if s.Legacy != nil {
+				s.Legacy(source, packet)
+			}
 			continue
 		}
-		now := time.Now()
-		body, wireBytes, direction := s.receive(source, s.readBuffer[:n], now)
 		if len(body) == 0 || len(body) > len(dst) {
+			continue
+		}
+		if direction == toAcceptor && s.RefuseNewFlow != nil && startsFlow(body) && s.RefuseNewFlow(source) {
 			continue
 		}
 		s.lastDirection, s.lastWireSize = direction, wireBytes
@@ -164,7 +186,23 @@ func (s *Socket) CreditDatagram(addr net.Addr, n int) {
 	}
 }
 
-func (s *Socket) receive(source netip.AddrPort, packet []byte, now time.Time) ([]byte, int, byte) {
+func (s *Socket) now() time.Time {
+	if s.clock != nil {
+		return s.clock()
+	}
+	return time.Now()
+}
+
+// startsFlow reports a QUIC v1 long-header Initial or 0-RTT packet first in
+// the datagram (RFC 9000 §17.2): the packets that open a connection.
+func startsFlow(body []byte) bool {
+	return body[0]&0x80 != 0 && (body[0]>>4)&3 <= 1
+}
+
+// receive tries each key once (§4.5). matched reports that magic matched
+// under one of them, even if the datagram failed a later check, so a socket
+// shared with eD2K hands it nowhere else.
+func (s *Socket) receive(source netip.AddrPort, packet []byte, now time.Time) (body []byte, wireBytes int, direction byte, matched bool) {
 	s.incoming.expire(now)
 	s.mu.Lock()
 	var keys [][identity.ObfIDSize]byte
@@ -173,16 +211,19 @@ func (s *Socket) receive(source netip.AddrPort, packet []byte, now time.Time) ([
 	}
 	s.mu.Unlock()
 	for _, id := range keys {
-		if k, body, ok := s.codec.open(packet, id, fromAcceptor); ok {
+		k, body, magicOK, ok := s.codec.unmask(packet, id, fromAcceptor)
+		if ok {
 			b, n := s.complete(source, id, fromAcceptor, k, body, len(packet), now)
-			return b, n, fromAcceptor
+			return b, n, fromAcceptor, true
 		}
+		matched = matched || magicOK
 	}
-	if k, body, ok := s.codec.open(packet, s.local, toAcceptor); ok {
+	k, body, magicOK, ok := s.codec.unmask(packet, s.local, toAcceptor)
+	if ok {
 		b, n := s.complete(source, s.local, toAcceptor, k, body, len(packet), now)
-		return b, n, toAcceptor
+		return b, n, toAcceptor, true
 	}
-	return nil, 0, toAcceptor
+	return nil, 0, toAcceptor, matched || magicOK
 }
 
 func (s *Socket) complete(source netip.AddrPort, id [identity.ObfIDSize]byte, direction byte, k kind, body []byte, n int, now time.Time) ([]byte, int) {
@@ -377,8 +418,12 @@ type sender struct {
 	direction byte
 	live      bool
 
-	mu       sync.Mutex
+	mu sync.Mutex
+	// attempts counts flights per long-header packet type (§4.4); the first
+	// two are fragmented. lastSent and split describe the current flight.
 	attempts [4]uint8
+	lastSent [4]time.Time
+	split    [4]bool
 }
 
 func (w *sender) write(p []byte, addr net.Addr, validated bool) error {
@@ -388,8 +433,13 @@ func (w *sender) write(p []byte, addr net.Addr, validated bool) error {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	now := time.Now()
-	onWire, lease := w.shape(p, destination, now)
+	now := w.socket.now()
+	// A datagram counts under the type of its first long-header packet;
+	// datagrams of that type written back to back are one flight (§4.4).
+	long, packetType := p[0]&0x80 != 0, (p[0]>>4)&3
+	newFlight := long && now.Sub(w.lastSent[packetType]) > flightGap
+	split := long && (newFlight && w.attempts[packetType] < 2 || !newFlight && w.split[packetType])
+	onWire, lease := w.shape(p, destination, now, split)
 	size := 0
 	for _, piece := range onWire {
 		size += len(piece)
@@ -412,12 +462,15 @@ func (w *sender) write(p []byte, addr net.Addr, validated bool) error {
 	}
 	for i, piece := range onWire {
 		n, err := w.socket.PacketConn.WriteTo(piece, addr)
-		if i == 0 && lease != nil {
-			if n > 0 {
-				w.attempts[(p[0]>>4)&3]++
-			} else {
-				w.socket.releaseFragmentID(lease)
+		if i == 0 && n > 0 && long {
+			if newFlight {
+				w.attempts[packetType] = min(w.attempts[packetType]+1, 255)
+				w.split[packetType] = split
 			}
+			w.lastSent[packetType] = now
+		}
+		if i == 0 && n == 0 && lease != nil {
+			w.socket.releaseFragmentID(lease)
 		}
 		if err != nil {
 			return err
@@ -438,12 +491,11 @@ func (s *Socket) releaseFragmentID(lease *idLease) {
 	}
 }
 
-func (w *sender) shape(p []byte, addr netip.AddrPort, now time.Time) ([][]byte, *idLease) {
+func (w *sender) shape(p []byte, addr netip.AddrPort, now time.Time, split bool) ([][]byte, *idLease) {
 	if p[0]&0x80 == 0 {
 		return [][]byte{w.packet(data, p)}, nil
 	}
-	packetType := (p[0] >> 4) & 3 // QUIC v1 long header (RFC 9000 §17.2).
-	if len(p) >= 4 && len(p) <= InitialWireLimit-overhead-2 && w.attempts[packetType] < 2 {
+	if split && len(p) >= 4 && len(p) <= InitialWireLimit-overhead-2 {
 		lease := w.socket.fragmentID(addr, now)
 		if lease != nil {
 			total := 2 + mathrand.IntN(min(4, len(p))-1)

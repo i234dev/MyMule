@@ -20,11 +20,14 @@ import (
 var ErrLink = errors.New("ed3k: invalid link")
 
 type File struct {
-	Root                      filehash.Digest
-	Size                      uint64
-	Name                      string
-	ED2K                      *[16]byte
-	WebSeeds, Hosters, Halves []string
+	Root filehash.Digest
+	Size uint64
+	Name string
+	ED2K *[16]byte
+	// WebSeeds (ws) are HTTP sources of the whole file and HashTrees (wh)
+	// URLs of its hash tree (extensions/http-source.md); Hosters (hl) are
+	// links at file hosters (extensions/hoster.md).
+	WebSeeds, HashTrees, Hosters []string
 }
 
 // ParseFile decodes file metadata. URL lists are returned as claims; parsing
@@ -53,7 +56,7 @@ func ParseFile(text string) (File, error) {
 		return File{}, ErrLink
 	}
 	out := File{Root: filehash.Digest(root), Size: size, Name: one(params, "dn"),
-		WebSeeds: params["ws"], Hosters: params["wh"], Halves: params["hl"]}
+		WebSeeds: params["ws"], HashTrees: params["wh"], Hosters: params["hl"]}
 	if _, present := params["ed2k"]; present {
 		value, err := hex.DecodeString(one(params, "ed2k"))
 		if err != nil || len(value) != 16 {
@@ -61,9 +64,6 @@ func ParseFile(text string) (File, error) {
 		}
 		digest := [16]byte(value)
 		out.ED2K = &digest
-	}
-	if size == 0 && filehash.VerifySmall(out.Root, 0, nil) != nil {
-		return File{}, ErrLink
 	}
 	return out, nil
 }
@@ -97,7 +97,7 @@ func ParseNode(text string, named bool) ([]kad.Contact, error) {
 	var out []kad.Contact
 	var family [2]bool
 	for _, raw := range params["ep"] {
-		ep, err := netip.ParseAddrPort(raw)
+		ep, err := parseEndpoint(raw)
 		if err != nil || !endpoint.Allowed(ep, named) {
 			return nil, ErrLink
 		}
@@ -114,6 +114,27 @@ func ParseNode(text string, named bool) ([]kad.Contact, error) {
 	return out, nil
 }
 
+// parseEndpoint reads ep as the template shows it: ip:port or [ip6]:port,
+// without a zone ID and without a leading zero in the port or an IPv4 octet
+// (netip refuses those octets itself).
+func parseEndpoint(raw string) (netip.AddrPort, error) {
+	host, port, found := strings.Cut(raw, "]:")
+	if found {
+		host = strings.TrimPrefix(host, "[")
+	} else if i := strings.LastIndexByte(raw, ':'); i >= 0 {
+		host, port = raw[:i], raw[i+1:]
+	}
+	if strings.ContainsRune(host, '%') || port == "" || len(port) > 1 && port[0] == '0' ||
+		strings.IndexFunc(port, func(r rune) bool { return r < '0' || r > '9' }) >= 0 {
+		return netip.AddrPort{}, ErrLink
+	}
+	ep, err := netip.ParseAddrPort(raw)
+	if err != nil || ep.Addr().Zone() != "" || ep.Addr().Is4() && found {
+		return netip.AddrPort{}, ErrLink
+	}
+	return ep, nil
+}
+
 func parse(text, kind string, single ...string) (map[string][]string, error) {
 	scheme, rest, found := strings.Cut(text, ":")
 	if !found || !strings.EqualFold(scheme, "ed3k") || strings.Contains(rest, "#") {
@@ -125,9 +146,11 @@ func parse(text, kind string, single ...string) (map[string][]string, error) {
 	}
 	out := make(map[string][]string)
 	for _, param := range strings.Split(raw, "&") {
+		// Empty components and parameters without "=" are ignored, known
+		// names included (§13.2); a link so left without b3 or sz is invalid.
 		key, value, found := strings.Cut(param, "=")
 		if !found {
-			return nil, ErrLink
+			continue
 		}
 		key, err := url.PathUnescape(key)
 		if err != nil || !utf8.ValidString(key) {

@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"mymule/ed3k/identity"
@@ -114,7 +115,8 @@ func run(ctx context.Context) error {
 		n.Share(file)
 		root := file.Root()
 		roots = append(roots, root)
-		log.Printf("ed3k:file?b3=%s&sz=%d&ed2k=%x", base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(root[:]), file.Size(), file.ED2K())
+		// §13.2: base32 tokens are written lower case, without padding.
+		log.Printf("ed3k:file?b3=%s&sz=%d&ed2k=%x", strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(root[:])), file.Size(), file.ED2K())
 	}
 	bridge, err := review.New(n, review.Config{Directory: filepath.Join(c.Directory, "files"), Token: os.Getenv("ED3K_REVIEW_TOKEN"), MyMule: c.MyMule, APIKey: os.Getenv("MYMULE_API_KEY"), Named: true, MaxSize: c.MaxBytes})
 	if err != nil {

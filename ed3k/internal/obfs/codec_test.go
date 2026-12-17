@@ -92,15 +92,15 @@ func TestWholeDatagramVectors(t *testing.T) {
 			case 0:
 				handshakeBody = body
 			case 1:
-				if got, credit, _ := s.receive(source, wire, time.Now()); got != nil || credit != 0 {
+				if got, credit, _, _ := s.receive(source, wire, time.Now()); got != nil || credit != 0 {
 					t.Fatal("incomplete fragment was delivered or credited")
 				}
 			case 2:
-				if got, credit, _ := s.receive(source, wire, time.Now()); !bytes.Equal(got, handshakeBody) || credit <= len(got) {
+				if got, credit, _, _ := s.receive(source, wire, time.Now()); !bytes.Equal(got, handshakeBody) || credit <= len(got) {
 					t.Fatal("assembled packet or wire-byte credit is wrong")
 				}
 			case 4:
-				if got, credit, _ := s.receive(source, wire, time.Now()); got != nil || credit != 0 {
+				if got, credit, _, _ := s.receive(source, wire, time.Now()); got != nil || credit != 0 {
 					t.Fatal("PROBE reached QUIC or was credited")
 				}
 			}
@@ -227,11 +227,14 @@ func TestWireAmplificationAcrossRoutes(t *testing.T) {
 func TestFragmentFallback(t *testing.T) {
 	pc := &recordedSocket{}
 	s, _ := Wrap(pc, [identity.NodeIDSize]byte{}, "")
+	now := time.Now()
+	s.clock = func() time.Time { return now }
 	w := sender{socket: s}
 	addr := net.UDPAddrFromAddrPort(netip.MustParseAddrPort("192.0.2.1:4662"))
 	p := append([]byte{0xc3}, make([]byte, 1199)...)
 	ids := make(map[byte]bool)
 	for attempt := range 3 {
+		now = now.Add(300 * time.Millisecond) // a probe timeout later
 		pc.out = nil
 		if err := w.write(p, addr, true); err != nil {
 			t.Fatal(err)
@@ -397,5 +400,112 @@ func TestSharedSocketDispatch(t *testing.T) {
 	}
 	if len(got) != 2 || !bytes.Equal(got[0], classic[0]) || !bytes.Equal(got[1], classic[1]) {
 		t.Fatal(got)
+	}
+}
+
+// Review T4 (spec 4e1f73e §4.4): an attempt is a flight, so a flight of two
+// datagrams counts once, and a datagram counts under its first packet type.
+func TestFragmentAttemptsCountFlights(t *testing.T) {
+	pc := &recordedSocket{}
+	s, _ := Wrap(pc, [identity.NodeIDSize]byte{}, "")
+	now := time.Now()
+	s.clock = func() time.Time { return now }
+	w := sender{socket: s}
+	addr := net.UDPAddrFromAddrPort(netip.MustParseAddrPort("192.0.2.1:4662"))
+	handshakePacket := append([]byte{0xe3}, make([]byte, 599)...) // long header, type Handshake
+	initialFirst := append([]byte{0xc3}, make([]byte, 599)...)    // Initial with a Handshake coalesced
+	fragmented := func() bool {
+		k, _, ok := s.codec.open(pc.out[0], w.id, w.direction)
+		return ok && k == fragment
+	}
+	for flight := range 3 {
+		for datagram := range 3 {
+			pc.out = nil
+			if err := w.write(handshakePacket, addr, true); err != nil {
+				t.Fatal(err)
+			}
+			if got := fragmented(); got != (flight < 2) {
+				t.Fatalf("flight %d datagram %d fragmented=%v", flight, datagram, got)
+			}
+			now = now.Add(time.Millisecond)
+		}
+		now = now.Add(300 * time.Millisecond)
+	}
+	if w.attempts[2] != 3 {
+		t.Fatalf("Handshake flights counted %d", w.attempts[2])
+	}
+	pc.out = nil
+	if err := w.write(initialFirst, addr, true); err != nil || !fragmented() || w.attempts[0] != 1 {
+		t.Fatalf("Initial-first datagram: %v, attempts %v", err, w.attempts)
+	}
+}
+
+// Review T8: with a legacy handler an ed3k datagram derives each candidate
+// key once.
+func TestLegacyRoutingDerivesKeysOnce(t *testing.T) {
+	pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	s, _ := Wrap(pc, [16]byte{1}, "")
+	defer s.Register(peer.LocalAddr().(*net.UDPAddr), [16]byte{2})()
+	s.Legacy = func(netip.AddrPort, []byte) { t.Error("ed3k datagram handed to the legacy protocol") }
+	var derived int
+	keyHook = func() { derived++ }
+	defer func() { keyHook = nil }()
+	if _, err := peer.WriteTo(s.codec.seal(nil, s.local, toAcceptor, randomSalt(), data, nil, []byte{0x42}), pc.LocalAddr()); err != nil {
+		t.Fatal(err)
+	}
+	derived = 0
+	pc.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var dst [1200]byte
+	if n, _, err := s.ReadFrom(dst[:]); err != nil || n != 1 || dst[0] != 0x42 {
+		t.Fatal(n, err)
+	}
+	if derived != 2 { // the outbound key of that source, then our own
+		t.Fatalf("%d key derivations for one datagram", derived)
+	}
+}
+
+// Review T1: a refused source's new flow is dropped silently; its other
+// packets still reach QUIC.
+func TestRefusedNewFlowIsDropped(t *testing.T) {
+	pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	s, _ := Wrap(pc, [16]byte{1}, "")
+	var asked []netip.AddrPort
+	s.RefuseNewFlow = func(source netip.AddrPort) bool { asked = append(asked, source); return true }
+	for _, body := range [][]byte{{0xc3, 1}, {0xd3, 2}, {0xe3, 3}, {0x41}} { // Initial, 0-RTT, Handshake, short
+		k := handshake
+		if body[0]&0x80 == 0 {
+			k = data
+		}
+		if _, err := peer.WriteTo(s.codec.seal(nil, s.local, toAcceptor, randomSalt(), k, nil, body), pc.LocalAddr()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pc.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var dst [1200]byte
+	for _, want := range []byte{0xe3, 0x41} {
+		if n, _, err := s.ReadFrom(dst[:]); err != nil || n == 0 || dst[0] != want {
+			t.Fatalf("got %x (%d, %v), want %x", dst[0], n, err, want)
+		}
+	}
+	if len(asked) != 2 || asked[0] != peer.LocalAddr().(*net.UDPAddr).AddrPort() {
+		t.Fatalf("asked for %v", asked)
 	}
 }

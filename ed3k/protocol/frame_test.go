@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/klauspost/compress/zstd"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
 	wire "mymule/ed3k/proto"
@@ -210,4 +211,48 @@ func FuzzReadFrame(f *testing.F) {
 			t.Fatalf("frame round trip: %v", err)
 		}
 	})
+}
+
+// Review F5: every 32-bit varint field is range checked, not only those of
+// Hello and Error.
+func TestVarintRangeInEveryMessage(t *testing.T) {
+	big := protowire.AppendVarint(nil, 1<<32+1)
+	field := func(num protowire.Number, typ protowire.Type, value []byte) []byte {
+		return append(protowire.AppendTag(nil, num, typ), value...)
+	}
+	for _, test := range []struct {
+		name string
+		body []byte
+		msg  proto.Message
+	}{
+		{"uint32", field(4, protowire.VarintType, big), new(wire.KadAnswer)},                                                          // load
+		{"packed uint32", field(12, protowire.BytesType, protowire.AppendBytes(nil, append([]byte{1}, big...))), new(wire.KadAnswer)}, // sites
+		{"unpacked uint32", field(12, protowire.VarintType, big), new(wire.KadAnswer)},
+		{"enum", field(10, protowire.VarintType, big), new(wire.KadAnswer)},                                                                       // results
+		{"nested uint32", field(2, protowire.BytesType, protowire.AppendBytes(nil, field(5, protowire.VarintType, big))), new(wire.BrowseAnswer)}, // files[].sources
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			tag := uint64(TypeOf(test.msg)) << 1
+			buf.Write(protowire.AppendVarint(protowire.AppendVarint(nil, tag), uint64(len(test.body))))
+			buf.Write(test.body)
+			frame, err := ReadFrame(&buf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := frame.Decode(test.msg); !errors.Is(err, ErrMalformed) {
+				t.Fatalf("decoded %v: %v", test.msg, err)
+			}
+		})
+	}
+	ok := &wire.KadAnswer{Load: 1<<32 - 1, Sites: []uint32{1<<32 - 1, 0}, Results: []wire.StoreResult{1}}
+	var buf bytes.Buffer
+	if err := WriteFrame(&buf, ok, false); err != nil {
+		t.Fatal(err)
+	}
+	frame, err := ReadFrame(&buf)
+	got := new(wire.KadAnswer)
+	if err != nil || frame.Decode(got) != nil || !proto.Equal(got, ok) {
+		t.Fatalf("in-range values: %v %v", got, err)
+	}
 }

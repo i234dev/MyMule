@@ -10,6 +10,7 @@ import (
 
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 // MaxBodySize is the size limit both on the wire and after decompression.
@@ -32,10 +33,19 @@ type Frame struct {
 	body       []byte
 }
 
+// bodyChunk is the first allocation for a frame body. More memory is
+// allocated only as the peer's bytes arrive, at most doubling each time, so
+// a header declaring 1 MiB costs nothing until its body is sent (§5.2).
+const bodyChunk = 16 << 10
+
 // ReadFrame consumes exactly one frame. It preserves any following raw bytes
 // and returns io.EOF at a clean frame boundary. On a body error it still
 // returns the type read from the header.
-func ReadFrame(r io.Reader) (Frame, error) {
+func ReadFrame(r io.Reader) (Frame, error) { return readFrame(r, nil) }
+
+// readFrame calls reserve, when set, with the declared body length before it
+// reads the first body byte, and the returned release once the body is read.
+func readFrame(r io.Reader, reserve func(int) (func(), error)) (Frame, error) {
 	tag, err := readVarint(r)
 	if err != nil {
 		return Frame{}, err
@@ -56,14 +66,42 @@ func ReadFrame(r io.Reader) (Frame, error) {
 			return f, ErrMalformed
 		}
 	}
-	f.body = make([]byte, int(length))
-	if _, err := io.ReadFull(r, f.body); err != nil {
+	if reserve != nil && length != 0 {
+		release, err := reserve(int(length))
+		if err != nil {
+			return f, err
+		}
+		defer release()
+	}
+	f.body, err = readBody(r, int(length))
+	if err != nil {
 		if err == io.EOF || err == io.ErrUnexpectedEOF {
 			return f, ErrMalformed
 		}
 		return f, err
 	}
 	return f, nil
+}
+
+// readBody never reads past n bytes and grows its buffer only when full.
+func readBody(r io.Reader, n int) ([]byte, error) {
+	body := make([]byte, 0, min(n, bodyChunk))
+	for len(body) < n {
+		if len(body) == cap(body) {
+			grown := make([]byte, len(body), min(n, 2*cap(body)))
+			copy(grown, body)
+			body = grown
+		}
+		read, err := r.Read(body[len(body):cap(body)])
+		body = body[:len(body)+read]
+		if err != nil && len(body) < n {
+			if err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			return nil, err
+		}
+	}
+	return body, nil
 }
 
 func readVarint(r io.Reader) (value uint64, err error) {
@@ -109,12 +147,10 @@ func (f Frame) DecodeChecked(m proto.Message, check func([]byte) error) error {
 	if err := (proto.UnmarshalOptions{RecursionLimit: 100}).Unmarshal(body, m); err != nil {
 		return fmt.Errorf("%w: %v", ErrMalformed, err)
 	}
-	// The Go protobuf decoder truncates uint32 varints. Check the original
-	// encoded values in the common messages before they enter the session.
-	if f.Type == TypeHello || f.Type == TypeError {
-		if err := checkCommonUint32(f.Type, body); err != nil {
-			return err
-		}
+	// The Go protobuf decoder truncates 32-bit varints silently. Check the
+	// original encoded values before the message enters the session.
+	if err := checkRanges(m.ProtoReflect().Descriptor(), body); err != nil {
+		return err
 	}
 	if check != nil {
 		return check(body)
@@ -122,26 +158,69 @@ func (f Frame) DecodeChecked(m proto.Message, check func([]byte) error) error {
 	return nil
 }
 
-func checkCommonUint32(t Type, body []byte) error {
+// checkRanges rejects a varint outside its field's type (§0: the type states
+// the range a reader accepts): uint32 at or above 2^32, int32, sint32 and enum
+// values outside int32, in the message, its packed lists and sub-messages,
+// map entries included. Unknown fields are left to the message's document.
+// The body already passed Unmarshal, which bounds the nesting depth.
+func checkRanges(md protoreflect.MessageDescriptor, body []byte) error {
 	for len(body) != 0 {
 		num, typ, n := protowire.ConsumeTag(body)
 		if n < 0 {
 			return ErrMalformed
 		}
 		body = body[n:]
-		if typ == protowire.VarintType && (t == TypeHello && (num == 6 || num == 10) || t == TypeError && num == 2) {
-			value, _ := protowire.ConsumeVarint(body)
-			if value > math.MaxUint32 {
-				return ErrMalformed
-			}
-		}
 		n = protowire.ConsumeFieldValue(num, typ, body)
 		if n < 0 {
 			return ErrMalformed
 		}
+		value := body[:n]
 		body = body[n:]
+		fd := md.Fields().ByNumber(num)
+		if fd == nil {
+			continue
+		}
+		switch typ {
+		case protowire.VarintType:
+			v, _ := protowire.ConsumeVarint(value)
+			if !varintInRange(fd.Kind(), v) {
+				return ErrMalformed
+			}
+		case protowire.BytesType:
+			inner, _ := protowire.ConsumeBytes(value)
+			switch {
+			case fd.Message() != nil:
+				if err := checkRanges(fd.Message(), inner); err != nil {
+					return err
+				}
+			case fd.IsList() && !varintInRange(fd.Kind(), math.MaxUint64):
+				for len(inner) != 0 { // packed list of a narrow varint type
+					v, m := protowire.ConsumeVarint(inner)
+					if m < 0 {
+						return ErrMalformed
+					}
+					if !varintInRange(fd.Kind(), v) {
+						return ErrMalformed
+					}
+					inner = inner[m:]
+				}
+			}
+		}
 	}
 	return nil
+}
+
+func varintInRange(kind protoreflect.Kind, v uint64) bool {
+	switch kind {
+	case protoreflect.Uint32Kind:
+		return v <= math.MaxUint32
+	case protoreflect.Int32Kind, protoreflect.EnumKind:
+		return int64(v) >= math.MinInt32 && int64(v) <= math.MaxInt32
+	case protoreflect.Sint32Kind:
+		d := protowire.DecodeZigZag(v)
+		return d >= math.MinInt32 && d <= math.MaxInt32
+	}
+	return true
 }
 
 // WriteFrame writes a message and its prefix. Set allowCompression to false

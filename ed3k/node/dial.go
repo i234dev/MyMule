@@ -54,8 +54,8 @@ type traversal struct {
 
 	mu         sync.Mutex
 	marks      map[kad.ID]punchMark
-	retryAfter map[[2]kad.ID]time.Time // (R, T)
-	local      uint64                  // local address changes
+	retryAfter map[[2]kad.ID]time.Time  // (R, T)
+	local      uint64                   // local address changes
 	routes     map[kad.ID][]kad.Contact // relays of recent sources, for redials
 }
 

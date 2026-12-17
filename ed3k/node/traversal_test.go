@@ -4,7 +4,6 @@ import (
 	"context"
 	"net"
 	"net/netip"
-	"sync"
 	"testing"
 	"time"
 
@@ -12,20 +11,24 @@ import (
 	"mymule/ed3k/internal/endpoint"
 	"mymule/ed3k/kad"
 	"mymule/ed3k/nat"
-	"mymule/ed3k/protocol"
 )
 
 func testNodeAt(t *testing.T, ip net.IP, cfg Config) (*Node, kad.Contact) {
+	t.Helper()
+	key, err := identity.GenerateNodeKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return testNodeKey(t, ip, cfg, key)
+}
+
+func testNodeKey(t *testing.T, ip net.IP, cfg Config, key *identity.NodeKey) (*Node, kad.Contact) {
 	t.Helper()
 	pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: ip})
 	if err != nil {
 		t.Skip("loopback address unavailable:", err)
 	}
 	t.Cleanup(func() { pc.Close() })
-	key, err := identity.GenerateNodeKey()
-	if err != nil {
-		t.Fatal(err)
-	}
 	address, err := endpoint.UDP(pc.LocalAddr())
 	if err != nil {
 		t.Fatal(err)
@@ -87,16 +90,18 @@ func TestRelaySameFamilyReservation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
 	_, relay := testNode(t, true)
-	leaf, _ := testNode(t, false)
-	if err := leaf.ReserveRelay(ctx, relay); err != nil {
-		t.Fatal(err)
-	}
-	second, err := protocol.Dial(ctx, leaf.tr, net.UDPAddrFromAddrPort(relay.Endpoint), relay.ID, leaf.hello(false))
+	key, err := identity.GenerateNodeKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer second.Close()
-	if err := leaf.relays.Reserve(ctx, second); err != nil {
+	// One leaf node ID on two sockets of one host, as after a rebind while
+	// the old connection lingers.
+	leaf, _ := testNodeKey(t, net.IPv4(127, 0, 0, 1), Config{}, key)
+	again, _ := testNodeKey(t, net.IPv4(127, 0, 0, 1), Config{}, key)
+	if err := leaf.ReserveRelay(ctx, relay); err != nil {
+		t.Fatal(err)
+	}
+	if err := again.ReserveRelay(ctx, relay); err != nil {
 		t.Fatalf("second reservation in the same family: %v", err)
 	}
 }
@@ -125,15 +130,13 @@ func TestUnaskedConnectionsMakeOpen(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
 	target, contact := testNodeAt(t, net.IPv4(127, 0, 0, 1), Config{})
-	first, firstContact := testNodeAt(t, net.IPv4(127, 0, 0, 2), Config{})
+	_, neighbour := testNodeAt(t, net.IPv4(127, 0, 0, 2), Config{})
+	first, _ := testNodeAt(t, net.IPv4(127, 0, 0, 2), Config{})
 	second, _ := testNodeAt(t, net.IPv4(127, 0, 0, 3), Config{})
-	// The target contacted first: its dial-in is not unasked.
-	if _, err := target.Connect(ctx, firstContact); err != nil {
+	// The target contacted first's host before: first's dial-in is not unasked.
+	if _, err := target.Connect(ctx, neighbour); err != nil {
 		t.Fatal(err)
 	}
-	first.mu.Lock()
-	clear(first.live)
-	first.mu.Unlock()
 	if _, err := first.Connect(ctx, contact); err != nil {
 		t.Fatal(err)
 	}

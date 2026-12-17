@@ -115,7 +115,8 @@ func (f *fakeNet) event(ep netip.AddrPort) *dialEvent {
 	defer f.mu.Unlock()
 	for _, e := range f.events {
 		if e.ep == ep {
-			return e
+			snapshot := *e // dials may still be ending after connect returns
+			return &snapshot
 		}
 	}
 	return nil

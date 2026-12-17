@@ -46,11 +46,15 @@ func TestSlotOfferAnswers(t *testing.T) {
 	}
 	id := uploadID{dialed.PeerNodeID(), filehash.Digest{2}}
 	d.remember(id, time.Hour)
+	d.mu.Lock()
 	d.jobs = map[filehash.Digest]int{id.root: 1}
+	d.mu.Unlock()
 	if _, err := answer(id.root); err != io.EOF {
 		t.Fatal("offer for a running job answered", err)
 	}
+	d.mu.Lock()
 	delete(d.jobs, id.root)
+	d.mu.Unlock()
 	if code, err := answer(id.root); err != nil || code != wire.Error_NOT_FOUND {
 		t.Fatal(code, err)
 	}

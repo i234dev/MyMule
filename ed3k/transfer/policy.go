@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/netip"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -94,39 +95,89 @@ func (d *Downloader) allowed(id uploadID, now time.Time) bool {
 	return true
 }
 
+// Bounds of the §12.3 evidence. Skips (4 h, unproven or protocol faults)
+// live in memory only and are never written; strikes and bans are kept
+// across restarts. A full table evicts its oldest entry, never a new one.
+const (
+	maxSkips   = 4096
+	maxStrikes = 32768
+)
+
+func (p penalty) skipOnly() bool { return p.Strike.IsZero() && p.BanUntil.IsZero() }
+
+// end is when a record stops mattering (see prune).
+func (p penalty) end() time.Time {
+	end := p.SkipUntil
+	for _, t := range []time.Time{p.Strike.Add(24 * time.Hour), p.BanUntil.Add(30 * 24 * time.Hour)} {
+		if t.After(end) {
+			end = t
+		}
+	}
+	return end
+}
+
+// evictLocked drops the record of the given kind that ends first.
+func (d *Downloader) evictLocked(skip bool) {
+	victim := -1
+	for i, p := range d.records {
+		if p.skipOnly() == skip && (victim < 0 || p.end().Before(d.records[victim].end())) {
+			victim = i
+		}
+	}
+	if victim >= 0 {
+		d.records = slices.Delete(d.records, victim, victim+1)
+	}
+}
+
 func (d *Downloader) record(id uploadID, ip netip.Addr, provenBad bool, now time.Time) (penalty, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.prune(now)
-	if len(d.records) >= 32768 {
-		return penalty{}, errors.New("ed3k: transfer evidence limit reached")
+	skips := 0
+	for i, old := range d.records {
+		if !old.skipOnly() {
+			continue
+		}
+		if !provenBad && old.Peer == id.peer && old.Root == id.root {
+			d.records[i].SkipUntil = now.Add(4 * time.Hour)
+			return d.records[i], nil
+		}
+		skips++
 	}
 	p := penalty{Peer: id.peer, Root: id.root, SkipUntil: now.Add(4 * time.Hour)}
-	if provenBad {
-		p.Strike = now
-		for _, old := range d.records {
-			if old.Peer != id.peer {
-				continue
-			}
-			if now.Before(old.BanUntil) {
-				return old, nil
-			}
-			if now.Before(old.BanUntil.Add(30 * 24 * time.Hour)) {
-				p.BanUntil = now.Add(30 * 24 * time.Hour)
-				break
-			}
-			if now.Before(old.Strike.Add(24 * time.Hour)) {
-				p.BanUntil = now.Add(24 * time.Hour)
-			}
+	if !provenBad {
+		if skips >= maxSkips {
+			d.evictLocked(true)
 		}
-		if !p.BanUntil.IsZero() && ip.IsValid() && !(d.named && endpoint.Private(ip)) {
-			p.Host, _ = addressGroups(ip)
-			p.HostUntil = now.Add(time.Hour)
+		d.records = append(d.records, p)
+		return p, nil
+	}
+	p.Strike = now
+	for _, old := range d.records {
+		if old.Peer != id.peer || old.skipOnly() {
+			continue
 		}
+		if now.Before(old.BanUntil) {
+			return old, nil
+		}
+		if now.Before(old.BanUntil.Add(30 * 24 * time.Hour)) {
+			p.BanUntil = now.Add(30 * 24 * time.Hour)
+			break
+		}
+		if now.Before(old.Strike.Add(24 * time.Hour)) {
+			p.BanUntil = now.Add(24 * time.Hour)
+		}
+	}
+	if !p.BanUntil.IsZero() && ip.IsValid() && !(d.named && endpoint.Private(ip)) {
+		p.Host, _ = addressGroups(ip)
+		p.HostUntil = now.Add(time.Hour)
+	}
+	if len(d.records)-skips >= maxStrikes {
+		d.evictLocked(false)
 	}
 	d.records = append(d.records, p)
 	if d.file.Path != "" {
-		return p, d.file.Save(d.records)
+		return p, d.file.Save(slices.DeleteFunc(slices.Clone(d.records), penalty.skipOnly))
 	}
 	return p, nil
 }

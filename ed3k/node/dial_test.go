@@ -146,7 +146,8 @@ func TestDialIPv6HeadStart(t *testing.T) {
 	if v6 == nil || v4 == nil {
 		t.Fatal("both families not dialled")
 	}
-	if gap := v4.at.Sub(v6.at); gap < testTiming.headStart {
+	// v6's event is taken once its goroutine runs, after both timers began.
+	if gap := v4.at.Sub(v6.at); gap < testTiming.headStart*3/4 {
 		t.Fatalf("IPv4 started %v after IPv6, head start %v", gap, testTiming.headStart)
 	}
 	time.Sleep(20 * time.Millisecond)

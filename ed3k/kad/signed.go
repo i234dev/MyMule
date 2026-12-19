@@ -11,7 +11,6 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
-	"mymule/ed3k/filehash"
 	"mymule/ed3k/identity"
 	wire "mymule/ed3k/proto"
 )
@@ -101,13 +100,15 @@ func validAlgorithmEncoding(body []byte) bool {
 
 // VerifyRecord checks bytes, signatures, content and expiry for a core signed
 // record. The returned envelope strips unknown metadata but preserves the
-// original signed body and all accepted algorithms.
+// original signed body and all accepted algorithms. The signatures are
+// verified last, after every cheaper check (review K27).
 func VerifyRecord(pub ed25519.PublicKey, kind wire.Kind, target ID, level uint8, signed *wire.Signed, now time.Time, storing bool) (*wire.Record, *wire.Signed, error) {
 	if signed == nil || len(signed.Body) > maxSignedSize {
 		return nil, nil, ErrRecord
 	}
 	clean := &wire.Signed{Body: slices.Clone(signed.Body)}
 	algorithms := make(map[uint32]bool)
+	var ed []byte
 	for _, sig := range signed.Sigs {
 		if sig == nil || sig.Alg == 0 || algorithms[sig.Alg] || len(sig.Sig) > maxSignedSize {
 			return nil, nil, ErrRecord
@@ -117,8 +118,8 @@ func VerifyRecord(pub ed25519.PublicKey, kind wire.Kind, target ID, level uint8,
 		if proto.Size(clean) > maxSignedSize {
 			return nil, nil, ErrRecord
 		}
-		if sig.Alg == 1 && identity.VerifyStrict(pub, signatureInput(kind, target, clean.Body), sig.Sig) != nil {
-			return nil, nil, ErrRecord
+		if sig.Alg == 1 {
+			ed = sig.Sig
 		}
 	}
 	if !algorithms[1] {
@@ -136,7 +137,27 @@ func VerifyRecord(pub ed25519.PublicKey, kind wire.Kind, target ID, level uint8,
 	} else if record.Expires <= uint64(now.Add(-time.Hour).Unix()) {
 		return nil, nil, ErrRecord
 	}
+	if identity.VerifyStrict(pub, signatureInput(kind, target, clean.Body), ed) != nil {
+		return nil, nil, ErrRecord
+	}
 	return record, clean, nil
+}
+
+// heldKey names the record a Signed would replace, read from its body as
+// sent, not yet verified: enough to compare it with the one held.
+func heldKey(pub ed25519.PublicKey, kind wire.Kind, target ID, level uint8, signed *wire.Signed) (recordKey, bool) {
+	if signed == nil || len(pub) != ed25519.PublicKeySize {
+		return recordKey{}, false
+	}
+	key := recordKey{pub: [32]byte(pub)}
+	if kind == wire.Kind_KEYWORD {
+		record := new(wire.Record)
+		if (proto.UnmarshalOptions{RecursionLimit: 30}).Unmarshal(signed.Body, record) != nil || len(record.GetFile().GetRoot()) != 32 {
+			return recordKey{}, false
+		}
+		key.root = [32]byte(record.File.Root)
+	}
+	return key, true
 }
 
 func recordContent(kind wire.Kind, target ID, level uint8, record *wire.Record) bool {
@@ -149,9 +170,6 @@ func recordContent(kind wire.Kind, target ID, level uint8, record *wire.Record) 
 		if record.Note != nil || file == nil || len(file.Root) != 32 || (len(file.Ed2K) != 0 && len(file.Ed2K) != 16) ||
 			len(file.Name) == 0 || len(file.Name) > 255 || !utf8.ValidString(file.Name) ||
 			len(file.Artist) > 128 || len(file.Album) > 128 || len(file.Title) > 128 || len(file.Codec) > 32 || level > 15 {
-			return false
-		}
-		if file.Size == 0 && filehash.VerifySmall([32]byte(file.Root), 0, nil) != nil {
 			return false
 		}
 		return slices.ContainsFunc(Keywords(file.Name), func(word string) bool { return KeywordTarget(word, level) == target })

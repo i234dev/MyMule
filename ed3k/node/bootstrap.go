@@ -6,6 +6,7 @@ import (
 	"math/rand/v2"
 	"net/netip"
 	"slices"
+	"sync"
 	"time"
 
 	"mymule/ed3k/internal/endpoint"
@@ -22,9 +23,9 @@ type BootstrapFamily struct {
 
 // Bootstrap initializes the routing tables from operator-provided seed lists.
 // Each list should already have been verified and sampled by kad.ReadNodeFile.
+// The seed dials of a family share one 60 s budget (bootstrap.md §1); the
+// lookups that follow have their own (review K32).
 func (n *Node) Bootstrap(ctx context.Context, lists ...[]kad.Contact) ([2]BootstrapFamily, error) {
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
-	defer cancel()
 	var result [2]BootstrapFamily
 	var errs [2]error
 	type completed struct {
@@ -49,31 +50,39 @@ func (n *Node) Bootstrap(ctx context.Context, lists ...[]kad.Contact) ([2]Bootst
 	return result, errors.Join(errs[0], errs[1])
 }
 
-func (n *Node) bootstrapFamily(ctx context.Context, ipv6 bool, lists [][]kad.Contact) (BootstrapFamily, error) {
-	var out BootstrapFamily
-	var observed netip.AddrPort
+// Seed dials of one family: at most 50 candidates, this many at a time,
+// until 4 completed a handshake (bootstrap.md §4).
+const (
+	seedDials      = 8
+	seedBudget     = 60 * time.Second
+	seedDialWait   = 5 * time.Second
+	seedsWanted    = 4
+	seedCandidates = 50
+)
+
+// seedOrder picks the candidates of one family, one from each list in
+// turn, so that no list supplies them all; each node ID and host once.
+func (n *Node) seedOrder(ipv6 bool, lists [][]kad.Contact) []kad.Contact {
+	named := n.config.NetworkName != ""
 	dialled := make(map[kad.ID]bool)
 	hosts := make(map[netip.Prefix]bool)
 	positions := make([]int, len(lists))
-	total := 0
-	for len(out.Seeds) < 4 && total < 50 && ctx.Err() == nil {
+	var order []kad.Contact
+	for len(order) < seedCandidates {
 		offered := false
 		for i, list := range lists {
-			if len(out.Seeds) == 4 || total == 50 {
-				break
-			}
-			for positions[i] < min(len(list), 50) {
+			for len(order) < seedCandidates && positions[i] < min(len(list), seedCandidates) {
 				contact := list[positions[i]]
 				positions[i]++
 				ip := contact.Endpoint.Addr()
 				if ip.Is6() != ipv6 || contact.ID == n.id || n.ownEndpoint(contact.Endpoint) || dialled[contact.ID] ||
-					!endpoint.Allowed(contact.Endpoint, n.config.NetworkName != "") {
+					!endpoint.Allowed(contact.Endpoint, named) {
 					continue
 				}
 				hostBits := 32
 				if ipv6 {
 					hostBits = 64
-					if n.config.NetworkName != "" && endpoint.Private(ip) {
+					if named && endpoint.Private(ip) {
 						hostBits = 128
 					}
 				}
@@ -82,22 +91,8 @@ func (n *Node) bootstrapFamily(ctx context.Context, ipv6 bool, lists [][]kad.Con
 					continue
 				}
 				hosts[host], dialled[contact.ID] = true, true
-				total++
+				order = append(order, contact)
 				offered = true
-				dial, stop := context.WithTimeout(ctx, 5*time.Second)
-				session, err := n.Connect(dial, contact)
-				stop()
-				if err != nil {
-					break
-				}
-				out.Seeds = append(out.Seeds, contact)
-				hello := session.PeerHello()
-				if !observed.IsValid() && hello.Caps&1 != 0 && hello.Nat == 1 {
-					if ep, err := endpoint.Parse(hello.Observed); err == nil && ep.Addr().Is6() == ipv6 &&
-						endpoint.Allowed(ep, n.config.NetworkName != "") {
-						observed = ep
-					}
-				}
 				break
 			}
 		}
@@ -105,29 +100,95 @@ func (n *Node) bootstrapFamily(ctx context.Context, ipv6 bool, lists [][]kad.Con
 			break
 		}
 	}
+	return order
+}
+
+func (n *Node) bootstrapFamily(ctx context.Context, ipv6 bool, lists [][]kad.Contact) (BootstrapFamily, error) {
+	var out BootstrapFamily
+	var observed netip.AddrPort
+	named := n.config.NetworkName != ""
+	// Seeds are dialled in parallel, in list order, within their budget.
+	dials, stop := context.WithTimeout(ctx, seedBudget)
+	type seed struct {
+		contact kad.Contact
+		hello   *wire.Hello
+	}
+	found := make(chan seed)
+	slots := make(chan struct{}, seedDials)
+	var wg sync.WaitGroup
+	go func() {
+		defer close(found)
+		for _, contact := range n.seedOrder(ipv6, lists) {
+			select {
+			case slots <- struct{}{}:
+			case <-dials.Done():
+			}
+			if dials.Err() != nil {
+				break
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer func() { <-slots }()
+				dial, cancel := context.WithTimeout(dials, seedDialWait)
+				defer cancel()
+				if session, err := n.Connect(dial, contact); err == nil {
+					select {
+					case found <- seed{contact, session.PeerHello()}:
+					case <-dials.Done():
+					}
+				}
+			}()
+		}
+		wg.Wait()
+	}()
+	for s := range found {
+		if len(out.Seeds) == seedsWanted {
+			continue
+		}
+		out.Seeds = append(out.Seeds, s.contact)
+		hello := s.hello
+		if !observed.IsValid() && hello.Caps&1 != 0 && hello.Nat == 1 {
+			if ep, err := endpoint.Parse(hello.Observed); err == nil && ep.Addr().Is6() == ipv6 && endpoint.Allowed(ep, named) {
+				observed = ep
+			}
+		}
+		if len(out.Seeds) == seedsWanted {
+			stop() // the dials still running give up; found drains
+		}
+	}
+	stop()
 	if len(out.Seeds) == 0 {
 		return out, ctx.Err()
 	}
 	status := n.observed.State(ipv6, time.Now())
 	targets := []kad.ID{n.id}
 	if status.Endpoint.IsValid() {
-		targets[0] = kad.RoutingID(n.id, status.Endpoint.Addr(), n.config.NetworkName != "")
+		targets[0] = kad.RoutingID(n.id, status.Endpoint.Addr(), named)
 	} else if observed.IsValid() {
-		t := kad.RoutingID(n.id, observed.Addr(), n.config.NetworkName != "")
+		t := kad.RoutingID(n.id, observed.Addr(), named)
 		n.routing.Table(ipv6).SetAddress(observed)
 		first, second := t, t
 		first[0] ^= 0x80
 		second[0] ^= 0x40
 		targets = []kad.ID{t, first, second}
 	}
-	for _, target := range targets {
-		contacts, err := n.Lookup(ctx, &wire.KadRequest{Target: target[:]}, ipv6, out.Seeds)
-		out.Closest = append(out.Closest, contacts...)
-		if err != nil {
-			return out, err
-		}
+	// The lookups run at once, each within its own 60 s (kad.Lookup).
+	closest := make([][]kad.Result, len(targets))
+	lookupErrs := make([]error, len(targets))
+	var lookups sync.WaitGroup
+	for i, target := range targets {
+		lookups.Add(1)
+		go func() {
+			defer lookups.Done()
+			closest[i], lookupErrs[i] = n.Lookup(ctx, &wire.KadRequest{Target: target[:]}, ipv6, out.Seeds)
+		}()
 	}
-	return out, nil
+	lookups.Wait()
+	for _, c := range closest {
+		out.Closest = append(out.Closest, c...)
+	}
+	return out, errors.Join(lookupErrs...)
 }
 
 // ownEndpoint reports one of this node's adopted public endpoints: a list it

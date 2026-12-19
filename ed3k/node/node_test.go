@@ -376,3 +376,29 @@ func TestConnectReusesPeerConnectionAnyAddress(t *testing.T) {
 		t.Fatal("wrong peer")
 	}
 }
+
+// Review K32: seeds are dialled in parallel, so silent ones ahead in the
+// list no longer eat the budget 5 s at a time before a live one is tried.
+func TestBootstrapDialsSeedsInParallel(t *testing.T) {
+	client, _ := testNode(t, false)
+	_, live := testNode(t, false)
+	var list []kad.Contact
+	for i := range 7 {
+		silent, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 1, byte(i+1))}) // one host each
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { silent.Close() })
+		ep, _ := endpoint.UDP(silent.LocalAddr())
+		list = append(list, kad.Contact{ID: kad.ID{byte(i + 1)}, Endpoint: ep})
+	}
+	list = append(list, live)
+	start := time.Now()
+	result, _ := client.Bootstrap(t.Context(), list)
+	if len(result[0].Seeds) != 1 || result[0].Seeds[0] != live {
+		t.Fatal("live seed not found", result[0].Seeds)
+	}
+	if took := time.Since(start); took > 3*seedDialWait {
+		t.Fatal("seed dials ran one after another:", took)
+	}
+}

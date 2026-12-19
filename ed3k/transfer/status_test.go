@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -56,6 +57,13 @@ type scriptedUploader struct {
 	file     *SharedFile
 	before   func(s *transport.Stream, block uint64) bool
 	requests []*wire.FileRequest // later FileRequests, in order
+	// hash, when set, may answer a HashRequest itself (returns true).
+	hash func(s *transport.Stream, req *wire.HashRequest) bool
+	// afterDone runs on FileRequest{done}, before the stream closes.
+	afterDone func(s *transport.Stream)
+	mu        sync.Mutex
+	hashes    []uint32 // counts asked
+	blocks    []uint64 // blocks asked, in order
 }
 
 func (u *scriptedUploader) serve(ctx context.Context, s *transport.Stream, _ protocol.Frame) error {
@@ -76,6 +84,12 @@ func (u *scriptedUploader) serve(ctx context.Context, s *transport.Stream, _ pro
 			if err := frame.Decode(req); err != nil {
 				return err
 			}
+			u.mu.Lock()
+			u.hashes = append(u.hashes, req.Count)
+			u.mu.Unlock()
+			if u.hash != nil && u.hash(s, req) {
+				continue
+			}
 			proof, err := u.file.tree.Proof(req.First, req.Count)
 			if err != nil {
 				return err
@@ -89,6 +103,9 @@ func (u *scriptedUploader) serve(ctx context.Context, s *transport.Stream, _ pro
 				return err
 			}
 			for i, off := range req.Offset {
+				u.mu.Lock()
+				u.blocks = append(u.blocks, off/filehash.BlockSize)
+				u.mu.Unlock()
 				if u.before != nil && !u.before(s, off/filehash.BlockSize) {
 					continue
 				}
@@ -106,8 +123,13 @@ func (u *scriptedUploader) serve(ctx context.Context, s *transport.Stream, _ pro
 			if err := frame.Decode(req); err != nil {
 				return err
 			}
+			u.mu.Lock()
 			u.requests = append(u.requests, req)
+			u.mu.Unlock()
 			if req.Done {
+				if u.afterDone != nil {
+					u.afterDone(s)
+				}
 				return s.Close()
 			}
 		default:

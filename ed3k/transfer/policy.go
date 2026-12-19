@@ -39,16 +39,26 @@ type Downloader struct {
 	// session to the peer of old, whose connection has closed. Without it a
 	// queued source ends with *Queued and the caller comes back.
 	Redial func(ctx context.Context, old *protocol.Session) (*protocol.Session, error)
+	// Moved, when set, returns the connection kept in place of old, which
+	// lost to a duplicate (§4.6): a file stream on old is opened anew there
+	// at once, keeping position or slot. It may return old itself when no
+	// other is left; that one then stays.
+	Moved func(ctx context.Context, old *protocol.Session) (*protocol.Session, error)
+	// lost replaces Session.Superseded in tests.
+	lost func(*protocol.Session) <-chan struct{}
 	// waiting holds the live worker of each (uploader, file) of a job;
 	// places the queue places held at uploaders, until they lapse there.
 	waiting map[uploadID]*waiter
 	places  map[uploadID]time.Time
-	jobs    map[filehash.Digest]int
+	jobs    map[filehash.Digest][]*assembly
 	mu      sync.Mutex
 	records []penalty
 	file    checkpoint.File
 	named   bool
 	tr      *transport.Transport
+	// Penalty saves run outside mu, newest snapshot last.
+	saveMu         sync.Mutex
+	version, saved uint64
 }
 
 func NewDownloader(f checkpoint.File, named bool) (*Downloader, error) {
@@ -129,7 +139,30 @@ func (d *Downloader) evictLocked(skip bool) {
 	}
 }
 
+// record notes a fault. A strike or ban is written to the policy file
+// after d.mu is released (review X28): a slow fsync holds up no other
+// download. Saves run one at a time, and a snapshot older than one already
+// written is skipped.
 func (d *Downloader) record(id uploadID, ip netip.Addr, provenBad bool, now time.Time) (penalty, error) {
+	p, snapshot, version := d.recordLocked(id, ip, provenBad, now)
+	if snapshot == nil {
+		return p, nil
+	}
+	d.saveMu.Lock()
+	defer d.saveMu.Unlock()
+	if version <= d.saved {
+		return p, nil
+	}
+	if err := d.file.Save(snapshot); err != nil {
+		return p, err
+	}
+	d.saved = version
+	return p, nil
+}
+
+// recordLocked returns the penalty and, when the file needs writing, a
+// snapshot of the kept records with its version.
+func (d *Downloader) recordLocked(id uploadID, ip netip.Addr, provenBad bool, now time.Time) (penalty, []penalty, uint64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.prune(now)
@@ -140,7 +173,7 @@ func (d *Downloader) record(id uploadID, ip netip.Addr, provenBad bool, now time
 		}
 		if !provenBad && old.Peer == id.peer && old.Root == id.root {
 			d.records[i].SkipUntil = now.Add(4 * time.Hour)
-			return d.records[i], nil
+			return d.records[i], nil, 0
 		}
 		skips++
 	}
@@ -150,7 +183,7 @@ func (d *Downloader) record(id uploadID, ip netip.Addr, provenBad bool, now time
 			d.evictLocked(true)
 		}
 		d.records = append(d.records, p)
-		return p, nil
+		return p, nil, 0
 	}
 	p.Strike = now
 	for _, old := range d.records {
@@ -158,7 +191,7 @@ func (d *Downloader) record(id uploadID, ip netip.Addr, provenBad bool, now time
 			continue
 		}
 		if now.Before(old.BanUntil) {
-			return old, nil
+			return old, nil, 0
 		}
 		if now.Before(old.BanUntil.Add(30 * 24 * time.Hour)) {
 			p.BanUntil = now.Add(30 * 24 * time.Hour)
@@ -176,10 +209,11 @@ func (d *Downloader) record(id uploadID, ip netip.Addr, provenBad bool, now time
 		d.evictLocked(false)
 	}
 	d.records = append(d.records, p)
-	if d.file.Path != "" {
-		return p, d.file.Save(slices.DeleteFunc(slices.Clone(d.records), penalty.skipOnly))
+	if d.file.Path == "" {
+		return p, nil, 0
 	}
-	return p, nil
+	d.version++
+	return p, slices.DeleteFunc(slices.Clone(d.records), penalty.skipOnly), d.version
 }
 
 func (d *Downloader) fault(s *protocol.Session, root filehash.Digest, provenBad bool) error {

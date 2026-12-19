@@ -87,28 +87,43 @@ func (d *Downloader) forget(id uploadID) {
 
 // Offer answers a SlotOffer (§12.5). The worker waiting for it takes the
 // exchange over as its file stream. A worker busy with its own file stream
-// to this uploader keeps that one: the offer closes unanswered, as it does
-// for a place whose job is still running without a worker. A place no
-// longer wanted gets NOT_FOUND, and an offer for no place DENIED.
+// to this uploader keeps that one: the offer closes unanswered. A place
+// whose job runs without a worker for this uploader takes the offer with a
+// new worker of that job: an offer left unanswered without a stream open is
+// a failed one, and after two the uploader offers no more (§12.5). A place
+// no longer wanted gets NOT_FOUND, and an offer for no place DENIED.
 func (d *Downloader) Offer(ctx context.Context, s *protocol.Session, stream *transport.Stream, frame protocol.Frame) error {
 	req := new(wire.SlotOffer)
 	if frame.Decode(req) != nil || len(req.Root) != 32 {
 		return finishError(stream, wire.Error_MALFORMED)
 	}
 	id := uploadID{s.PeerNodeID(), filehash.Digest(req.Root)}
+	now := time.Now()
 	d.mu.Lock()
 	w := d.waiting[id]
 	until, placed := d.places[id]
-	wanted := d.jobs[id.root] > 0
-	if w == nil && placed && !wanted {
+	placed = placed && now.Before(until)
+	jobs := d.jobs[id.root]
+	var job *assembly
+	if w == nil && placed && len(jobs) > 0 {
+		job = jobs[0]
+		job.workers.Add(1) // under mu: Assemble waits for it
+	}
+	if w == nil && !placed || w == nil && len(jobs) == 0 {
 		delete(d.places, id)
 	}
 	d.mu.Unlock()
 	switch {
 	case w != nil:
-	case placed && time.Now().Before(until) && wanted:
-		return stream.Close()
-	case placed && time.Now().Before(until):
+	case job != nil:
+		defer job.workers.Done()
+		wctx, cancel := context.WithTimeout(job.ctx, 5*time.Hour)
+		defer cancel()
+		stop := context.AfterFunc(ctx, cancel)
+		defer stop()
+		_ = d.download(wctx, s, id.root, job.size, nil, job, &offer{s, stream, make(chan struct{})})
+		return nil
+	case placed:
 		return finishError(stream, wire.Error_NOT_FOUND)
 	default:
 		return finishError(stream, wire.Error_DENIED)
@@ -142,7 +157,7 @@ func (d *Downloader) await(ctx context.Context, w *waiter, q *Queued) (*offer, e
 
 // takeOffer answers the offer with a first FileRequest; the exchange then
 // continues as the file stream.
-func (d *Downloader) takeOffer(ctx context.Context, id uploadID, o *offer, size uint64, job *assembly) error {
+func (d *Downloader) takeOffer(ctx context.Context, id uploadID, o *offer, size uint64, dst *counted, job *assembly, movable bool) error {
 	defer close(o.done)
 	if !d.allowed(id, time.Now()) {
 		_ = finishError(o.stream, wire.Error_DENIED)
@@ -154,7 +169,7 @@ func (d *Downloader) takeOffer(ctx context.Context, id uploadID, o *offer, size 
 		o.stream.CancelRead(0)
 		return err
 	}
-	return d.receive(ctx, o.session, o.stream, id.root, size, nil, job)
+	return d.receive(ctx, o.session, o.stream, id.root, size, dst, job, movable)
 }
 
 type Callback func(context.Context, nodeID, netip.AddrPort, []byte, []byte) (*protocol.Session, error)

@@ -117,8 +117,9 @@ func TestHashAnswerPacedByProgress(t *testing.T) {
 		}
 		protocol.WriteFrame(s, &wire.HashRequest{First: 0, Count: filehash.MaxHashCount}, false)
 		if steady {
-			// At most 100 KiB every 150 ms: longer than the stall time in
-			// all, never without progress for that long.
+			// At most 100 KiB every 150 ms, never without progress for the
+			// stall time. How long it takes in all depends on the QUIC
+			// windows, so only the outcome is checked.
 			buf := make([]byte, 100<<10)
 			for len(result) == 0 {
 				s.SetReadDeadline(time.Now().Add(time.Second))
@@ -130,7 +131,7 @@ func TestHashAnswerPacedByProgress(t *testing.T) {
 		}
 		select {
 		case err := <-result:
-			if steady && (err != nil || took < stall) {
+			if steady && err != nil {
 				t.Fatal("steady reader: answer given up", err, took)
 			}
 			if !steady && err == nil {

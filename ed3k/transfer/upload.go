@@ -73,21 +73,21 @@ type Uploader struct {
 	// slotIdle and answerStall are the package defaults, copied at
 	// construction so tests can shorten them per uploader.
 	slotIdle, answerStall time.Duration
-	owners       map[nodeID]*owner
-	switching    map[nodeID]bool
-	reports      map[reportedBlock]time.Time
-	byPeer       map[nodeID][]time.Time
-	pruneReports time.Time
-	mu           sync.Mutex
-	files        map[filehash.Digest]*SharedFile
-	active       map[[identity.NodeIDSize]byte]bool
-	waiting      []waitingUpload
-	changed      chan struct{}
-	slots        int
-	named        bool
-	hashes       hashBudget
-	sources      map[filehash.Digest]map[nodeID]sourceRecord
-	sourcesSent  map[nodeID]time.Time
+	owners                map[nodeID]*owner
+	switching             map[nodeID]bool
+	reports               map[reportedBlock]time.Time
+	byPeer                map[nodeID][]time.Time
+	pruneReports          time.Time
+	mu                    sync.Mutex
+	files                 map[filehash.Digest]*SharedFile
+	active                map[[identity.NodeIDSize]byte]bool
+	waiting               []waitingUpload
+	changed               chan struct{}
+	slots                 int
+	named                 bool
+	hashes                hashBudget
+	sources               map[filehash.Digest]map[nodeID]sourceRecord
+	sourcesSent           map[nodeID]time.Time
 }
 
 // NewUploader makes an uploader with the given slot count; 0 or less means

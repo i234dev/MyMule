@@ -13,6 +13,7 @@ import (
 	"mymule/ed3k/internal/endpoint"
 	"mymule/ed3k/kad"
 	"mymule/ed3k/nat"
+	wire "mymule/ed3k/proto"
 	"mymule/ed3k/protocol"
 )
 
@@ -92,20 +93,44 @@ func TestRelayListing(t *testing.T) {
 func TestRelaySameFamilyReservation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
-	_, relay := testNode(t, true)
+	server, relay := testNode(t, true)
 	key, err := identity.GenerateNodeKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	// One leaf node ID on two sockets of one host, as after a rebind while
-	// the old connection lingers.
 	leaf, _ := testNodeKey(t, net.IPv4(127, 0, 0, 1), Config{}, key)
-	again, _ := testNodeKey(t, net.IPv4(127, 0, 0, 1), Config{}, key)
 	if err := leaf.ReserveRelay(ctx, relay); err != nil {
 		t.Fatal(err)
 	}
-	if err := again.ReserveRelay(ctx, relay); err != nil {
-		t.Fatalf("second reservation in the same family: %v", err)
+	// Fill the second slot on this host. A fresh leaf would now get BUSY.
+	other, _ := testNode(t, false)
+	if err := other.ReserveRelay(ctx, relay); err != nil {
+		t.Fatal(err)
+	}
+
+	// Feed a second authenticated session to the same reservation service.
+	// Use a separate listener so §4.6 cannot close the duplicate during
+	// the exchange while the first socket is still answering probes.
+	listener, addr := testNode(t, true)
+	again, _ := testNodeKey(t, net.IPv4(127, 0, 0, 1), Config{}, key)
+	if _, err := again.Connect(ctx, addr); err != nil {
+		t.Fatal(err)
+	}
+	session := protocol.WaitPeerSession(ctx, listener.tr, key.NodeID(), true)
+	if session == nil {
+		t.Fatal("missing second session")
+	}
+	var buf bytes.Buffer
+	if err := protocol.WriteFrame(&buf, &wire.Relay{Reserve: true}, false); err != nil {
+		t.Fatal(err)
+	}
+	frame, err := protocol.ReadFrame(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, err := server.relays.Handle(ctx, session, frame)
+	if err != nil || reply.(*wire.Relay).Ttl == 0 {
+		t.Fatalf("second reservation in the same family: %v, %v", reply, err)
 	}
 }
 

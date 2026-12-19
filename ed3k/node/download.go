@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/netip"
 	"slices"
+	"time"
 
 	"mymule/ed3k/filehash"
 	"mymule/ed3k/internal/endpoint"
@@ -186,4 +187,62 @@ func (n *Node) redial(ctx context.Context, old *protocol.Session) (*protocol.Ses
 	relays := slices.Clone(n.traversal.routes[id])
 	n.traversal.mu.Unlock()
 	return n.reachPeer(ctx, id, eps, relays)
+}
+
+// keptSession finds the connection kept in place of old after old lost to
+// a duplicate (§4.6): same peer and family, inbound or outbound, alive and
+// not superseded itself. The kept one may still be finishing its Hello, so
+// it is looked for a few seconds. With none, old is returned while it is
+// up: it stays usable when the kept connection closed first.
+func (n *Node) keptSession(ctx context.Context, old *protocol.Session) (*protocol.Session, error) {
+	peer := old.PeerNodeID()
+	family := func(s *protocol.Session) bool {
+		a, errA := endpoint.UDP(s.RemoteAddr())
+		b, errB := endpoint.UDP(old.RemoteAddr())
+		return errA == nil && errB == nil && a.Addr().Is4() == b.Addr().Is4()
+	}
+	usable := func(s *protocol.Session) bool {
+		if s == old || s.PeerNodeID() != peer || s.Context().Err() != nil || !family(s) {
+			return false
+		}
+		select {
+		case <-s.Superseded():
+			return false
+		default:
+			return true
+		}
+	}
+	find := func() *protocol.Session {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		for _, s := range n.live {
+			if usable(s) {
+				return s
+			}
+		}
+		for s := range n.inbound {
+			if usable(s) {
+				return s
+			}
+		}
+		return nil
+	}
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	give := time.After(5 * time.Second)
+	for {
+		if s := find(); s != nil {
+			return s, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-give:
+			if old.Context().Err() == nil {
+				return old, nil
+			}
+			return nil, transfer.ErrIncomplete
+		case <-ticker.C:
+		}
+	}
 }

@@ -386,7 +386,8 @@ func TestBootstrapDialsSeedsInParallel(t *testing.T) {
 	for i := range 7 {
 		silent, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 1, byte(i+1))}) // one host each
 		if err != nil {
-			t.Fatal(err)
+			// macOS routes only the loopback addresses configured on lo0.
+			t.Skip("needs 127.0.1.0/24 on loopback:", err)
 		}
 		t.Cleanup(func() { silent.Close() })
 		ep, _ := endpoint.UDP(silent.LocalAddr())

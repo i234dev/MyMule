@@ -235,6 +235,10 @@ func (l *Listener) Accept(ctx context.Context) (*Conn, error) {
 		}
 		c.named = l.t.cfg.NetworkName != ""
 		c.incoming = true
+		if a != nil && !a.handshakeAt.IsZero() {
+			// Set before the budget publishes c to other goroutines (PeerConn).
+			c.handshakeAt = a.handshakeAt
+		}
 		if l.t.budget != nil {
 			c.link = l.t.budget.lookup(qc)
 			if c.link == nil || c.link.retired() {
@@ -251,9 +255,6 @@ func (l *Listener) Accept(ctx context.Context) (*Conn, error) {
 		}
 		if a != nil {
 			a.accepted.Store(true)
-			if !a.handshakeAt.IsZero() {
-				c.handshakeAt = a.handshakeAt
-			}
 		}
 		return c, nil
 	}

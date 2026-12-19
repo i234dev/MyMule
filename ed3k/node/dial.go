@@ -287,7 +287,8 @@ func (n *Node) families() (v4, v6 bool) {
 
 // connect makes up to the configured number of tries (§9.5 step 5).
 func (d *dialer) connect(ctx context.Context, id kad.ID, eps []netip.AddrPort, relays []kad.Contact) (*protocol.Session, error) {
-	if d.book != nil && len(relays) > 0 && d.book.marked(id, d.own(), time.Now()) {
+	marked := d.book != nil && len(relays) > 0 && d.book.marked(id, d.own(), time.Now())
+	if marked {
 		relays = nil // marked: direct attempts only
 		if len(eps) == 0 {
 			return nil, ErrUnreachable
@@ -326,6 +327,9 @@ func (d *dialer) connect(ctx context.Context, id kad.ID, eps []netip.AddrPort, r
 			return nil, errors.Join(append(errs, nat.ErrDeclined, ErrUnreachable)...)
 		}
 		last = out.asked
+	}
+	if marked {
+		return nil, errors.Join(append(errs, ErrUnreachable)...)
 	}
 	if len(relays) == 0 {
 		if len(errs) == 0 {
@@ -560,8 +564,10 @@ func (d *dialer) try(ctx context.Context, id kad.ID, eps []netip.AddrPort, relay
 		case errors.Is(err, nat.ErrDeclined):
 			out.declined++
 		case errors.As(err, &remote) && remote.Code == wire.Error_BUSY && d.book != nil:
-			// I cannot tell whether R or T was busy (§9.5 step 1).
-			d.book.busy(relay.ID, id, max(remote.RetryAfter, time.Minute), time.Now())
+			// I cannot tell whether R or T was busy (§9.5 step 1). The
+			// retry_after given holds, shorter than 1 min too; without
+			// one, the common default of 1 min (§5.6).
+			d.book.busy(relay.ID, id, remote.RetryDelay(0), time.Now())
 		}
 		if err != nil {
 			out.errs = append(out.errs, err)

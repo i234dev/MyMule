@@ -360,3 +360,36 @@ func TestSourcePeersBoundRelays(t *testing.T) {
 		t.Fatalf("merged relays: %d", len(peers[0].relays))
 	}
 }
+
+// Review nits (dial.go): a BUSY's retry_after under 1 min is kept as
+// given, 1 min without one; a marked peer whose direct attempts fail ends
+// with ErrUnreachable, not a NOT_FOUND-style error.
+func TestPunchRetryAfterAndMarkedError(t *testing.T) {
+	f := newFakeNet()
+	f.answer = func(relay kad.Contact, nonce uint64) ([]netip.AddrPort, error) {
+		if relay == relA {
+			return nil, &protocol.RemoteError{Code: wire.Error_BUSY, RetryAfter: 5 * time.Second}
+		}
+		return nil, &protocol.RemoteError{Code: wire.Error_BUSY}
+	}
+	d := f.dialer()
+	d.timing.tries = 1
+	start := time.Now()
+	d.connect(t.Context(), peer, nil, []kad.Contact{relA, relB})
+	for _, c := range []struct {
+		relay kad.Contact
+		want  time.Duration
+	}{{relA, 5 * time.Second}, {relB, time.Minute}} {
+		until := d.book.retryAfter[[2]kad.ID{c.relay.ID, peer}]
+		if got := until.Sub(start); got < c.want || got > c.want+time.Second {
+			t.Errorf("relay %x: retry_after %v, want %v", c.relay.ID[0], got, c.want)
+		}
+	}
+	d.book.mark(peer, 0, time.Now())
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	d.timing.direct = 50 * time.Millisecond
+	if _, err := d.connect(ctx, peer, []netip.AddrPort{ep4a}, []kad.Contact{relA}); !errors.Is(err, ErrUnreachable) {
+		t.Fatalf("marked peer: %v", err)
+	}
+}

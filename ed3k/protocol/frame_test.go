@@ -228,7 +228,9 @@ func TestVarintRangeInEveryMessage(t *testing.T) {
 		{"uint32", field(4, protowire.VarintType, big), new(wire.KadAnswer)},                                                          // load
 		{"packed uint32", field(12, protowire.BytesType, protowire.AppendBytes(nil, append([]byte{1}, big...))), new(wire.KadAnswer)}, // sites
 		{"unpacked uint32", field(12, protowire.VarintType, big), new(wire.KadAnswer)},
-		{"enum", field(10, protowire.VarintType, big), new(wire.KadAnswer)},                                                                       // results
+		{"enum", field(10, protowire.VarintType, big), new(wire.KadAnswer)},                                   // results
+		{"packed enum", field(10, protowire.BytesType, protowire.AppendBytes(nil, big)), new(wire.KadAnswer)}, // review F12
+		{"packed enum 2^31", field(10, protowire.BytesType, protowire.AppendBytes(nil, protowire.AppendVarint([]byte{1}, 1<<31))), new(wire.KadAnswer)},
 		{"nested uint32", field(2, protowire.BytesType, protowire.AppendBytes(nil, field(5, protowire.VarintType, big))), new(wire.BrowseAnswer)}, // files[].sources
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -245,7 +247,7 @@ func TestVarintRangeInEveryMessage(t *testing.T) {
 			}
 		})
 	}
-	ok := &wire.KadAnswer{Load: 1<<32 - 1, Sites: []uint32{1<<32 - 1, 0}, Results: []wire.StoreResult{1}}
+	ok := &wire.KadAnswer{Load: 1<<32 - 1, Sites: []uint32{1<<32 - 1, 0}, Results: []wire.StoreResult{1, -1, 1<<31 - 1}}
 	var buf bytes.Buffer
 	if err := WriteFrame(&buf, ok, false); err != nil {
 		t.Fatal(err)

@@ -375,7 +375,7 @@ const peerSessionWait = 2 * time.Second
 // peerSession finds the session of the connection the transport keeps with
 // a peer in one family, whichever side opened it.
 var peerSession = func(ctx context.Context, t *transport.Transport, id kad.ID, ipv4 bool) *protocol.Session {
-	return protocol.PeerSession(t, id, ipv4)
+	return protocol.WaitPeerSession(ctx, t, id, ipv4)
 }
 
 // familySession returns the usable session of the connection kept with the

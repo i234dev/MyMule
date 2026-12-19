@@ -54,6 +54,7 @@ type family struct {
 	changes  uint64
 	signal   time.Time
 	declared netip.AddrPort
+	socket   netip.AddrPort // socket's address, adopted while no endpoint is (named network, private)
 
 	open        bool
 	first       siteTime // first PROBE of a pending pair of tests
@@ -174,11 +175,41 @@ func (f *family) update(now time.Time) {
 		}
 	}
 	if next != f.adopted {
-		if next.Endpoint != f.adopted.Endpoint || next.Address != f.adopted.Address {
+		before := f.own()
+		f.adopted = next
+		if after := f.own(); after.Endpoint != before.Endpoint || after.Address != before.Address {
 			f.changes++
 			f.first = siteTime{}
 		}
-		f.adopted = next
+	}
+}
+
+// own is the endpoint and address adopted as own: the one that had the
+// lead, else the socket's where no NAT can be in front (§9.2).
+func (f *family) own() State {
+	s := f.adopted
+	if !s.Endpoint.IsValid() && f.socket.IsValid() {
+		s.Endpoint, s.Address = f.socket, f.socket.Addr()
+	}
+	return s
+}
+
+// SetSocket installs the socket's address in a family (§9.2 Socket's
+// address; invalid: none). While no endpoint has the lead, a node in a named
+// network adopts it when private, where no report counts (review N17). A
+// change of the endpoint adopted is an own address change.
+func (o *Observer) SetSocket(ipv6 bool, ep netip.AddrPort) {
+	if !o.Named || !endpoint.Private(ep.Addr()) || !endpoint.Allowed(ep, true) || ep.Addr().Is6() != ipv6 {
+		ep = netip.AddrPort{}
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	f := o.forFamily(ipv6)
+	before := f.own()
+	f.socket = ep
+	if after := f.own(); after.Endpoint != before.Endpoint || after.Address != before.Address {
+		f.changes++
+		f.first = siteTime{}
 	}
 }
 
@@ -248,7 +279,7 @@ func (o *Observer) State(ipv6 bool, now time.Time) State {
 	if f.declared.IsValid() {
 		return State{Open, f.declared, f.declared.Addr()}
 	}
-	s := f.adopted
+	s := f.own()
 	if f.open {
 		s.Class = Open
 	}
@@ -272,10 +303,18 @@ func (o *Observer) Signal(ipv6 bool, now time.Time) {
 	o.forFamily(ipv6).signal = now
 }
 
+// LastSignal reports the last local network signal in a family.
+func (o *Observer) LastSignal(ipv6 bool) time.Time {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.forFamily(ipv6).signal
+}
+
 // Advertised returns the endpoint to advertise in a family (§9.2 Advertised
 // endpoint): the adopted endpoint; else the best-known address with the
 // socket's port; else the socket's own address if acceptable. socket is the
-// local socket address (its port is used in both families, §8.2 (2)).
+// socket's address in the family (§9.2 Socket's address, resolved by the
+// caller for a wildcard bind); its port is used in both families (§8.2 (2)).
 func (o *Observer) Advertised(ipv6 bool, socket netip.AddrPort, now time.Time) netip.AddrPort {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -283,8 +322,8 @@ func (o *Observer) Advertised(ipv6 bool, socket netip.AddrPort, now time.Time) n
 	if f.declared.IsValid() {
 		return f.declared
 	}
-	if f.adopted.Endpoint.IsValid() {
-		return f.adopted.Endpoint
+	if own := f.own(); own.Endpoint.IsValid() {
+		return own.Endpoint
 	}
 	address := f.adopted.Address
 	if !address.IsValid() {

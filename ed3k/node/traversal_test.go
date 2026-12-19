@@ -274,3 +274,69 @@ func TestReservationFollowsKeptConnection(t *testing.T) {
 	}
 	t.Skip("no simultaneous-dial duplicate came about")
 }
+
+// Review N17, §9.2 Socket's address: bound to the wildcard address in a
+// named network, the node adopts the default route's source address when
+// private, advertises it and takes its routing ID.
+func TestWildcardSocketAdopted(t *testing.T) {
+	saved := routeSource
+	defer func() { routeSource = saved }()
+	routeSource = func(v6 bool) netip.Addr {
+		if v6 {
+			return netip.Addr{}
+		}
+		return netip.MustParseAddr("10.9.8.7")
+	}
+	pc, err := net.ListenUDP("udp4", &net.UDPAddr{})
+	if err != nil {
+		t.Skip(err)
+	}
+	t.Cleanup(func() { pc.Close() })
+	key, err := identity.GenerateNodeKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := Start(pc, key, Config{NetworkName: "runtime-test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { n.Close() })
+	port := uint16(pc.LocalAddr().(*net.UDPAddr).Port)
+	want := netip.AddrPortFrom(netip.MustParseAddr("10.9.8.7"), port)
+	if got := n.advertised(false); got != want {
+		t.Fatalf("advertised %v, want %v", got, want)
+	}
+	if s := n.Observed(false); s.Endpoint != want {
+		t.Fatalf("socket address not adopted: %+v", s)
+	}
+	if _, ok := n.routing.Table(false).Own(); !ok {
+		t.Fatal("no routing ID from the adopted socket address")
+	}
+}
+
+// Review N9, §9.2 Address moved: a link change without an address change,
+// and the end of offline, are local network signals.
+func TestLinkChangeSignals(t *testing.T) {
+	savedLinks, savedAddrs := interfaces, interfaceAddrs
+	defer func() { interfaces, interfaceAddrs = savedLinks, savedAddrs }()
+	interfaceAddrs = func() ([]net.Addr, error) { return nil, nil }
+	up := []net.Interface{{Index: 2, Name: "wlan0", Flags: net.FlagUp | net.FlagRunning}}
+	interfaces = func() ([]net.Interface, error) { return up, nil }
+	n, _ := testNodeAt(t, net.IPv4(127, 0, 0, 1), Config{})
+	var w netWatch
+	now := time.Now()
+	n.watchNetwork(&w, 15*time.Second, now)
+	up = []net.Interface{{Index: 3, Name: "eth0", Flags: net.FlagUp | net.FlagRunning}}
+	before := n.ownAddress()
+	n.watchNetwork(&w, 15*time.Second, now.Add(time.Second))
+	if !n.observed.LastSignal(false).Equal(now.Add(time.Second)) {
+		t.Fatal("link change without an address change gave no signal")
+	}
+	if n.ownAddress() != before {
+		t.Fatal("link change counted as an own address change")
+	}
+	n.offlineEnded(true)
+	if n.observed.LastSignal(true).IsZero() {
+		t.Fatal("end of offline gave no signal")
+	}
+}

@@ -186,19 +186,138 @@ func (s *trackedSocket) wasUnasked(ip netip.Addr, now time.Time) bool {
 }
 
 // netWatch notices local network signals (§9.2 Address moved): a change of
-// local interface addresses, and resume from sleep shown by a late timer.
+// local interface addresses, a link or network change (an interface going
+// up or down, the default route's source address changing), and resume
+// from sleep shown by a late timer.
 type netWatch struct {
 	last  time.Time
 	addrs [2]string
+	links string
+	route [2]netip.Addr
 	ready bool
 }
 
-var interfaceAddrs = net.InterfaceAddrs
+var (
+	interfaceAddrs = net.InterfaceAddrs
+	interfaces     = net.Interfaces
+	routeSource    = defaultRouteSource
+)
+
+// defaultRouteSource is the source address the host sends from by its
+// default route in a family. Connecting a UDP socket sends nothing.
+func defaultRouteSource(v6 bool) netip.Addr {
+	network, probe := "udp4", "192.0.2.1:9"
+	if v6 {
+		network, probe = "udp6", "[2001:db8::1]:9"
+	}
+	c, err := net.Dial(network, probe)
+	if err != nil {
+		return netip.Addr{}
+	}
+	defer c.Close()
+	ep, err := endpoint.UDP(c.LocalAddr())
+	if err != nil || ep.Addr().Is6() != v6 {
+		return netip.Addr{}
+	}
+	return ep.Addr()
+}
+
+// linkState lists the interfaces that are up and running.
+func linkState() string {
+	list, err := interfaces()
+	if err != nil {
+		return ""
+	}
+	var up []string
+	for _, i := range list {
+		if i.Flags&net.FlagUp != 0 && i.Flags&net.FlagRunning != 0 && i.Flags&net.FlagLoopback == 0 {
+			up = append(up, i.Name)
+		}
+	}
+	slices.Sort(up)
+	return strings.Join(up, ",")
+}
+
+// socketAddress resolves the socket's address in a family (§9.2 Socket's
+// address): the bound address; for the wildcard address the one the
+// operator names, else the default route's source address, else the only
+// acceptable address the interfaces have there. Invalid: none.
+func (n *Node) socketAddress(v6 bool, route netip.Addr, addrs []netip.Addr) netip.AddrPort {
+	bound, err := endpoint.UDP(n.socket.LocalAddr())
+	if err != nil {
+		return netip.AddrPort{}
+	}
+	ip, port := bound.Addr().Unmap(), bound.Port()
+	if !ip.IsUnspecified() {
+		if ip.Is6() != v6 {
+			return netip.AddrPort{}
+		}
+		return netip.AddrPortFrom(ip, port)
+	}
+	if ip.Is4() && v6 {
+		return netip.AddrPort{}
+	}
+	named := n.config.NetworkName != ""
+	if declared := n.config.Address4; !v6 && declared.IsValid() {
+		return netip.AddrPortFrom(declared.Addr(), port)
+	}
+	if declared := n.config.Address6; v6 && declared.IsValid() {
+		return netip.AddrPortFrom(declared.Addr(), port)
+	}
+	if route.IsValid() && route.Is6() == v6 {
+		return netip.AddrPortFrom(route, port)
+	}
+	var only netip.AddrPort
+	for _, a := range addrs {
+		ep := netip.AddrPortFrom(a, port)
+		if a.Is6() != v6 || !endpoint.Allowed(ep, named) {
+			continue
+		}
+		if only.IsValid() {
+			return netip.AddrPort{} // more than one
+		}
+		only = ep
+	}
+	return only
+}
+
+// socketEndpoint is the socket's address in a family as last resolved.
+func (n *Node) socketEndpoint(v6 bool) netip.AddrPort {
+	n.traversal.mu.Lock()
+	defer n.traversal.mu.Unlock()
+	return n.traversal.socket[familyIndex(v6)]
+}
+
+// updateSocket resolves the socket's address in both families and hands it
+// to the observer and, when the endpoint adopted changes, to the routing
+// table (§9.2: a private address in a named network is adopted while no
+// endpoint has the lead).
+func (n *Node) updateSocket(route [2]netip.Addr, addrs []netip.Addr) {
+	for _, v6 := range []bool{false, true} {
+		ep := n.socketAddress(v6, route[familyIndex(v6)], addrs)
+		n.traversal.mu.Lock()
+		changed := n.traversal.socket[familyIndex(v6)] != ep
+		n.traversal.socket[familyIndex(v6)] = ep
+		n.traversal.mu.Unlock()
+		if !changed {
+			continue
+		}
+		before := n.observed.Changes(v6)
+		n.observed.SetSocket(v6, ep)
+		if n.observed.Changes(v6) != before {
+			if state := n.observed.State(v6, time.Now()); state.Endpoint.IsValid() {
+				n.routing.Table(v6).SetAddress(state.Endpoint)
+			}
+			n.refreshShares()
+		}
+	}
+}
 
 func (n *Node) watchNetwork(w *netWatch, interval time.Duration, now time.Time) {
 	slept := !w.last.IsZero() && now.Sub(w.last) > interval+2*time.Minute
 	w.last = now
 	var sets [2][]string
+	var local []netip.Addr
 	if addrs, err := interfaceAddrs(); err == nil {
 		for _, a := range addrs {
 			prefix, err := netip.ParsePrefix(a.String())
@@ -209,24 +328,46 @@ func (n *Node) watchNetwork(w *netWatch, interval time.Duration, now time.Time) 
 			if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() {
 				continue
 			}
+			local = append(local, ip)
 			sets[familyIndex(ip.Is6())] = append(sets[familyIndex(ip.Is6())], ip.String())
 		}
 	}
+	links := linkState()
+	relinked := w.ready && links != w.links
+	w.links = links
+	var route [2]netip.Addr
 	for i, v6 := range []bool{false, true} {
+		route[i] = routeSource(v6)
 		slices.Sort(sets[i])
 		current := strings.Join(sets[i], ",")
 		moved := w.ready && current != w.addrs[i]
-		w.addrs[i] = current
+		rerouted := w.ready && route[i] != w.route[i]
+		w.addrs[i], w.route[i] = current, route[i]
 		if moved {
 			n.traversal.mu.Lock()
 			n.traversal.local++
 			n.traversal.mu.Unlock()
 		}
-		if moved || slept {
+		// A link or network change counts even when no address changed.
+		if moved || rerouted || relinked || slept {
 			n.observed.Signal(v6, now)
 		}
 	}
+	n.updateSocket(route, local)
 	w.ready = true
+}
+
+// offlineEnded is the local network signal "end of offline" (§9.2 Address
+// moved, §10.2 Own network down). Kad's table calls it through the hook
+// the node installs when a family leaves offline.
+func (n *Node) offlineEnded(ipv6 bool) {
+	n.observed.Signal(ipv6, time.Now())
+}
+
+// PortMappingChanged is the local network signal of a port mapping change
+// (§9.1, §9.2 Address moved), for the code that keeps the mapping.
+func (n *Node) PortMappingChanged(ipv6 bool) {
+	n.observed.Signal(ipv6, time.Now())
 }
 
 func (s *trackedSocket) SetReadBuffer(size int) error {

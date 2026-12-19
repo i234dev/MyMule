@@ -244,7 +244,6 @@ func (n *Node) Maintain(ctx context.Context, d Discovery) {
 	join := joinState{delay: 5 * time.Minute}
 	retry := make(map[kad.Contact]time.Time)
 	var probes [2]probeSchedule
-	var watch netWatch
 	tick := time.NewTicker(15 * time.Second)
 	defer tick.Stop()
 	for ctx.Err() == nil {
@@ -253,7 +252,7 @@ func (n *Node) Maintain(ctx context.Context, d Discovery) {
 			warn(n.saveIndex())
 			nextIndex = now.Add(time.Minute)
 		}
-		n.watchNetwork(&watch, 15*time.Second, now)
+		n.watchNetwork(&n.netWatch, 15*time.Second, now)
 		count := 0
 		for i, v6 := range []bool{false, true} {
 			n.probe(ctx, v6, &probes[i])

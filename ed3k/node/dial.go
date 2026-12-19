@@ -55,6 +55,7 @@ type traversal struct {
 	retryAfter map[[2]kad.ID]time.Time  // (R, T)
 	local      uint64                   // local address changes
 	routes     map[kad.ID][]kad.Contact // relays of recent sources, for redials
+	socket     [2]netip.AddrPort        // socket's address by family (§9.2)
 }
 
 type punchMark struct {

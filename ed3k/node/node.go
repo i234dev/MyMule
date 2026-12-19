@@ -72,6 +72,7 @@ type Node struct {
 	reach        *nat.ReachTester
 	relays       *nat.RelayService
 	traversal    traversal
+	netWatch     netWatch // used by Start, then by Maintain only
 
 	mu      sync.Mutex
 	live    map[kad.Contact]*protocol.Session
@@ -129,6 +130,7 @@ func Start(pc net.PacketConn, key *identity.NodeKey, config Config) (*Node, erro
 	}
 	n.observed.Named = config.NetworkName != ""
 	n.traversal.init(n.ctx, tr.Probes(), n.observed.Named)
+	n.watchNetwork(&n.netWatch, 15*time.Second, time.Now()) // the socket's address before the first Hello
 	n.relays = nat.NewRelayService(n.tr, &n.observed, config.NetworkName != "", n.servesRelay, n.advertised)
 	n.relays.Index = config.Index
 	n.relays.LongIdle = func(id kad.ID) bool {
@@ -199,7 +201,11 @@ func (n *Node) advertised(ipv6 bool) netip.AddrPort {
 	if ipv6 && !v6 || !ipv6 && !v4 {
 		return netip.AddrPort{}
 	}
-	local, _ := endpoint.UDP(n.socket.LocalAddr())
+	local := n.socketEndpoint(ipv6)
+	if !local.IsValid() {
+		bound, _ := endpoint.UDP(n.socket.LocalAddr())
+		local = netip.AddrPortFrom(netip.IPv6Unspecified(), bound.Port()) // port only
+	}
 	return n.observed.Advertised(ipv6, local, time.Now())
 }
 

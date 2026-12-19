@@ -210,3 +210,40 @@ func TestProvenClosed(t *testing.T) {
 		t.Fatal("PROBE did not clear closed")
 	}
 }
+
+// Review N17, §9.2: in a named network a private socket address is adopted
+// while no endpoint has the lead; elsewhere, or public, it is not.
+func TestSocketAddressAdopted(t *testing.T) {
+	now := time.Now()
+	sock := netip.MustParseAddrPort("10.1.2.3:4662")
+	o := Observer{Named: true}
+	o.SetSocket(false, sock)
+	if s := o.State(false, now); s.Endpoint != sock || s.Class != Unknown || o.Changes(false) != 1 {
+		t.Fatalf("named private socket not adopted: %+v, %d changes", s, o.Changes(false))
+	}
+	if ep := o.Advertised(false, sock, now); ep != sock {
+		t.Fatalf("advertised %v", ep)
+	}
+	o.SetSocket(false, sock)
+	if o.Changes(false) != 1 {
+		t.Fatal("same socket address counted as a change")
+	}
+	var plain Observer
+	plain.SetSocket(false, sock)
+	if s := plain.State(false, now); s.Endpoint.IsValid() {
+		t.Fatalf("socket adopted outside a named network: %+v", s)
+	}
+	public := Observer{Named: true}
+	public.SetSocket(false, netip.MustParseAddrPort("9.1.1.1:4662"))
+	if s := public.State(false, now); s.Endpoint.IsValid() {
+		t.Fatalf("public socket adopted without reports: %+v", s)
+	}
+	// An endpoint with the lead replaces it.
+	lead := netip.MustParseAddrPort("9.8.7.6:5")
+	for i := range 3 {
+		o.record(netip.AddrPortFrom(netip.AddrFrom4([4]byte{8, 8, byte(i), 1}), 1), lead, now)
+	}
+	if s := o.State(false, now); s.Endpoint != lead || o.Changes(false) != 2 {
+		t.Fatalf("lead did not replace the socket address: %+v", s)
+	}
+}

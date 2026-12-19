@@ -146,9 +146,10 @@ func (s *Socket) ReadFrom(dst []byte) (int, net.Addr, error) {
 			continue
 		}
 		packet := s.readBuffer[:n]
-		if n < overhead || n > maxWireSize || excludedSaltPrefix(packet[0]) {
-			// Never ed3k (an excluded salt routes to eD2K, §14.1), except
-			// a malformed datagram too large for the format.
+		// An excluded salt[0] routes to eD2K only on a socket shared with it
+		// (§4.3, §14.1); ed3k decoding itself does not check it (review T10b).
+		if n < overhead || n > maxWireSize || (s.Legacy != nil && excludedSaltPrefix(packet[0])) {
+			// Never ed3k, except a malformed datagram too large for the format.
 			if s.Legacy != nil && n > 0 && s.isLegacy(source, packet) {
 				s.Legacy(source, packet)
 			}

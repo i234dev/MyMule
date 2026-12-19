@@ -403,6 +403,54 @@ func TestSharedSocketDispatch(t *testing.T) {
 	}
 }
 
+// Review T10b: on a dedicated socket (no legacy handler) a datagram whose
+// salt[0] is an excluded value is still decoded (§4.3); a shared socket
+// routes it to eD2K.
+func TestExcludedSaltOnlyRoutesSharedSocket(t *testing.T) {
+	for _, shared := range []bool{false, true} {
+		pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pc.Close()
+		peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer peer.Close()
+		s, _ := Wrap(pc, [16]byte{1}, "")
+		var legacy int
+		if shared {
+			s.Legacy = func(netip.AddrPort, []byte) { legacy++ }
+		}
+		salt := randomSalt()
+		salt[0] = 0xe3
+		packets := [][]byte{
+			s.codec.seal(nil, s.local, toAcceptor, salt, data, nil, []byte{0x42}),
+			s.codec.seal(nil, s.local, toAcceptor, randomSalt(), data, nil, []byte{0x43}),
+		}
+		for _, packet := range packets {
+			if _, err := peer.WriteTo(packet, pc.LocalAddr()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		pc.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var dst [1200]byte
+		want := []byte{0x42, 0x43}
+		if shared {
+			want = want[1:]
+		}
+		for _, b := range want {
+			if n, _, err := s.ReadFrom(dst[:]); err != nil || n != 1 || dst[0] != b {
+				t.Fatalf("shared=%v: %d %v %x, want %x", shared, n, err, dst[0], b)
+			}
+		}
+		if shared && legacy != 1 {
+			t.Fatalf("legacy handler got %d datagrams", legacy)
+		}
+	}
+}
+
 // Review T4 (spec 4e1f73e §4.4): an attempt is a flight, so a flight of two
 // datagrams counts once, and a datagram counts under its first packet type.
 func TestFragmentAttemptsCountFlights(t *testing.T) {

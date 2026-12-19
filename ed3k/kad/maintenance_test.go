@@ -1,11 +1,14 @@
 package kad
 
 import (
+	"context"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 
 	wire "mymule/ed3k/proto"
+	"mymule/ed3k/protocol"
 	"mymule/ed3k/transport"
 )
 
@@ -123,5 +126,107 @@ func TestInboundAnswerDoesNotVerify(t *testing.T) {
 	tab.outcome(t.Context(), c, &wire.KadAnswer{}, nil, true)
 	if e := tab.entries[0]; e.due.Before(now.Add(time.Hour)) {
 		t.Fatal("dialled answer did not verify", e)
+	}
+}
+
+// Review K25 (reviewer's proof, made a regression test): during an outage
+// Maintain sweeps a family about every 165 s (two 60 s refresh lookups that
+// time out, the checks, the 15 s tick). Each slow sweep used to be taken for
+// a resume from sleep, so offline never started and the contacts went.
+func TestSlowSweepIsNoSleep(t *testing.T) {
+	tab := NewTable(ID{}, false, false)
+	t0 := time.Now()
+	tab.lastReply = t0
+	var cs []Contact
+	for i, ip := range []string{"1.1.1.1:42", "8.8.8.8:42", "8.8.4.4:42", "9.9.9.9:42"} {
+		c := Contact{ID{byte(i + 1)}, netip.MustParseAddrPort(ip)}
+		tab.insert(tableEntry{contact: c, due: t0.Add(time.Hour)})
+		cs = append(cs, c)
+	}
+	for sweep := range 4 {
+		at := t0.Add(time.Duration(sweep) * 165 * time.Second)
+		tab.dueWork(at)
+		for _, c := range cs {
+			tab.report(c, false, at.Add(10*time.Second))
+		}
+	}
+	if !tab.offline || len(tab.entries) != 4 {
+		t.Fatalf("offline %v, %d contacts left", tab.offline, len(tab.entries))
+	}
+}
+
+// Review K25: the node's sleep detector calls Resumed; the 2 min silence
+// restarts, failed sites are void and maintenance runs within 5 min (§10.2).
+func TestResumedRestartsSilence(t *testing.T) {
+	tab := NewTable(ID{}, false, false)
+	now := time.Now()
+	for i, ip := range []string{"1.1.1.1:42", "8.8.8.8:42", "8.8.4.4:42"} {
+		c := Contact{ID{byte(i + 1)}, netip.MustParseAddrPort(ip)}
+		tab.insert(tableEntry{contact: c, due: now.Add(time.Hour)})
+		tab.report(c, false, now)
+	}
+	later := now.Add(3 * time.Hour)
+	tab.Resumed(later)
+	tab.report(Contact{ID{9}, netip.MustParseAddrPort("9.9.9.9:42")}, false, later.Add(3*time.Minute))
+	if tab.offline {
+		t.Fatal("failed sites from before the sleep counted")
+	}
+	for _, e := range tab.entries {
+		if e.due.After(later.Add(5 * time.Minute)) {
+			t.Fatal("maintenance not rescheduled", e)
+		}
+	}
+}
+
+// Review K28: a dial the local transport held back after a BUSY close is no
+// failed attempt (§10.2).
+func TestPeerBusyIsNoFailedAttempt(t *testing.T) {
+	tab := NewTable(ID{}, false, true)
+	c := Contact{ID{1}, netip.MustParseAddrPort("127.0.0.1:42")}
+	tab.insert(tableEntry{contact: c})
+	tab.outcome(t.Context(), c, nil, transport.ErrPeerBusy, true)
+	if !tab.entries[0].failed.IsZero() {
+		t.Fatal("local back-off counted as failed attempt")
+	}
+}
+
+// Review K25: refresh lookups run beside the sweep, a bounded number at a
+// time; a sweep never waits for one.
+func TestRefreshLookupsInBackground(t *testing.T) {
+	n := NewNode(Config{Named: true})
+	tab := n.Table(false)
+	now := time.Now()
+	tab.insert(tableEntry{contact: Contact{ID{1}, netip.MustParseAddrPort("127.0.0.1:42")}, due: now.Add(time.Hour)})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var mu sync.Mutex
+	dials := 0
+	connect := func(ctx context.Context, c Contact) (*protocol.Session, func(), error) {
+		mu.Lock()
+		dials++
+		mu.Unlock()
+		<-ctx.Done()
+		return nil, nil, ctx.Err()
+	}
+	for range refreshLookups + 2 {
+		tab.mu.Lock()
+		for b := range tab.refresh {
+			tab.refresh[b] = now
+		}
+		tab.mu.Unlock()
+		start := time.Now()
+		n.Maintain(ctx, false, connect)
+		if time.Since(start) > time.Second {
+			t.Fatal("sweep waited for a refresh lookup")
+		}
+	}
+	if got := len(n.refresh); got != refreshLookups {
+		t.Fatalf("%d refresh lookups running, want %d", got, refreshLookups)
+	}
+	tab.mu.Lock()
+	due := !tab.refresh[0].After(time.Now()) || !tab.refresh[1].After(time.Now())
+	tab.mu.Unlock()
+	if !due {
+		t.Fatal("a refresh without a free slot was not kept due")
 	}
 }

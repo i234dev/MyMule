@@ -39,6 +39,7 @@ type Node struct {
 	indexes indexClient
 	dialIn  dialInChecks
 	rate    storeRate
+	refresh chan struct{} // bounds the refresh lookups running at once
 }
 
 // SetRouter supplies whether this node is a ROUTER that is open in a family
@@ -64,6 +65,7 @@ func NewNode(config Config) *Node {
 		node.config.Address6 = netip.AddrPort{}
 	}
 	node.records.init(storeCapacity(config.MaxRecords))
+	node.refresh = make(chan struct{}, refreshLookups)
 	if !config.Index {
 		node.records.far = node.farFunc
 	}

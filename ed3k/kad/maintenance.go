@@ -104,12 +104,6 @@ func (t *Table) Dropped() []Contact {
 func (t *Table) dueWork(now time.Time) ([]Contact, []ID) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if !t.lastSweep.IsZero() && now.Sub(t.lastSweep) > 135*time.Second {
-		t.lastReply = now
-		clear(t.failedSites)
-		t.reschedule(now)
-	}
-	t.lastSweep = now
 	t.checkOffline(now)
 	var contacts []Contact
 	var targets []ID
@@ -151,10 +145,56 @@ func randomInBucket(self ID, b int) ID {
 	return target
 }
 
-// Maintain performs a bounded batch of due probes and bucket refreshes.
+// Resumed tells the table the host resumed from sleep, seen by the caller
+// as a timer firing more than 2 min late (§10.2 Own network down): the 2 min
+// silence restarts, the failed sites counted before are void, and every
+// bucket and contact gets its maintenance within 5 min. It does not end
+// offline; only a connection or datagram does. Kad infers no sleep itself
+// (review K25): a slow sweep is no sleep.
+func (t *Table) Resumed(now time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.lastReply = now
+	clear(t.failedSites)
+	t.reschedule(now)
+}
+
+// Resumed is Table.Resumed for both families.
+func (n *Node) Resumed(now time.Time) {
+	n.v4.Resumed(now)
+	n.v6.Resumed(now)
+}
+
+// redo makes the refresh of target's bucket due again at the next sweep.
+func (t *Table) redo(target ID, now time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if i := bucketIndex(t.self, target); i < 128 {
+		t.refresh[i] = now
+	}
+}
+
+// refreshLookups bounds the bucket refresh lookups running at once.
+const refreshLookups = 4
+
+// Maintain performs a bounded batch of due checks, and starts the due
+// bucket refreshes in background (review K25): a refresh lookup takes up to
+// 60 s, and the sweep must keep its pace while the network is down. A
+// refresh finding no free slot runs at a later sweep.
 func (n *Node) Maintain(ctx context.Context, v6 bool, connect Connect) {
 	table := n.Table(v6)
 	contacts, targets := table.dueWork(time.Now())
+	for _, target := range targets {
+		select {
+		case n.refresh <- struct{}{}:
+			go func() {
+				defer func() { <-n.refresh }()
+				n.Lookup(ctx, &wire.KadRequest{Target: target[:]}, v6, nil, connect)
+			}()
+		default:
+			table.redo(target, time.Now())
+		}
+	}
 	for _, c := range contacts {
 		if ctx.Err() != nil {
 			return
@@ -167,9 +207,6 @@ func (n *Node) Maintain(ctx context.Context, v6 bool, connect Connect) {
 		// of the contact if one lives (§10.2 Maintenance, review K19).
 		_, _, _, _ = n.ask(transport.WithCheckDial(ctx), &wire.KadRequest{Target: n.config.ID[:], Want: want}, c, connect, true)
 	}
-	for _, target := range targets {
-		n.Lookup(ctx, &wire.KadRequest{Target: target[:]}, v6, nil, connect)
-	}
 }
 
 // busyClose reports a connection the peer refused or closed with BUSY.
@@ -179,16 +216,18 @@ func busyClose(err error) bool {
 }
 
 // outcome counts a request's result for the contact (§10.2). An Error answer
-// neither counts nor resets; nor does a dial the local transport refused
+// neither counts nor resets; nor does a dial the local transport refused:
 // because the peer is already connected in that family (the contact is
-// alive, the inbound connection just cannot be used from here).
+// alive, the inbound connection just cannot be used from here), or because
+// of its own back-off after a BUSY close (review K28), which says nothing
+// of the contact now.
 //
 // dialled tells an answer on a connection this node opened, which verifies
 // the contact, from one on the contact's inbound connection, which only
 // resets its failed attempts (§10.2).
 func (t *Table) outcome(ctx context.Context, c Contact, answer *wire.KadAnswer, err error, dialled bool) {
 	var remote *protocol.RemoteError
-	if ctx.Err() == nil && !errors.As(err, &remote) && !errors.Is(err, transport.ErrPeerConnected) {
+	if ctx.Err() == nil && !errors.As(err, &remote) && !errors.Is(err, transport.ErrPeerConnected) && !errors.Is(err, transport.ErrPeerBusy) {
 		t.reportAt(c, answer != nil, dialled, time.Now())
 	}
 }

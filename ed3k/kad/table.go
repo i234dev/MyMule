@@ -37,7 +37,6 @@ type Table struct {
 	failedSites map[netip.Prefix]bool
 	offline     bool
 	held        bool
-	lastSweep   time.Time
 	refresh     [128]time.Time
 	retired     map[netip.Prefix]retiredHost
 	adopted     bool

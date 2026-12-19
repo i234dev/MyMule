@@ -17,6 +17,7 @@ type tableEntry struct {
 	bucket      int
 	dialedIn    bool
 	due, failed time.Time
+	added       time.Time // inserted; counts for the zone radius after 1 h
 	pending     bool
 }
 
@@ -216,7 +217,7 @@ func (t *Table) ObserveOutbound(session *protocol.Session, now time.Time) bool {
 		}
 	}
 	_, dialedIn := t.dialedIn[id]
-	entry := tableEntry{due: refreshAfter(now), contact: Contact{id, ep}, dialedIn: dialedIn}
+	entry := tableEntry{due: refreshAfter(now), contact: Contact{id, ep}, dialedIn: dialedIn, added: now}
 	if i < 0 {
 		return t.insert(entry)
 	}

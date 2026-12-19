@@ -46,6 +46,10 @@ type recordStore struct {
 	// ledgers remember recent keyword stores per publisher key and site.
 	ledgers     map[recordTarget]map[quotaKey]time.Time
 	ledgerCount int
+	// far, when set (not at an index node), measures a target against the
+	// node's zone for eviction (docs/store-eviction.md §9).
+	far        func(ID, time.Time) (distance ID, ok bool)
+	evictPause time.Time
 }
 
 func (s *recordStore) set(target recordTarget, now time.Time) map[recordKey]storedRecord {
@@ -89,7 +93,7 @@ func (s *recordStore) insert(target recordTarget, key recordKey, record storedRe
 		}
 	}
 	if !found {
-		if s.count >= maxStoredRecords {
+		if s.count >= maxStoredRecords && s.evictFar(now) == 0 {
 			return wire.StoreResult_BUSY
 		}
 		s.count++

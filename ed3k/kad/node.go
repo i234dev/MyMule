@@ -59,6 +59,9 @@ func NewNode(config Config) *Node {
 		node.config.Address6 = netip.AddrPort{}
 	}
 	node.records.sets = make(map[recordTarget]map[recordKey]storedRecord)
+	if !config.Index {
+		node.records.far = node.farTarget
+	}
 	rand.Read(node.records.secret[:])
 	return node
 }

@@ -36,6 +36,10 @@ const (
 	// Lingering hung reads per stream; beyond, a block counts as unreadable
 	// without a further read.
 	maxHungReads = 4
+)
+
+// Variables for tests.
+var (
 	// §12.5: a slot with no outstanding range for this time is taken away.
 	slotIdle = 30 * time.Second
 	// §12.5: a changed have while a slot is held, at most once per this.
@@ -241,7 +245,7 @@ func (u *Uploader) Handler(session *protocol.Session) protocol.FileHandler {
 			return stream.Close()
 		}
 		if rank > 0 {
-			file, err = u.wait(ctx, o, address.Addr(), file)
+			file, err = u.wait(ctx, o, address.Addr(), file, rank)
 			if err != nil || file == nil {
 				return err
 			}
@@ -260,10 +264,71 @@ type blockRange struct {
 	length uint32
 }
 
-// disk tracks reads of one stream that outlived diskTimeout.
+// disk tracks reads of one stream that outlived diskTimeout, and the
+// pieces cleared from this stream's have as unreadable, to be set again
+// once readable (§12.2).
 type disk struct {
 	hung     atomic.Int32
 	restored chan uint64 // pieces readable again
+	mu       sync.Mutex
+	cleared  map[uint64]blockRange // piece → a block of it that failed
+	probing  map[uint64]bool
+}
+
+// diskRetry is how often pieces cleared as unreadable are read again; local
+// policy (§12.2). A variable for tests.
+var diskRetry = time.Minute
+
+const probesPerRetry = 4
+
+func (d *disk) clear(r blockRange) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.cleared == nil {
+		d.cleared, d.probing = make(map[uint64]blockRange), make(map[uint64]bool)
+	}
+	d.cleared[r.offset/filehash.PieceSize] = r
+}
+
+func (d *disk) restore(piece uint64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	delete(d.cleared, piece)
+}
+
+// retry reads a block of some cleared pieces again in the background; a
+// piece whose block reads and verifies is restored. A read after a read
+// error shows it, as does a hung read that completes (§12.2).
+func (d *disk) retry(file *SharedFile) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	started := 0
+	for piece, r := range d.cleared {
+		if started == probesPerRetry || d.hung.Load() >= maxHungReads {
+			return
+		}
+		if d.probing[piece] {
+			continue
+		}
+		d.probing[piece] = true
+		started++
+		go func() {
+			_, ok := readVerified(file, r, d)
+			d.mu.Lock()
+			delete(d.probing, piece)
+			d.mu.Unlock()
+			if ok {
+				d.push(piece)
+			}
+		}()
+	}
+}
+
+func (d *disk) push(piece uint64) {
+	select {
+	case d.restored <- piece:
+	default: // full: a later retry restores it
+	}
 }
 
 // serveFile serves a slot. A reader runs one frame ahead of the blocks being
@@ -279,6 +344,8 @@ func (u *Uploader) serveFile(ctx context.Context, stream *transport.Stream, file
 	dirty := false
 	var haveDue <-chan time.Time
 	reads := &disk{restored: make(chan uint64, 64)}
+	retry := time.NewTicker(diskRetry)
+	defer retry.Stop()
 	sendHave := func() error {
 		lastHave, dirty, haveDue = time.Now(), false, nil
 		_ = stream.SetWriteDeadline(time.Now().Add(time.Minute))
@@ -299,11 +366,14 @@ func (u *Uploader) serveFile(ctx context.Context, stream *transport.Stream, file
 		for drained := false; !drained; {
 			select {
 			case piece := <-reads.restored:
+				reads.restore(piece)
 				for uint64(len(have)) <= piece/8 {
 					have = append(have, 0xff)
 				}
 				have[piece/8] |= 1 << (piece % 8)
 				dirty = true
+			case <-retry.C:
+				reads.retry(file)
 			default:
 				drained = true
 			}
@@ -369,7 +439,10 @@ func (u *Uploader) serveFile(ctx context.Context, stream *transport.Stream, file
 			case <-idle.C:
 				return u.rotate(stream, id, address)
 			case piece := <-reads.restored:
-				reads.restored <- piece // handled at the top of the loop
+				reads.push(piece) // handled at the top of the loop
+				continue
+			case <-retry.C:
+				reads.retry(file)
 				continue
 			case <-haveDue:
 				haveDue = nil
@@ -405,8 +478,16 @@ func (u *Uploader) serveFile(ctx context.Context, stream *transport.Stream, file
 				}
 			}
 		case protocol.TypeHashRequest:
-			if done, err := u.sendProof(stream, frame, file, id, address, false); done || err != nil {
+			done, answered, err := u.sendProof(stream, frame, file, id, address, false)
+			if done || err != nil {
 				return err
+			}
+			if answered && len(pending) == 0 {
+				// The 30 s without an outstanding range don't run while
+				// a HashAnswer is owed or sent: they start anew once
+				// its last byte is handed to QUIC; an Error restarts
+				// nothing (§12.5).
+				idle.Reset(slotIdle)
 			}
 		case protocol.TypeBlockRequest:
 			request := new(wire.BlockRequest)
@@ -442,9 +523,15 @@ func (u *Uploader) serveFile(ctx context.Context, stream *transport.Stream, file
 
 // readVerified reads and checks one block. A read not done within
 // diskTimeout counts as unreadable; if it completes later with good data,
-// the piece is offered again (§12.2: set again once readable).
+// the piece is offered again (§12.2: set again once readable). A block that
+// fails is noted in reads for a later read, and in the file, whose offers
+// wait while none of its pieces reads (§12.5).
 func readVerified(file *SharedFile, r blockRange, reads *disk) ([]byte, bool) {
+	piece := r.offset / filehash.PieceSize
 	if reads.hung.Load() >= maxHungReads {
+		// Not read now: retried once the hung reads end.
+		reads.clear(r)
+		file.mark(piece, false)
 		return nil, false
 	}
 	done := make(chan []byte, 1)
@@ -455,23 +542,27 @@ func readVerified(file *SharedFile, r blockRange, reads *disk) ([]byte, bool) {
 			file.tree.VerifyBlock(r.offset/filehash.BlockSize, block) != nil {
 			block = nil
 		}
+		file.mark(piece, block != nil)
 		done <- block
 	}()
 	timer := time.NewTimer(diskTimeout)
 	defer timer.Stop()
 	select {
 	case block := <-done:
+		if block == nil {
+			reads.clear(r)
+		}
 		return block, block != nil
 	case <-timer.C:
 		reads.hung.Add(1)
+		reads.clear(r)
+		file.mark(piece, false)
 		go func() {
 			block := <-done
 			reads.hung.Add(-1)
 			if block != nil {
-				select {
-				case reads.restored <- r.offset / filehash.PieceSize:
-				default:
-				}
+				file.mark(piece, true) // may have raced the mark above
+				reads.push(piece)
 			}
 		}()
 		return nil, false
@@ -496,24 +587,33 @@ func remember(recent map[uint64]time.Time, offset uint64) {
 }
 
 // refuse ends a slot's stream with an error; the queue entry is kept
-// 30 min, as after a lost connection (§12.2).
+// 30 min, as after a lost connection (§12.2). It goes to the end, skipped
+// while others wait, as after a turn: the slot is lost by the downloader's
+// own fault (review X27; the position is local policy, §12.5).
 func (u *Uploader) refuse(stream *transport.Stream, o *owner, code wire.Error_Code) error {
 	address, err := endpoint.UDP(o.session.RemoteAddr())
 	if err == nil {
-		u.requeue(o, address, time.Now().Add(entryGrace), false)
+		u.requeue(o, address, time.Now().Add(entryGrace), true)
 	}
 	return finishError(stream, code)
 }
 
-// requeue puts a slot holder back at the end of the queue.
+// requeue puts a slot holder back at the end of the queue, or reports the
+// rank of the entry it still has. A downloader losing its slot stays queued
+// (§12.5): it was admitted already, so the queue and address bounds, which
+// apply to new entries, don't refuse it (review X20). It exceeds them at
+// most by the slot count.
 func (u *Uploader) requeue(o *owner, ep netip.AddrPort, expires time.Time, skip bool) (uint32, bool) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if u.owners[o.id.peer] != o || slices.ContainsFunc(u.waiting, func(w waitingUpload) bool { return w.id.peer == o.id.peer }) {
+	if u.owners[o.id.peer] != o {
 		return 0, false
 	}
-	if len(u.waiting) >= maxWaiting || !u.queueAddressAllowed(ep.Addr()) {
-		return 0, false
+	if i := slices.IndexFunc(u.waiting, func(w waitingUpload) bool { return w.id.peer == o.id.peer }); i >= 0 {
+		if u.waiting[i].expires.Before(expires) {
+			u.waiting[i].expires = expires
+		}
+		return uint32(i + 1), true
 	}
 	u.waiting = append(u.waiting, waitingUpload{id: o.id, address: ep.Addr(), expires: expires, session: o.session, endpoint: ep, skip: skip, relays4: o.relays4, relays6: o.relays6})
 	return uint32(len(u.waiting)), true
@@ -548,13 +648,19 @@ func writeBlock(w io.Writer, block []byte) error {
 	return err
 }
 
+// turnOver reports a turn to end: done, and somebody else waiting who can
+// get the slot. Entries skipped after their own turn and those offered no
+// more after two failed offers wait for nothing now (review X23, §12.5).
 func (u *Uploader) turnOver(age time.Duration, sent uint64) bool {
 	if age < time.Hour && (sent < 16<<20 || age < time.Minute) {
 		return false
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	return len(u.waiting) > 0
+	now := time.Now()
+	return slices.ContainsFunc(u.waiting, func(w waitingUpload) bool {
+		return !w.skip && w.failures < 2 && now.Before(w.expires) && u.files[w.id.root] != nil
+	})
 }
 
 // rotate takes the slot away: the downloader goes to the end of the queue,
@@ -573,7 +679,7 @@ func (u *Uploader) rotate(stream *transport.Stream, id uploadID, address netip.A
 	}
 	rank, ok := u.requeue(o, ep, time.Now().Add(comeBack+entryGrace), true)
 	if !ok {
-		return finishError(stream, wire.Error_BUSY)
+		return stream.Close() // replaced by a newer stream meanwhile
 	}
 	_ = stream.SetWriteDeadline(time.Now().Add(time.Minute))
 	if err := protocol.WriteFrame(stream, &wire.FileStatus{Rank: &rank, Recheck: proto.Uint32(uint32(comeBack / time.Second))}, false); err != nil {

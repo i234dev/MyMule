@@ -42,6 +42,9 @@ func (u *Uploader) attach(o *owner, addr netip.AddrPort, brief bool, want uint32
 	file := u.files[o.id.root]
 	var rank uint32
 	var code wire.Error_Code
+	prev := false
+	var prevID uploadID
+	var prevSwitched time.Time
 	if old != nil && old.turn != nil && u.active[o.id.peer] {
 		if file == nil {
 			code = wire.Error_NOT_FOUND
@@ -49,6 +52,12 @@ func (u *Uploader) attach(o *owner, addr netip.AddrPort, brief bool, want uint32
 			o.turn = old.turn
 		}
 	} else {
+		// A switch whose FileStatus fails changes nothing: the entry keeps
+		// its file and switch time (§12.5, review X26).
+		if i := slices.IndexFunc(u.waiting, func(w waitingUpload) bool { return w.id.peer == o.id.peer }); i >= 0 {
+			prev = true
+			prevID, prevSwitched = u.waiting[i].id, u.waiting[i].switched
+		}
 		file, rank, code = u.assignLocked(o.id, addr.Addr(), now)
 	}
 	if code != wire.Error_UNKNOWN {
@@ -86,10 +95,10 @@ func (u *Uploader) attach(o *owner, addr netip.AddrPort, brief bool, want uint32
 		if old == nil || old.turn == nil {
 			delete(u.active, o.id.peer)
 		}
-		if old != nil {
+		if prev {
 			for i, w := range u.waiting {
 				if w.id == o.id {
-					u.waiting[i].id = old.id
+					u.waiting[i].id, u.waiting[i].switched = prevID, prevSwitched
 				}
 			}
 		}

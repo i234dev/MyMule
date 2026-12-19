@@ -8,11 +8,17 @@ import (
 	"slices"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"mymule/ed3k/filehash"
 	wire "mymule/ed3k/proto"
 	"mymule/ed3k/protocol"
 	"mymule/ed3k/transport"
 )
+
+// pingInterval: a connected queued downloader gets a ping this often (§12.5).
+// A variable for tests.
+var pingInterval = 30 * time.Minute
 
 func (u *Uploader) notify() { close(u.changed); u.changed = make(chan struct{}) }
 
@@ -39,14 +45,15 @@ func readNext(s *transport.Stream) <-chan readResult {
 	return ch
 }
 
-func (u *Uploader) wait(ctx context.Context, o *owner, ip netip.Addr, file *SharedFile) (*SharedFile, error) {
+func (u *Uploader) wait(ctx context.Context, o *owner, ip netip.Addr, file *SharedFile, told uint32) (*SharedFile, error) {
 	stream, id, s := o.stream, o.id, o.session
 	keep := time.NewTicker(20 * time.Second)
 	defer keep.Stop()
-	ping := time.NewTicker(30 * time.Minute)
+	ping := time.NewTicker(pingInterval)
 	defer ping.Stop()
 	var replyBy <-chan time.Time
 	o.read = readNext(stream)
+	current := told
 	for {
 		u.mu.Lock()
 		changed := u.changed
@@ -66,6 +73,7 @@ func (u *Uploader) wait(ctx context.Context, o *owner, ip netip.Addr, file *Shar
 				u.mu.Unlock()
 				return ready, nil
 			}
+			current = rank
 		}
 		u.mu.Unlock()
 		select {
@@ -81,7 +89,12 @@ func (u *Uploader) wait(ctx context.Context, o *owner, ip netip.Addr, file *Shar
 		case <-replyBy:
 			return nil, stream.Close()
 		case <-ping.C:
-			if err := protocol.WriteFrame(stream, &wire.FileStatus{Ping: true}, false); err != nil {
+			// The ping carries rank if changed (§12.5).
+			status := &wire.FileStatus{Ping: true}
+			if current != told {
+				status.Rank, told = proto.Uint32(current), current
+			}
+			if err := protocol.WriteFrame(stream, status, false); err != nil {
 				return nil, err
 			}
 			replyBy = time.After(30 * time.Second)
@@ -94,7 +107,7 @@ func (u *Uploader) wait(ctx context.Context, o *owner, ip netip.Addr, file *Shar
 			}
 			switch result.frame.Type {
 			case protocol.TypeHashRequest:
-				if done, err := u.sendProof(stream, result.frame, file, id, ip, true); done || err != nil {
+				if done, _, err := u.sendProof(stream, result.frame, file, id, ip, true); done || err != nil {
 					return nil, err
 				}
 			case protocol.TypeFileRequest:
@@ -131,12 +144,48 @@ func (u *Uploader) wait(ctx context.Context, o *owner, ip netip.Addr, file *Shar
 	}
 }
 
+// HashAnswer pacing (§12.4): the uploader gives up an answer only when the
+// downloader takes none of its bytes for answerStall, or the answer is not
+// handed over whole within answerLimit. Variables for tests.
+var (
+	answerStall = 30 * time.Second
+	answerLimit = 10 * time.Minute
+)
+
+// paced writes in chunks, each within answerStall of the last one taken and
+// all of them before the hard limit.
+type paced struct {
+	stream *transport.Stream
+	hard   time.Time
+}
+
+const pacedChunk = 16 << 10
+
+func (p paced) Write(b []byte) (int, error) {
+	written := 0
+	for len(b) > 0 {
+		deadline := time.Now().Add(answerStall)
+		if p.hard.Before(deadline) {
+			deadline = p.hard
+		}
+		_ = p.stream.SetWriteDeadline(deadline)
+		n, err := p.stream.Write(b[:min(len(b), pacedChunk)])
+		written += n
+		b = b[n:]
+		if err != nil {
+			return written, err
+		}
+	}
+	return written, nil
+}
+
 // sendProof is shared by queued and active peers. BUSY and NOT_FOUND are
-// recoverable hash errors and never close the exchange (§12.4).
-func (u *Uploader) sendProof(stream *transport.Stream, frame protocol.Frame, file *SharedFile, id uploadID, address netip.Addr, queued bool) (bool, error) {
+// recoverable hash errors and never close the exchange (§12.4). answered
+// reports a HashAnswer handed whole to QUIC.
+func (u *Uploader) sendProof(stream *transport.Stream, frame protocol.Frame, file *SharedFile, id uploadID, address netip.Addr, queued bool) (closed, answered bool, err error) {
 	request := new(wire.HashRequest)
 	if frame.Decode(request) != nil {
-		return true, finishError(stream, wire.Error_MALFORMED)
+		return true, false, finishError(stream, wire.Error_MALFORMED)
 	}
 	n := uint64(0)
 	if file.Size() > 0 {
@@ -144,24 +193,27 @@ func (u *Uploader) sendProof(stream *transport.Stream, frame protocol.Frame, fil
 	}
 	count := uint64(request.Count)
 	if n <= 1 || request.First >= n || count == 0 || count > filehash.MaxHashCount || count > n-request.First {
-		return true, finishError(stream, wire.Error_MALFORMED)
+		return true, false, finishError(stream, wire.Error_MALFORMED)
 	}
 	_ = stream.SetWriteDeadline(time.Now().Add(30 * time.Second))
 	defer stream.SetWriteDeadline(time.Time{})
 	if queued && count > filehash.MaxQueuedHashCount {
 		// No fault: a lower count fits at once.
-		return false, protocol.WriteFrame(stream, &wire.Error{Code: wire.Error_BUSY}, false)
+		return false, false, protocol.WriteFrame(stream, &wire.Error{Code: wire.Error_BUSY}, false)
 	}
 	// Values not held are refused before anything is charged.
 	proof, err := file.tree.Proof(request.First, request.Count)
 	if errors.Is(err, filehash.ErrUnavailable) {
-		return false, protocol.WriteFrame(stream, &wire.Error{Code: wire.Error_NOT_FOUND}, false)
+		return false, false, protocol.WriteFrame(stream, &wire.Error{Code: wire.Error_NOT_FOUND}, false)
 	}
 	if err != nil {
-		return true, finishError(stream, wire.Error_MALFORMED)
+		return true, false, finishError(stream, wire.Error_MALFORMED)
 	}
 	if ok, retry := u.hashes.charge(id, address, n, count, u.named, time.Now()); !ok {
-		return false, protocol.WriteFrame(stream, &wire.Error{Code: wire.Error_BUSY, RetryAfter: retry}, false)
+		return false, false, protocol.WriteFrame(stream, &wire.Error{Code: wire.Error_BUSY, RetryAfter: retry}, false)
 	}
-	return false, protocol.WriteFrame(stream, proof, true)
+	if err := protocol.WriteFrame(paced{stream, time.Now().Add(answerLimit)}, proof, true); err != nil {
+		return false, false, err
+	}
+	return false, true, nil
 }

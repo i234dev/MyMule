@@ -177,6 +177,10 @@ func (u *Uploader) RunOffers(ctx context.Context, dial Callback) {
 				if w.skip != skipped || w.failures >= 2 {
 					continue
 				}
+				if file := u.files[w.id.root]; file == nil || !file.readable() {
+					// No readable piece for now: next entry first (§12.5).
+					continue
+				}
 				free--
 				if u.owners[w.id.peer] != nil || u.switching[w.id.peer] || w.offering || !w.endpoint.IsValid() {
 					continue

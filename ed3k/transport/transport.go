@@ -238,7 +238,14 @@ func (l *Listener) Accept(ctx context.Context) (*Conn, error) {
 		if l.t.budget != nil {
 			c.link = l.t.budget.lookup(qc)
 			if c.link == nil || c.link.retired() {
-				continue // It closed, or is closing, while waiting in the accept queue.
+				// It closed, or the budget retired it, while waiting in the
+				// accept queue: nobody will use it (review W8).
+				code := CodeClosed
+				if c.link != nil && c.link.budget.banned(c.link.peer.id) {
+					code = CodeDenied
+				}
+				qc.CloseWithError(code, "")
+				continue
 			}
 			c.link.handle.Store(c)
 		}

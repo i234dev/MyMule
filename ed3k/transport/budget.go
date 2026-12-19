@@ -251,6 +251,23 @@ func addressGroups(addr netip.Addr) (host, site netip.Prefix) {
 	return netip.PrefixFrom(addr, hostBits).Masked(), netip.PrefixFrom(addr, siteBits).Masked()
 }
 
+// hostGroup returns the host group (IPv4 /32, IPv6 /64) a prefix lies in,
+// or the zero prefix when it is wider than one.
+func hostGroup(p netip.Prefix) netip.Prefix {
+	if !p.IsValid() {
+		return netip.Prefix{}
+	}
+	addr, bits := p.Addr(), p.Bits()
+	if addr.Is4In6() {
+		addr, bits = addr.Unmap(), bits-96
+	}
+	host, _ := addressGroups(addr.WithZone(""))
+	if bits < host.Bits() {
+		return netip.Prefix{}
+	}
+	return host
+}
+
 func (b *connectionBudget) exempt(addr netip.Addr) bool {
 	return b.named && (addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast())
 }
@@ -440,6 +457,13 @@ func (b *connectionBudget) lose(loser, winner *connectionLink) {
 	go b.drain(loser, winner)
 }
 
+// banned reports a node ID under a ban.
+func (b *connectionBudget) banned(id [identity.NodeIDSize]byte) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.now().Before(b.bans[id])
+}
+
 func (b *connectionBudget) lookup(qc *quic.Conn) *connectionLink {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -459,10 +483,12 @@ func (b *connectionBudget) current(peer peerFamily) *Conn {
 
 // PeerConn returns the connection this transport keeps with the peer in one
 // address family, whichever side opened it (§4.6: it carries the requests of
-// both sides), once Dial or Listener.Accept has handed it out. It is never
-// a losing duplicate, except one serving again because the kept connection
-// closed first. Nil when there is none, when it is still in the accept
-// queue, or without a connection budget (plain interop transports).
+// both sides), once Dial or Listener.Accept has handed it out, whatever its
+// remote address. It is never a losing duplicate, except one serving again
+// because the kept connection closed within 5 s of the tie (see drain). Nil
+// when there is none, when it is still in the accept queue, or without a
+// connection budget (plain interop transports): PeerConnecting tells the
+// accept-queue case apart.
 func (t *Transport) PeerConn(id [identity.NodeIDSize]byte, ipv4 bool) *Conn {
 	if t.budget == nil {
 		return nil
@@ -470,10 +496,30 @@ func (t *Transport) PeerConn(id [identity.NodeIDSize]byte, ipv4 bool) *Conn {
 	return t.budget.current(peerFamily{id, ipv4})
 }
 
+// PeerConnecting reports a live connection kept with the peer in one family
+// that Dial or Listener.Accept has not handed out yet (PeerConn is nil for
+// it): its Hello comes shortly, or it closes.
+func (t *Transport) PeerConnecting(id [identity.NodeIDSize]byte, ipv4 bool) bool {
+	if t.budget == nil {
+		return false
+	}
+	b := t.budget
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	link := alive(b.primary[peerFamily{id, ipv4}])
+	return link != nil && link.handle.Load() == nil && !link.retired()
+}
+
 // drain closes a losing duplicate with CLOSED once no exchange is open on
 // it and ≥ 5 s passed since it lost, or 60 s after it lost whatever is open
 // (spec 4e1f73e §4.6; review T2): the openers of long exchanges move them
 // to the kept connection meanwhile (Conn.Superseded).
+//
+// If the kept connection closes during the first 5 s, while the loser still
+// accepts the peer's exchanges, the loser serves again as the peer's
+// connection. Once its accept side stopped, a session serving it has
+// returned for good (review W2), so it is closed instead of restored: a
+// connection nobody accepts on must not become the one new exchanges use.
 func (b *connectionBudget) drain(link, winner *connectionLink) {
 	defer func() {
 		b.mu.Lock()
@@ -482,15 +528,23 @@ func (b *connectionBudget) drain(link, winner *connectionLink) {
 		}
 		b.mu.Unlock()
 	}()
+	closeLoser := func() {
+		link.open.stop()
+		link.accept.stop()
+		link.conn.CloseWithError(CodeClosed, "")
+	}
 	restore := func() {
 		b.mu.Lock()
-		defer b.mu.Unlock()
 		current := b.primary[link.peer]
-		if link.conn.Context().Err() == nil && (current == winner || current == nil) &&
-			!b.now().Before(b.bans[link.peer.id]) {
+		restored := link.conn.Context().Err() == nil && (current == winner || current == nil) &&
+			!b.now().Before(b.bans[link.peer.id])
+		if restored {
 			b.primary[link.peer] = link
 			link.open.start(link.conn.Context())
-			link.accept.start(link.conn.Context())
+		}
+		b.mu.Unlock()
+		if !restored {
+			closeLoser()
 		}
 	}
 	deadline := time.NewTimer(b.drainFor)
@@ -514,19 +568,17 @@ func (b *connectionBudget) drain(link, winner *connectionLink) {
 		case <-link.conn.Context().Done():
 			return
 		case <-winner.conn.Context().Done():
-			restore()
+			// Exchanges already open finish here only if the peer keeps
+			// them; nothing new is accepted, so the connection closes now.
+			closeLoser()
 			return
 		case <-deadline.C:
-			link.conn.CloseWithError(CodeClosed, "")
+			closeLoser()
 			return
 		case <-ticker.C:
 		}
 	}
-	if winner.conn.Context().Err() != nil {
-		restore()
-		return
-	}
-	link.conn.CloseWithError(CodeClosed, "")
+	closeLoser()
 }
 
 // answered waits up to b.wait for any QUIC packet on old after a PING, and
@@ -612,6 +664,10 @@ func (b *connectionBudget) probeDuplicate(drain, current *connectionLink) {
 
 // Deny applies a local transfer decision to live sessions and future admissions.
 // Other identities already connected from the same host are left alone.
+// host names the banned host address (§12.3): a prefix within one host
+// group (IPv4 /32, IPv6 /64), an IPv4-mapped or unmasked one included, is
+// read as that group, the key the admission checks look up (review W6). A
+// wider prefix names no single host and is ignored.
 func (t *Transport) Deny(id [identity.NodeIDSize]byte, until time.Time, host netip.Prefix, hostUntil time.Time) {
 	b := t.budget
 	if b == nil {
@@ -629,6 +685,7 @@ func (t *Transport) Deny(id [identity.NodeIDSize]byte, until time.Time, host net
 			}
 		}
 	}
+	host = hostGroup(host)
 	if host.IsValid() && hostUntil.After(b.now()) && hostUntil.After(b.blocked[host]) {
 		b.blocked[host] = hostUntil
 	}

@@ -144,3 +144,17 @@ func TestOwnEndpointSkipped(t *testing.T) {
 		t.Fatal("own endpoint")
 	}
 }
+
+// Review K11: a rejoin also dials the seeds of earlier first contacts, as
+// one more list, newest first (bootstrap.md §4.1).
+func TestRejoinList(t *testing.T) {
+	n, _ := testNode(t, false)
+	a := kad.Contact{ID: kad.ID{1}, Endpoint: netip.MustParseAddrPort("127.0.0.1:1")}
+	b := kad.Contact{ID: kad.ID{2}, Endpoint: netip.MustParseAddrPort("127.0.0.1:2")}
+	var js joinState
+	js.noteSeeds([2]BootstrapFamily{{Seeds: []kad.Contact{a}}})
+	js.noteSeeds([2]BootstrapFamily{{Seeds: []kad.Contact{b, a}}})
+	if got := n.rejoinList(&js); !slices.Equal(got, []kad.Contact{a, b}) {
+		t.Fatal(got)
+	}
+}

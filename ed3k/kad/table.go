@@ -42,6 +42,7 @@ type Table struct {
 	adopted     bool
 	learned     map[ID]learnedContact
 	dialedIn    map[ID]time.Time // first learned from a connection it opened (§10.2)
+	dropped     []Contact        // dropped for failed attempts, newest first
 	// OnOnline, if set, is called (outside the table's lock) when the
 	// family leaves offline (§10.2 Own network down). Set it before use.
 	OnOnline func()

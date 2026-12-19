@@ -6,6 +6,7 @@ import (
 	"errors"
 	mathrand "math/rand/v2"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -76,7 +77,28 @@ func (t *Table) reportAt(c Contact, ok, verify bool, now time.Time) {
 		e.due = now.Add(5 * time.Minute)
 		return
 	}
+	t.drop(i, now)
+}
+
+// maxDropped is how many contacts dropped for failed attempts a table
+// remembers for a rejoin (bootstrap.md §4.1, 200).
+const maxDropped = 200
+
+// drop removes a contact for failed attempts and remembers it, newest
+// first, as a rejoin candidate (bootstrap.md §4.1, review K11).
+func (t *Table) drop(i int, now time.Time) {
+	c := t.entries[i].contact
 	t.remove(i, now)
+	t.dropped = slices.DeleteFunc(t.dropped, func(old Contact) bool { return old == c })
+	t.dropped = slices.Insert(t.dropped, 0, c)
+	t.dropped = t.dropped[:min(len(t.dropped), maxDropped)]
+}
+
+// Dropped returns the contacts dropped for failed attempts, newest first.
+func (t *Table) Dropped() []Contact {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return slices.Clone(t.dropped)
 }
 
 func (t *Table) dueWork(now time.Time) ([]Contact, []ID) {
@@ -206,7 +228,7 @@ func (t *Table) activity(now time.Time) (online bool) {
 	if t.held {
 		for i := len(t.entries) - 1; i >= 0; i-- {
 			if t.entries[i].pending {
-				t.remove(i, now)
+				t.drop(i, now)
 			}
 		}
 		t.held = false

@@ -32,6 +32,10 @@ func TestMaintenance(t *testing.T) {
 	if len(tab.entries) != 0 {
 		t.Fatal("dead contact retained")
 	}
+	// Review K11: kept as a rejoin candidate (bootstrap.md §4.1).
+	if dropped := tab.Dropped(); len(dropped) != 1 || dropped[0] != c {
+		t.Fatal("dropped contact not remembered", dropped)
+	}
 }
 
 func TestOfflineVoidsFailures(t *testing.T) {

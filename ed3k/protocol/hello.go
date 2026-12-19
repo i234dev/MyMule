@@ -138,6 +138,9 @@ func exchangeHello(ctx context.Context, conn *transport.Conn, template *wire.Hel
 		if cause := context.Cause(ctx); cause != nil && time.Now().Before(deadline) {
 			code = transport.CodeClosed // The caller stopped waiting.
 		}
+		if errors.Is(err, transport.ErrConnectionDraining) {
+			code = transport.CodeClosed // Local duplicate resolution, not the peer's fault (review W1).
+		}
 		_ = conn.Close(code, "")
 	}()
 
@@ -149,11 +152,14 @@ func exchangeHello(ctx context.Context, conn *transport.Conn, template *wire.Hel
 	if acceptable(observed, conn.NamedNetwork()) {
 		local.Observed = observed
 	}
+	// Hello is connection setup: it goes through also on a connection that
+	// already lost a simultaneous dial (§4.6, review W1). Exchanges after it
+	// follow the duplicate rule.
 	var stream *transport.Stream
 	if initiator {
-		stream, err = conn.OpenStream(ctx)
+		stream, err = conn.OpenHelloStream(ctx)
 	} else {
-		stream, err = conn.AcceptStream(ctx)
+		stream, err = conn.AcceptHelloStream(ctx)
 	}
 	if err != nil {
 		return nil, err
@@ -176,6 +182,7 @@ func exchangeHello(ctx context.Context, conn *transport.Conn, template *wire.Hel
 	if err == nil {
 		peer, err = readHello(frame, observed, conn.NamedNetwork())
 	}
+	frame.release()
 	if err != nil {
 		if !initiator && frame.Type != TypeError && (errors.Is(err, ErrMalformed) || errors.Is(err, ErrUnsupported)) {
 			code := wire.Error_MALFORMED

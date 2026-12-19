@@ -14,7 +14,6 @@ import (
 	wire "mymule/ed3k/proto"
 	"mymule/ed3k/protocol"
 	"mymule/ed3k/transfer"
-	"mymule/ed3k/transport"
 )
 
 // Sources asks both routing tables for direct sources. Every resulting
@@ -246,7 +245,7 @@ func (n *Node) keptSession(ctx context.Context, old *protocol.Session) (*protoco
 	if old.Context().Err() == nil {
 		return old, nil
 	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, transport.ErrConnectionDraining) || errors.Is(err, protocol.ErrNotSuperseded) {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, protocol.ErrServeHere) || errors.Is(err, protocol.ErrSessionClosed) || errors.Is(err, protocol.ErrNotSuperseded) {
 		return nil, transfer.ErrIncomplete
 	}
 	return nil, err

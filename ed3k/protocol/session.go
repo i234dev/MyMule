@@ -31,6 +31,10 @@ type Session struct {
 }
 
 // Dial authenticates the expected peer and exchanges Hello before returning.
+// The connection may lose a simultaneous dial (§4.6) before or during its
+// Hello: the Hello still completes, which proves the peer at addr (the
+// §10.2 check of a dialled-in contact needs it), and the session is
+// returned. Its requests then go over the kept connection (see Request).
 func Dial(ctx context.Context, t *transport.Transport, addr *net.UDPAddr, expected [identity.NodeIDSize]byte, hello *wire.Hello) (*Session, error) {
 	local, err := prepareHello(hello)
 	if err != nil {
@@ -80,15 +84,21 @@ func (s *Session) Close() error { return s.conn.Close(transport.CodeClosed, "") 
 // ErrNotSuperseded is returned by Kept for a session that has not lost.
 var ErrNotSuperseded = errors.New("ed3k: session has not lost to a duplicate")
 
-// keptPoll is how often Kept looks for the kept session's Hello.
+// ErrServeHere is returned by Kept when the kept connection closed first and
+// this session's connection serves the peer again (§4.6): go on here.
+var ErrServeHere = errors.New("ed3k: kept connection closed; this session serves again")
+
+// ErrSessionClosed is returned by Kept when this session's connection closed.
+var ErrSessionClosed = errors.New("ed3k: session closed")
+
+// keptPoll is how often Kept and WaitPeerSession look for a session's Hello.
 const keptPoll = 20 * time.Millisecond
 
 // Kept waits until the session on the connection kept in place of this one
 // (§4.6) has exchanged Hello, and returns it. It fails with
-// ErrNotSuperseded while this session has not lost, with
-// transport.ErrConnectionDraining once neither connection is usable for
-// the move (this one closed, or the kept one closed and this one serves
-// again: go on here), or with ctx's cause.
+// ErrNotSuperseded while this session has not lost, with ErrServeHere when
+// the kept one closed and this one serves again, with ErrSessionClosed once
+// this one closed, or with ctx's cause.
 func (s *Session) Kept(ctx context.Context) (*Session, error) {
 	lost := s.conn.Superseded()
 	if lost == nil {
@@ -106,8 +116,10 @@ func (s *Session) Kept(ctx context.Context) (*Session, error) {
 			if session, _ := kept.Attached().(*Session); session != nil && session.Context().Err() == nil {
 				return session, nil
 			}
-		} else if s.conn.Current() || s.conn.Context().Err() != nil {
-			return nil, transport.ErrConnectionDraining
+		} else if s.conn.Context().Err() != nil {
+			return nil, ErrSessionClosed
+		} else if s.conn.Current() {
+			return nil, ErrServeHere
 		}
 		select {
 		case <-ctx.Done():
@@ -122,19 +134,54 @@ func (s *Session) Kept(ctx context.Context) (*Session, error) {
 func (s *Session) Current() bool { return s.conn.Current() }
 
 // PeerSession returns the live session on the connection t keeps with the
-// peer in one address family, whichever side opened it (§4.6, §10.2: a
-// KadRequest goes over an inbound connection too). Nil when there is none or
-// its Hello exchange has not finished.
+// peer in one address family, whichever side opened it and whatever its
+// remote address (§4.6: it carries the requests of both sides; §10.2: a
+// KadRequest goes over an inbound connection too). Nil when there is none,
+// or while the kept connection is still in the accept queue or exchanging
+// Hello: WaitPeerSession waits for those.
+//
+// The session returned is the one new exchanges go on. It is a losing
+// duplicate only when it serves again because the kept connection closed
+// first (Superseded is then closed but Current is true): callers test
+// Current, not Superseded.
 func PeerSession(t *transport.Transport, id [identity.NodeIDSize]byte, ipv4 bool) *Session {
 	conn := t.PeerConn(id, ipv4)
 	if conn == nil {
 		return nil
 	}
 	session, _ := conn.Attached().(*Session)
-	if session == nil || session.Context().Err() != nil {
+	if session == nil || session.Context().Err() != nil || !session.Current() {
 		return nil
 	}
 	return session
+}
+
+// WaitPeerSession is PeerSession, waiting while the kept connection is
+// still in the accept queue or exchanging Hello: at most until ctx ends, or
+// the Hello deadline of the connection (30 s after its handshake). Nil when
+// there is no such connection, or it closed.
+func WaitPeerSession(ctx context.Context, t *transport.Transport, id [identity.NodeIDSize]byte, ipv4 bool) *Session {
+	ticker := time.NewTicker(keptPoll)
+	defer ticker.Stop()
+	for {
+		if session := PeerSession(t, id, ipv4); session != nil {
+			return session
+		}
+		conn := t.PeerConn(id, ipv4)
+		switch {
+		case conn != nil && conn.Context().Err() == nil:
+			if _, ok := conn.Attached().(*Session); ok || time.Since(conn.HandshakeTime()) > helloTimeout {
+				return nil // Hello done but session gone, or Hello never came.
+			}
+		case !t.PeerConnecting(id, ipv4):
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+		}
+	}
 }
 
 // RemoteError is an Error answer from the peer (§5.6).
@@ -182,6 +229,17 @@ func (s *Session) RequestChecked(ctx context.Context, request, answer proto.Mess
 		return ErrUnsupported
 	}
 	stream, err := s.conn.OpenStream(ctx)
+	if errors.Is(err, transport.ErrConnectionDraining) {
+		// This connection lost a simultaneous dial (§4.6): nothing new
+		// opens on it, the request goes over the kept one (review W1).
+		kept, keptErr := s.Kept(ctx)
+		switch {
+		case keptErr == nil:
+			return kept.RequestChecked(ctx, request, answer, allowCompression, check)
+		case errors.Is(keptErr, ErrServeHere):
+			stream, err = s.conn.OpenStream(ctx)
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -192,6 +250,7 @@ func (s *Session) RequestChecked(ctx context.Context, request, answer proto.Mess
 		return err
 	}
 	frame, err := s.readFrame(stream)
+	defer frame.release()
 	if err == nil {
 		switch frame.Type {
 		case TypeError:
@@ -271,6 +330,8 @@ func (s *Session) serveStream(ctx context.Context, stream *transport.Stream, han
 	stop := setStreamDeadline(ctx, stream, readBy)
 	defer stop()
 	frame, err := s.readFrame(stream)
+	// The request keeps its room until its answer is sent (review W3).
+	defer frame.release()
 	if err == nil && (frame.Type == TypeFileRequest || frame.Type == TypeSlotOffer) && files != nil {
 		deadline, _ := ctx.Deadline()
 		if ctx.Err() != nil {

@@ -28,6 +28,7 @@ type Conn struct {
 	named       bool
 	incoming    bool
 	attached    atomic.Value // attachment
+	helloStream atomic.Bool  // stream 0 taken by OpenHelloStream or AcceptHelloStream
 }
 
 type attachment struct{ v any }
@@ -63,8 +64,10 @@ func (c *Conn) NamedNetwork() bool { return c.named }
 // family (§4.6). The node that opened a file stream or another exchange
 // meant to stay open on it opens it anew on the kept connection at once;
 // this one closes with CLOSED once no exchange is open, 5 s after it lost
-// at the earliest and 60 s at the latest. It stays usable if the kept
-// connection closes first. A connection outside the budget never loses.
+// at the earliest and 60 s at the latest. If the kept connection closes
+// within those first 5 s, this one serves again (Current reports it, and
+// the channel stays closed); if it closes later, this one closes too. A
+// connection outside the budget never loses.
 func (c *Conn) Superseded() <-chan struct{} {
 	if c.link == nil {
 		return nil
@@ -76,7 +79,7 @@ func (c *Conn) Superseded() <-chan struct{} {
 // closed), the connection kept for the same peer and address family, for the
 // opener of a file stream or other long exchange to open it anew there. It
 // returns nil while this connection has not lost, when the kept connection
-// closed (this one then serves again), or while the kept one is still
+// closed (this one then serves again, or closes), or while the kept one is still
 // waiting in the accept queue: callers retry shortly. The result never
 // equals c.
 func (c *Conn) Kept() *Conn {
@@ -127,6 +130,32 @@ func (c *Conn) ExpectHello() func() { return c.qc.CloseOnIdleTimeout(CodeProtoco
 
 // Ping sends a transport liveness probe, for example to keep a reserved relay.
 func (c *Conn) Ping() { c.qc.Ping() }
+
+// errHelloStream reports a second call for the Hello stream.
+var errHelloStream = errors.New("ed3k transport: Hello stream already taken")
+
+// OpenHelloStream opens stream 0 for the Hello exchange (§5.5). Hello is
+// connection setup, not a new exchange: it goes out also on a connection
+// that lost a duplicate resolution (§4.6) before its Hello, so a dial that
+// loses the tie still proves the peer (the §10.2 check of a dialled-in
+// contact needs it). Only the first call of OpenHelloStream or
+// AcceptHelloStream on a connection may succeed; later exchanges use
+// OpenStream and AcceptStream.
+func (c *Conn) OpenHelloStream(ctx context.Context) (*Stream, error) {
+	if !c.helloStream.CompareAndSwap(false, true) {
+		return nil, errHelloStream
+	}
+	return c.qc.OpenStreamSync(ctx)
+}
+
+// AcceptHelloStream waits for the peer's stream 0 (see OpenHelloStream),
+// also on a connection that lost a duplicate resolution.
+func (c *Conn) AcceptHelloStream(ctx context.Context) (*Stream, error) {
+	if !c.helloStream.CompareAndSwap(false, true) {
+		return nil, errHelloStream
+	}
+	return c.qc.AcceptStream(ctx)
+}
 
 // OpenStream opens an exchange, waiting while the peer's limit of open
 // exchanges is reached.

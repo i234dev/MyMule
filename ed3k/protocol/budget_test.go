@@ -299,10 +299,15 @@ func TestConcurrentLargeAnswersDoNotDeadlock(t *testing.T) {
 		name  string
 		count int
 		size  int
+		over  bool // the answers exceed the initiator's budget together
 	}{
-		{"8x1MiB", 8, MaxBodySize - 16},
-		{"16x300KiB", 16, 300 << 10},
-		{"64x100KiB", 64, 100 << 10},
+		{"8x1MiB", 8, MaxBodySize - 16, false},
+		{"16x300KiB", 16, 300 << 10, false},
+		{"64x100KiB", 64, 100 << 10, false},
+		// Review W10: 40 MiB of answers against the 16 MiB budget. The
+		// newest readers give up (ErrBodyBudget, a local refusal) so the
+		// older ones finish; nobody waits for room, nothing deadlocks.
+		{"40x1MiB", 40, MaxBodySize - 16, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -341,12 +346,25 @@ func TestConcurrentLargeAnswersDoNotDeadlock(t *testing.T) {
 					errs <- err
 				}()
 			}
+			answered, refused := 0, 0
 			for range c.count {
-				if err := <-errs; err != nil {
+				err := <-errs
+				switch {
+				case err == nil:
+					answered++
+				case c.over && errors.Is(err, ErrBodyBudget):
+					refused++
+				default:
 					t.Fatalf("after %v: %v", time.Since(start), err)
 				}
 			}
-			t.Logf("%d answers in %v", c.count, time.Since(start))
+			if c.over && (answered < connBodyBudget/MaxBodySize/2 || refused == 0 || session.Context().Err() != nil) {
+				t.Fatalf("%d answered, %d refused", answered, refused)
+			}
+			if used := session.bodies.inUse(); used != 0 {
+				t.Fatalf("%d bytes of room still held", used)
+			}
+			t.Logf("%d answers, %d refused locally, in %v", answered, refused, time.Since(start))
 		})
 	}
 }

@@ -23,11 +23,6 @@ type rateKey struct {
 	host netip.Prefix
 }
 
-type ratePeriod struct {
-	start time.Time
-	count uint8
-}
-
 // ReachTester implements the three roles of a direct ReachTest (§9.3).
 // Applications still decide whether the returned observations establish openness.
 type ReachTester struct {
@@ -37,13 +32,14 @@ type ReachTester struct {
 	table   func(bool) *kad.Table
 	connect func(context.Context, kad.Contact) (*protocol.Session, error)
 
-	mu    sync.Mutex
-	rates map[rateKey]ratePeriod
+	mu     sync.Mutex
+	rates  rateWindow[rateKey]
+	global ratePeriod // forwarded requests probed per minute, never evicted
 }
 
 func NewReachTester(tr *transport.Transport, inbox *ProbeInbox, named bool, table func(bool) *kad.Table, connect func(context.Context, kad.Contact) (*protocol.Session, error)) *ReachTester {
 	return &ReachTester{tr: tr, inbox: inbox, named: named, table: table, connect: connect,
-		rates: make(map[rateKey]ratePeriod)}
+		rates: newRateWindow[rateKey](8192)}
 }
 
 const (
@@ -210,31 +206,18 @@ func (r *ReachTester) allow(first rateKey, firstLimit uint8, second rateKey, sec
 	now := time.Now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for key, period := range r.rates {
-		if now.Sub(period.start) >= time.Minute {
-			delete(r.rates, key)
-		}
+	r.rates.expire(now)
+	if now.Sub(r.global.start) >= time.Minute {
+		r.global = ratePeriod{start: now}
 	}
-	if len(r.rates) >= 8192 || r.rates[first].count >= firstLimit ||
-		secondLimit != 0 && r.rates[second].count >= secondLimit {
+	if r.rates.count(first, now) >= firstLimit ||
+		secondLimit != 0 && (r.rates.count(second, now) >= secondLimit || r.global.count >= 128) {
 		return false
 	}
-	global := rateKey{role: 'g'}
-	if secondLimit != 0 && r.rates[global].count >= 128 {
-		return false
-	}
-	r.charge(first, now)
+	r.rates.charge(first, now)
 	if secondLimit != 0 {
-		r.charge(second, now)
-		r.charge(global, now)
+		r.rates.charge(second, now)
+		r.global.count++
 	}
 	return true
-}
-func (r *ReachTester) charge(key rateKey, now time.Time) {
-	p := r.rates[key]
-	if p.start.IsZero() {
-		p.start = now
-	}
-	p.count++
-	r.rates[key] = p
 }

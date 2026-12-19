@@ -15,7 +15,7 @@ import (
 // Review N14: B declines (ok = false) a target at a non-acceptable address;
 // only a wrong length is MALFORMED.
 func TestForwardedTargetNotAcceptable(t *testing.T) {
-	r := &ReachTester{rates: make(map[rateKey]ratePeriod)}
+	r := &ReachTester{rates: newRateWindow[rateKey](8192)}
 	peer := netip.MustParseAddrPort("8.8.8.8:1")
 	id := make([]byte, 16)
 	for _, ep := range [][]byte{

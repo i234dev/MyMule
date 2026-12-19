@@ -53,7 +53,8 @@ type RelayService struct {
 	mu        sync.Mutex
 	held      map[kad.ID][]reservation
 	reserved  map[*protocol.Session]context.CancelFunc
-	rates     map[relayRate]ratePeriod
+	rates     rateWindow[relayRate]
+	punches   ratePeriod // punches T starts per minute, never evicted
 }
 
 // NewRelayService serves relay reservations while serve reports true (a
@@ -61,7 +62,7 @@ type RelayService struct {
 // node's advertised endpoint in a family (§9.2), invalid when it has none.
 func NewRelayService(tr *transport.Transport, observe *Observer, named bool, serve func() bool, advertise func(ipv6 bool) netip.AddrPort) *RelayService {
 	return &RelayService{tr: tr, observe: observe, named: named, serve: serve, advertise: advertise, held: make(map[kad.ID][]reservation),
-		reserved: make(map[*protocol.Session]context.CancelFunc), rates: make(map[relayRate]ratePeriod)}
+		reserved: make(map[*protocol.Session]context.CancelFunc), rates: newRateWindow[relayRate](8192)}
 }
 
 // Available reports a free relay slot while the service is offered.
@@ -396,7 +397,7 @@ func (r *RelayService) admitPunch(p *wire.Punch, targets []probeTarget) error {
 			host = target.ep
 		}
 	}
-	if !r.limit(relayRate{task: 'p'}, punchesPerMin, relayRate{host: r.host(host.Addr()), task: 'h'}, punchesPerHost) {
+	if !r.admitPunchLimits(r.host(host.Addr())) {
 		return &protocol.RemoteError{Code: wire.Error_BUSY, RetryAfter: time.Minute}
 	}
 	return nil
@@ -494,25 +495,33 @@ func (r *RelayService) limit(a relayRate, maxA uint8, b relayRate, maxB uint8) b
 	now := time.Now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for key, p := range r.rates {
-		if now.Sub(p.start) >= time.Minute {
-			delete(r.rates, key)
-		}
-	}
-	if len(r.rates) >= 8192 || r.rates[a].count >= maxA || maxB != 0 && r.rates[b].count >= maxB {
+	r.rates.expire(now)
+	if r.rates.count(a, now) >= maxA || maxB != 0 && r.rates.count(b, now) >= maxB {
 		return false
 	}
-	r.charge(a, now)
+	r.rates.charge(a, now)
 	if maxB != 0 {
-		r.charge(b, now)
+		r.rates.charge(b, now)
 	}
 	return true
 }
-func (r *RelayService) charge(key relayRate, now time.Time) {
-	p := r.rates[key]
-	if p.start.IsZero() {
-		p.start = now
+
+// admitPunchLimits charges one punch T starts (§9.5 Who may ask): 30 per
+// minute in all, kept outside the evicting map, and 3 per minute towards
+// one host address.
+func (r *RelayService) admitPunchLimits(host netip.Prefix) bool {
+	now := time.Now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.rates.expire(now)
+	if now.Sub(r.punches.start) >= time.Minute {
+		r.punches = ratePeriod{start: now}
 	}
-	p.count++
-	r.rates[key] = p
+	key := relayRate{host: host, task: 'h'}
+	if r.punches.count >= punchesPerMin || r.rates.count(key, now) >= punchesPerHost {
+		return false
+	}
+	r.punches.count++
+	r.rates.charge(key, now)
+	return true
 }

@@ -8,6 +8,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"mymule/ed3k/filehash"
 	wire "mymule/ed3k/proto"
 	"mymule/ed3k/protocol"
 	"mymule/ed3k/transport"
@@ -27,6 +28,26 @@ type owner struct {
 	session          *protocol.Session
 	turn             *turn
 	hold             *time.Timer
+	// complete: the downloader's last FileRequest.have shows the whole
+	// file, so its slot ends without a hold (§12.5).
+	complete atomic.Bool
+}
+
+// noteHave notes the have of a FileRequest from the downloader; absent is
+// unchanged. Its missing bits are 0 (§12.1).
+func (o *owner) noteHave(have []byte, size uint64) {
+	if have == nil {
+		return
+	}
+	pieces := uint64(0)
+	if size > 0 {
+		pieces = 1 + (size-1)/filehash.PieceSize
+	}
+	complete := uint64(len(have))*8 >= pieces
+	for p := uint64(0); complete && p < pieces; p++ {
+		complete = have[p/8]&(1<<(p%8)) != 0
+	}
+	o.complete.Store(complete)
 }
 
 // attach serializes admission for one identity without holding the queue lock
@@ -145,10 +166,21 @@ func (u *Uploader) detach(o *owner, hold bool) {
 	if u.owners[o.id.peer] != o {
 		return
 	}
+	if hold && o.complete.Load() {
+		// The downloader's last have shows the complete file: no hold,
+		// and the queue entry goes at once (§12.5, review X37).
+		hold = false
+		u.waiting = slices.DeleteFunc(u.waiting, func(w waitingUpload) bool { return w.id == o.id })
+	}
 	if hold && o.turn != nil && o.session.Context().Err() == nil {
 		o.hold = time.AfterFunc(30*time.Second, func() { u.detach(o, false) })
 		return
 	}
+	u.releaseLocked(o)
+}
+
+// releaseLocked ends o's slot or connected place at once.
+func (u *Uploader) releaseLocked(o *owner) {
 	delete(u.owners, o.id.peer)
 	// A queued entry whose connection ends is kept 30 min (§12.5).
 	keep := time.Now().Add(entryGrace)
@@ -168,10 +200,17 @@ func (u *Uploader) detach(o *owner, hold bool) {
 	u.notify()
 }
 
+// drop handles FileRequest{done}: the queue entry goes, and a slot held
+// for this file after its stream ended is released without waiting out the
+// hold (§12.5, review X37).
 func (u *Uploader) drop(id uploadID) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.waiting = slices.DeleteFunc(u.waiting, func(w waitingUpload) bool { return w.id == id })
+	if o := u.owners[id.peer]; o != nil && o.id == id && o.hold != nil {
+		o.hold.Stop()
+		u.releaseLocked(o)
+	}
 	u.notify()
 }
 

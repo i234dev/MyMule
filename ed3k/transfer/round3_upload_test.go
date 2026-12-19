@@ -80,3 +80,55 @@ func TestOfferedEntryBehindUnreadable(t *testing.T) {
 		t.Fatalf("offered entry answered rank %d (code %v), not the slot", rank, code)
 	}
 }
+
+// waitFor polls cond under u.mu until it holds or the test context ends.
+func waitFor(t *testing.T, ctx context.Context, u *Uploader, what string, cond func() bool) {
+	t.Helper()
+	for {
+		u.mu.Lock()
+		ok := cond()
+		u.mu.Unlock()
+		if ok {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("timed out waiting:", what)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+// X37: FileRequest{done} on a fresh stream releases a slot on hold at once,
+// and a slot whose last have shows the complete file ends without a hold
+// (§12.5).
+func TestDoneAndCompleteHaveEndHold(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	f := threeBlockFile(t)
+	root := f.Root()
+
+	u := NewUploader(1, false)
+	u.Share(f)
+	s, dialed := grantedStream(t, ctx, u, f)
+	s.Close()
+	waitFor(t, ctx, u, "hold", func() bool {
+		for _, o := range u.owners {
+			return o.hold != nil
+		}
+		return false
+	})
+	done, err := dialed.OpenFile(ctx, &wire.FileRequest{Root: root[:], Done: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer done.CancelRead(0)
+	waitFor(t, ctx, u, "slot released by done", func() bool { return len(u.active) == 0 && len(u.owners) == 0 })
+
+	u = NewUploader(1, false)
+	u.Share(f)
+	s, _ = grantedStream(t, ctx, u, f)
+	protocol.WriteFrame(s, &wire.FileRequest{Have: []byte{0x01}}, false)
+	s.Close()
+	waitFor(t, ctx, u, "slot released without hold", func() bool { return len(u.active) == 0 && len(u.owners) == 0 })
+}

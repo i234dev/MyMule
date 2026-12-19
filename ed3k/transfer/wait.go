@@ -115,6 +115,7 @@ func (u *Uploader) wait(ctx context.Context, o *owner, ip netip.Addr, file *Shar
 				if result.frame.Decode(req) != nil || !o.updateRelays(req) {
 					return nil, finishError(stream, wire.Error_MALFORMED)
 				}
+				o.noteHave(req.Have, file.Size())
 				u.mu.Lock()
 				for i, w := range u.waiting {
 					if w.id == id && u.owners[id.peer] == o {

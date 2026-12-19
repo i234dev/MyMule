@@ -239,6 +239,7 @@ func (u *Uploader) Handler(session *protocol.Session) protocol.FileHandler {
 		if err != nil || file == nil {
 			return err
 		}
+		o.noteHave(request.Have, file.Size())
 		hold := false
 		defer func() { u.detach(o, hold) }()
 		defer func() {
@@ -482,6 +483,7 @@ func (u *Uploader) serveFile(ctx context.Context, stream *transport.Stream, file
 			if err := frame.Decode(next); err != nil || !o.updateRelays(next) {
 				return u.refuse(stream, o, wire.Error_MALFORMED)
 			}
+			o.noteHave(next.Have, file.Size())
 			if next.Done {
 				return stream.Close()
 			}

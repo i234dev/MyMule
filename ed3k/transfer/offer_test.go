@@ -2,7 +2,6 @@ package transfer
 
 import (
 	"context"
-	"io"
 	"testing"
 	"time"
 
@@ -14,8 +13,9 @@ import (
 )
 
 // X11: an offer for no place is DENIED; a place no longer wanted gets
-// NOT_FOUND; a place whose job runs without a waiting worker closes the
-// offer unanswered.
+// NOT_FOUND. X22: a place whose job runs without a waiting worker takes the
+// offer with a new worker (a first FileRequest), rather than leaving it
+// unanswered, which the uploader counts as a failed offer (§12.5).
 func TestSlotOfferAnswers(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -46,12 +46,23 @@ func TestSlotOfferAnswers(t *testing.T) {
 	}
 	id := uploadID{dialed.PeerNodeID(), filehash.Digest{2}}
 	d.remember(id, time.Hour)
+	job := &assembly{state: make([]byte, 3), size: 3 * filehash.BlockSize, ctx: ctx}
 	d.mu.Lock()
-	d.jobs = map[filehash.Digest]int{id.root: 1}
+	d.jobs = map[filehash.Digest][]*assembly{id.root: {job}}
 	d.mu.Unlock()
-	if _, err := answer(id.root); err != io.EOF {
-		t.Fatal("offer for a running job answered", err)
+	s, err := incoming.OpenOffer(ctx, &wire.SlotOffer{Root: id.root[:]})
+	if err != nil {
+		t.Fatal(err)
 	}
+	s.SetDeadline(time.Now().Add(5 * time.Second))
+	frame, err := protocol.ReadFrame(s)
+	req := new(wire.FileRequest)
+	if err != nil || frame.Type != protocol.TypeFileRequest || frame.Decode(req) != nil || filehash.Digest(req.Root) != id.root {
+		t.Fatal("offer for a running job without a worker not taken", err, frame.Type)
+	}
+	s.CancelRead(0)
+	s.CancelWrite(0)
+	job.workers.Wait()
 	d.mu.Lock()
 	delete(d.jobs, id.root)
 	d.mu.Unlock()

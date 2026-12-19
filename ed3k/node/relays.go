@@ -287,12 +287,14 @@ func (n *Node) followSuperseded(s *protocol.Session) {
 			return
 		case <-lost:
 		}
-		kept := n.keptSession(s)
-		if kept == nil {
+		ctx, cancel := context.WithTimeout(n.ctx, 10*time.Second)
+		kept, err := n.keptSession(ctx, s)
+		if err != nil || kept == nil || kept == s {
+			cancel()
+			n.wakeRelays()
 			return
 		}
-		ctx, cancel := context.WithTimeout(n.ctx, 5*time.Second)
-		err := n.relays.Move(ctx, kept)
+		err = n.relays.Move(ctx, kept)
 		cancel()
 		if err != nil {
 			n.wakeRelays()
@@ -311,40 +313,4 @@ func (n *Node) followSuperseded(s *protocol.Session) {
 		}
 		n.followSuperseded(kept)
 	}()
-}
-
-// keptSession finds the connection that won over s: same peer and family,
-// open and not superseded itself, opened by either side.
-func (n *Node) keptSession(s *protocol.Session) *protocol.Session {
-	from, err := endpoint.UDP(s.RemoteAddr())
-	if err != nil {
-		return nil
-	}
-	ok := func(c *protocol.Session) bool {
-		if c == s || c.Context().Err() != nil || c.PeerNodeID() != s.PeerNodeID() {
-			return false
-		}
-		if ep, err := endpoint.UDP(c.RemoteAddr()); err != nil || ep.Addr().Is6() != from.Addr().Is6() {
-			return false
-		}
-		select {
-		case <-c.Superseded():
-			return false
-		default:
-			return true
-		}
-	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	for _, c := range n.live {
-		if ok(c) {
-			return c
-		}
-	}
-	for c := range n.inbound {
-		if ok(c) {
-			return c
-		}
-	}
-	return nil
 }

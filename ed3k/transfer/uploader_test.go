@@ -194,7 +194,9 @@ func TestSkippedEntryOfferedFreeSlot(t *testing.T) {
 		t.Fatal("default slots below 2")
 	}
 	u := NewUploader(1, false)
-	u.waiting = []waitingUpload{{id: uploadID{peer: nodeID{1}}, skip: true, endpoint: netip.MustParseAddrPort("192.0.2.1:5"), expires: time.Now().Add(time.Hour)}}
+	f := threeBlockFile(t)
+	u.Share(f)
+	u.waiting = []waitingUpload{{id: uploadID{peer: nodeID{1}, root: f.Root()}, skip: true, endpoint: netip.MustParseAddrPort("192.0.2.1:5"), expires: time.Now().Add(time.Hour)}}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	dialed := make(chan nodeID, 1)

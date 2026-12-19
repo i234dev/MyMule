@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"slices"
 	"sync"
 	"time"
 
@@ -25,6 +26,18 @@ type assembly struct {
 	mu     sync.Mutex
 	state  []byte
 	done   int
+	hashes rangeCache
+	// For a worker started by a SlotOffer (Downloader.Offer): the job's
+	// size and lifetime; Assemble waits for such workers before it returns.
+	size    uint64
+	ctx     context.Context
+	workers sync.WaitGroup
+}
+
+func (a *assembly) isDone(i uint64) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.state[i] == 2
 }
 
 func (a *assembly) claim(i uint64) bool {
@@ -69,20 +82,25 @@ func (d *Downloader) Assemble(ctx context.Context, sessions []*protocol.Session,
 	if size > 1<<44 || dst == nil || len(sessions) == 0 || len(sessions) > 16 {
 		return filehash.ErrRange
 	}
-	a := &assembly{dst: dst, legacy: legacy, state: make([]byte, 1+(size-1)/filehash.BlockSize)}
+	jobCtx, endJob := context.WithCancel(ctx)
+	defer endJob()
+	a := &assembly{dst: dst, legacy: legacy, state: make([]byte, 1+(size-1)/filehash.BlockSize), size: size, ctx: jobCtx}
 	if d != nil {
 		d.mu.Lock()
 		if d.jobs == nil {
-			d.jobs = make(map[filehash.Digest]int)
+			d.jobs = make(map[filehash.Digest][]*assembly)
 		}
-		d.jobs[root]++
+		d.jobs[root] = append(d.jobs[root], a)
 		d.mu.Unlock()
 		defer func() {
 			d.mu.Lock()
-			if d.jobs[root]--; d.jobs[root] <= 0 {
+			if d.jobs[root] = slices.DeleteFunc(d.jobs[root], func(j *assembly) bool { return j == a }); len(d.jobs[root]) == 0 {
 				delete(d.jobs, root)
 			}
 			d.mu.Unlock()
+			// No offer joins the job from here on; end those that did.
+			endJob()
+			a.workers.Wait()
 		}()
 	}
 	var failures []error
@@ -105,7 +123,7 @@ func (d *Downloader) Assemble(ctx context.Context, sessions []*protocol.Session,
 			go func() {
 				child, cancel := context.WithTimeout(round, 5*time.Hour)
 				defer cancel()
-				ch <- result{s, d.download(child, s, root, size, nil, a)}
+				ch <- result{s, d.download(child, s, root, size, nil, a, nil)}
 			}()
 		}
 		for range len(ready) {

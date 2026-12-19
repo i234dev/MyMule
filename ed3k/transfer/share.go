@@ -5,6 +5,7 @@ import (
 	"errors"
 	"hash"
 	"io"
+	"sync"
 	"unicode/utf8"
 
 	"golang.org/x/crypto/md4"
@@ -27,6 +28,48 @@ type SharedFile struct {
 	}
 	name  string
 	alias [16]byte
+	// unreadable holds pieces whose last read failed or hung (§12.2).
+	mu         sync.Mutex
+	unreadable map[uint64]bool
+	held       uint64 // pieces held, counted once (have never changes)
+}
+
+// mark notes the outcome of reading a block of piece.
+func (f *SharedFile) mark(piece uint64, ok bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if ok {
+		delete(f.unreadable, piece)
+		return
+	}
+	if f.unreadable == nil {
+		f.unreadable = make(map[uint64]bool)
+	}
+	f.unreadable[piece] = true
+}
+
+// readable reports whether some held piece may be read: not every one of
+// them failed its last read (§12.5: no SlotOffer for a file with no readable
+// piece).
+func (f *SharedFile) readable() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.unreadable) == 0 {
+		return true
+	}
+	if f.held == 0 {
+		pieces := 1 + (f.Size()-1)/filehash.PieceSize
+		f.held = pieces
+		if len(f.have) > 0 {
+			f.held = 0
+			for i := uint64(0); i < pieces; i++ {
+				if hasPiece(f.have, i*filehash.PieceSize) {
+					f.held++
+				}
+			}
+		}
+	}
+	return f.held > uint64(len(f.unreadable))
 }
 
 // IndexFile indexes a complete local file. The reader must stay open while shared.

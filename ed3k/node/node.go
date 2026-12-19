@@ -108,6 +108,7 @@ func Start(pc net.PacketConn, key *identity.NodeKey, config Config) (*Node, erro
 	n.downloads.Bind(tr)
 	n.downloads.Source = n.sourcePeer
 	n.downloads.Redial = n.redial
+	n.downloads.Moved = n.keptSession
 	socket.routing = n.routing
 	n.routing.SetRouter(n.kadRouter)
 	if config.IndexPath != "" {

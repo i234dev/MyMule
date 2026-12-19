@@ -157,14 +157,7 @@ func (n *Node) answer(session *protocol.Session, r *wire.KadRequest, encoded sig
 			answer.Nodes6 = n.answerContacts(n.v6, target, own)
 		}
 	}
-	switch {
-	case !storedKind(r):
-	case n.config.Index:
-		answer.Responsible = true
-	case adopted && n.isRouter(ipv6):
-		// Only the connection's family counts (§10.3 Responsibility).
-		answer.Responsible = n.Table(ipv6).closerCount(target, own, bucketSize) < bucketSize
-	}
+	answer.Responsible = storedKind(r) && n.responsible(target, ipv6, own, adopted)
 	if !answer.Responsible || r.Kind == wire.Kind_NONE {
 		return answer, nil
 	}
@@ -180,6 +173,19 @@ func (n *Node) answer(session *protocol.Session, r *wire.KadRequest, encoded sig
 		n.records.search(recordTarget{target, r.Kind}, r.Search, answer, now)
 	}
 	return answer, nil
+}
+
+// responsible applies §10.3 Responsibility: an index node for every
+// target; a ROUTER open in the connection's family when it knows fewer than
+// K closer contacts there. Only the connection's family counts.
+func (n *Node) responsible(target ID, ipv6 bool, own ID, adopted bool) bool {
+	switch {
+	case n.config.Index:
+		return true
+	case adopted && n.isRouter(ipv6):
+		return n.Table(ipv6).closerCount(target, own, bucketSize) < bucketSize
+	}
+	return false
 }
 
 // storeRecords answers every record of a Store in field order, then every
@@ -347,6 +353,12 @@ func (n *Node) storeSource(session *protocol.Session, r *wire.KadRequest, now ti
 		target := ID(r.Target)
 		if i != 0 {
 			target = ID(r.Store.Also[16*(i-1) : 16*i])
+			// Each also target is a store of its own: one outside the zone
+			// is FAR (§10.3, review K20).
+			if own, adopted, ok := n.ownPosition(session); !ok || !n.responsible(target, observed.Addr().Is6(), own, adopted) {
+				results[i] = wire.StoreResult_FAR
+				continue
+			}
 		}
 		var name string
 		if i < len(r.Store.FileNames) {

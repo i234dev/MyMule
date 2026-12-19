@@ -39,7 +39,8 @@ type Config struct {
 	// Router advertises ROUTER while open (§2) and serves relays then
 	// (§9.4). Experimental, off by default: a ROUTER must store every
 	// version-1 record kind, extensions' included (§10.3), which kad/
-	// does not yet do.
+	// does not yet do. Start refuses it unless built with the tag
+	// ed3k_router (ErrRouterUnsupported).
 	Router bool
 }
 
@@ -80,6 +81,9 @@ type Node struct {
 func Start(pc net.PacketConn, key *identity.NodeKey, config Config) (*Node, error) {
 	if pc == nil {
 		return nil, errors.New("ed3k node: nil UDP socket")
+	}
+	if config.Router && !routerAllowed {
+		return nil, ErrRouterUnsupported
 	}
 	config.Indexes = append([]kad.Contact(nil), config.Indexes...)
 	socket := &trackedSocket{PacketConn: pc, sent: make(map[netip.Prefix]time.Time)}

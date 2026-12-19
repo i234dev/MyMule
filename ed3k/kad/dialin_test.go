@@ -2,6 +2,7 @@ package kad
 
 import (
 	"context"
+	"crypto/rand"
 	"net"
 	"net/netip"
 	"slices"
@@ -210,5 +211,31 @@ func TestDialledInMarkKept(t *testing.T) {
 	}
 	if e, ok := entryOf(table, in.contact.ID); !ok || !e.dialedIn {
 		t.Fatal("dial-in mark forgotten")
+	}
+}
+
+// Review K20: an also target outside the zone of a ROUTER is answered FAR,
+// not stored (§10.3 Source records for many targets).
+func TestAlsoOutsideZoneFar(t *testing.T) {
+	dialed, node := sessionPair(t, Config{Address4: netip.MustParseAddrPort("127.0.0.1:9")}, &wire.Hello{Caps: 1, Nat: 1}, 1)
+	node.SetRouter(func(bool) bool { return true })
+	own, _ := node.v4.Own()
+	far := own
+	far[0] ^= 0x80
+	for i := 0; node.v4.closerCount(far, own, bucketSize) < bucketSize && i < 1000; i++ {
+		var id ID
+		rand.Read(id[:])
+		ep := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, byte(i >> 8), byte(i)}), 4662)
+		if closer(RoutingID(id, ep.Addr(), true), own, far) {
+			node.v4.insert(tableEntry{contact: Contact{id, ep}})
+		}
+	}
+	answer := new(wire.KadAnswer)
+	store := &wire.Store{Source: &wire.Peer{}, Also: far[:]}
+	if err := dialed.Request(t.Context(), &wire.KadRequest{Target: own[:], Kind: wire.Kind_SOURCE, Store: store}, answer, true); err != nil {
+		t.Fatal(err)
+	}
+	if !answer.Responsible || !slices.Equal(answer.Results, []wire.StoreResult{wire.StoreResult_STORED, wire.StoreResult_FAR}) {
+		t.Fatal(answer.Responsible, answer.Results)
 	}
 }

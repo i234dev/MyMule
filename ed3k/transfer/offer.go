@@ -113,7 +113,7 @@ func (d *Downloader) Offer(ctx context.Context, s *protocol.Session, stream *tra
 	if w == nil && placed && len(jobs) > 0 {
 		job = jobs[0]
 		job.workers.Add(1) // under mu: Assemble waits for it
-		job.join()
+		job.join(id.peer)
 	}
 	if w == nil && !placed || w == nil && len(jobs) == 0 {
 		delete(d.places, id)
@@ -128,7 +128,7 @@ func (d *Downloader) Offer(ctx context.Context, s *protocol.Session, stream *tra
 		stop := context.AfterFunc(ctx, cancel)
 		defer stop()
 		_ = d.download(wctx, s, id.root, job.size, nil, job, &offer{s, stream, make(chan struct{})})
-		job.leave()
+		job.leave(id.peer)
 		select {
 		case job.offerEnded <- struct{}{}:
 		default: // another completion already wakes the coordinator

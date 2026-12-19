@@ -33,10 +33,12 @@ type assembly struct {
 	ctx        context.Context
 	workers    sync.WaitGroup
 	offerEnded chan struct{} // a worker outside the round returned
-	// active counts the job's workers; changed is closed when
+	// active counts workers by uploader. Two sessions of the same peer
+	// share one stream turn, so only one can supply values at a time.
+	// changed is closed when
 	// a block ends or a worker leaves (review X31). out holds sources
 	// whose values went with an unproven size (§12.3).
-	active        int
+	active        map[nodeID]int
 	waitingValues int // workers waiting solely for hashes in the current sweep
 	changed       chan struct{}
 	out           map[nodeID]bool
@@ -60,22 +62,28 @@ func (a *assembly) watch() <-chan struct{} {
 	return a.changed
 }
 
-func (a *assembly) join() {
+func (a *assembly) join(peer nodeID) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.active++
+	if a.active == nil {
+		a.active = make(map[nodeID]int)
+	}
+	a.active[peer]++
 }
 
 func (a *assembly) hasWorkers() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.active > 0
+	return len(a.active) > 0
 }
 
-func (a *assembly) leave() {
+func (a *assembly) leave(peer nodeID) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.active--
+	a.active[peer]--
+	if a.active[peer] == 0 {
+		delete(a.active, peer)
+	}
 	a.notifyLocked()
 }
 
@@ -87,7 +95,7 @@ func (a *assembly) waitForValues(wake <-chan struct{}) bool {
 	if wake != a.changed {
 		return true
 	}
-	if a.waitingValues+1 >= a.active {
+	if a.waitingValues+1 >= len(a.active) {
 		return false
 	}
 	a.waitingValues++
@@ -228,12 +236,12 @@ func (d *Downloader) AssembleFrom(ctx context.Context, sessions []*protocol.Sess
 		running := 0
 		start := func(s *protocol.Session) {
 			running++
-			a.join()
+			a.join(s.PeerNodeID())
 			go func() {
 				child, cancel := context.WithTimeout(round, 5*time.Hour)
 				defer cancel()
 				err := d.download(child, s, root, size, nil, a, nil)
-				a.leave()
+				a.leave(s.PeerNodeID())
 				ch <- result{s, err}
 			}()
 		}

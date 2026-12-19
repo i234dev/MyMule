@@ -57,14 +57,25 @@ func TestMovePreservesPartialWriteError(t *testing.T) {
 }
 
 func TestAllSourcesMissingHashes(t *testing.T) {
+	t.Run("different peers", func(t *testing.T) { checkMissingHashes(t, false) })
+	t.Run("same peer", func(t *testing.T) { checkMissingHashes(t, true) })
+}
+
+func checkMissingHashes(t *testing.T, samePeer bool) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	f := threeBlockFile(t)
-	var sessions []*protocol.Session
-
-	for range 2 {
-		s, i := sessionPair(t, ctx)
-		sessions = append(sessions, s)
+	var sessions, incoming []*protocol.Session
+	if samePeer {
+		sessions, incoming = sameServer(t, ctx, 2)
+	} else {
+		for range 2 {
+			s, i := sessionPair(t, ctx)
+			sessions = append(sessions, s)
+			incoming = append(incoming, i)
+		}
+	}
+	for _, i := range incoming {
 		u := &scriptedUploader{file: f, hash: func(s *transport.Stream, req *wire.HashRequest) bool {
 			protocol.WriteFrame(s, &wire.Error{Code: wire.Error_NOT_FOUND}, false)
 			return true

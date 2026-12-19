@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -47,5 +48,35 @@ func TestSlowBlockKeepsSlot(t *testing.T) {
 		if _, err := io.ReadFull(s, buf); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// X32: RunOffers skips an entry whose file has no readable piece and offers
+// the next one; that downloader's FileRequest then gets the slot, not rank
+// 2. turnOver doesn't count the skipped entry either: one shared predicate.
+func TestOfferedEntryBehindUnreadable(t *testing.T) {
+	u := NewUploader(1, false)
+	f0 := threeBlockFile(t)
+	f1 := sharedOf(t, make([]byte, 3*filehash.BlockSize+5))
+	u.Share(f0)
+	u.Share(f1)
+	f0.mark(0, false) // its only piece failed its last read
+	if f0.readable() {
+		t.Fatal("setup")
+	}
+	later := time.Now().Add(time.Hour)
+	ip := netip.MustParseAddr("192.0.2.1")
+	u.waiting = []waitingUpload{
+		{id: uploadID{nodeID{1}, f0.Root()}, expires: later, address: ip, endpoint: netip.AddrPortFrom(ip, 1)},
+		{id: uploadID{nodeID{2}, f1.Root()}, expires: later, address: netip.MustParseAddr("192.0.2.2"), endpoint: netip.MustParseAddrPort("192.0.2.2:1")},
+	}
+	u.waiting = u.waiting[:1]
+	if u.turnOver(2*time.Hour, 0) {
+		t.Fatal("turnOver counts an entry without a readable piece")
+	}
+	u.waiting = append(u.waiting, waitingUpload{id: uploadID{nodeID{2}, f1.Root()}, expires: later, address: netip.MustParseAddr("192.0.2.2"), endpoint: netip.MustParseAddrPort("192.0.2.2:1")})
+	_, rank, code := u.assign(uploadID{nodeID{2}, f1.Root()}, netip.MustParseAddr("192.0.2.2"), time.Now())
+	if rank != 0 || code != wire.Error_UNKNOWN {
+		t.Fatalf("offered entry answered rank %d (code %v), not the slot", rank, code)
 	}
 }

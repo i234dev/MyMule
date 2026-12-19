@@ -191,7 +191,9 @@ func (u *Uploader) assignLocked(id uploadID, address netip.Addr, now time.Time) 
 		if i == index {
 			break
 		}
-		if w.skip || w.failures >= 2 {
+		// An entry ahead that is offered no slot now leaves it to the
+		// ones behind, as RunOffers does (review X32).
+		if w.skip || !u.servableLocked(w, now) {
 			free++
 		}
 	}
@@ -670,8 +672,22 @@ func (u *Uploader) turnOver(age time.Duration, sent uint64) bool {
 	defer u.mu.Unlock()
 	now := time.Now()
 	return slices.ContainsFunc(u.waiting, func(w waitingUpload) bool {
-		return !w.skip && w.failures < 2 && now.Before(w.expires) && u.files[w.id.root] != nil
+		return !w.skip && u.servableLocked(w, now)
 	})
+}
+
+// servableLocked reports a queue entry that may get a slot now: not
+// expired, offered no more after two failed offers, or waiting for a file
+// gone or without a readable piece (§12.5). RunOffers, assignLocked and
+// turnOver share it, so an entry one of them passes over doesn't hold a slot
+// for another (review X23, X32). Entries skipped after their turn are
+// handled by each caller.
+func (u *Uploader) servableLocked(w waitingUpload, now time.Time) bool {
+	if w.failures >= 2 || !now.Before(w.expires) && u.owners[w.id.peer] == nil {
+		return false
+	}
+	file := u.files[w.id.root]
+	return file != nil && file.readable()
 }
 
 // rotate takes the slot away: the downloader goes to the end of the queue,

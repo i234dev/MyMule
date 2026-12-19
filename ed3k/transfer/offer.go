@@ -180,7 +180,8 @@ func (u *Uploader) RunOffers(ctx context.Context, dial Callback) {
 	for ctx.Err() == nil {
 		u.mu.Lock()
 		changed := u.changed
-		u.pruneLocked(time.Now())
+		now := time.Now()
+		u.pruneLocked(now)
 		free := u.slots - len(u.active)
 		// Entries skipped after their turn get a slot left free by
 		// everyone else (§12.5: contact the next downloader at once).
@@ -189,11 +190,8 @@ func (u *Uploader) RunOffers(ctx context.Context, dial Callback) {
 				if free <= 0 {
 					break
 				}
-				if w.skip != skipped || w.failures >= 2 {
-					continue
-				}
-				if file := u.files[w.id.root]; file == nil || !file.readable() {
-					// No readable piece for now: next entry first (§12.5).
+				// No readable piece for now: next entry first (§12.5).
+				if w.skip != skipped || !u.servableLocked(w, now) {
 					continue
 				}
 				free--

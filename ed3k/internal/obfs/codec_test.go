@@ -514,46 +514,6 @@ func TestFlightWindowDoesNotSlide(t *testing.T) {
 	}
 }
 
-// Spec 68fb333 §9.5 step 4: the binding tells whether a dial got any
-// datagram under its key, PROBE not counted.
-func TestAnsweredCountsDialDatagrams(t *testing.T) {
-	pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pc.Close()
-	peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer peer.Close()
-	s, _ := Wrap(pc, [16]byte{1}, "")
-	remote := [16]byte{2}
-	addr := peer.LocalAddr().(*net.UDPAddr)
-	release := s.Register(addr, remote)
-	id := identity.ObfID(remote)
-	for _, packet := range [][]byte{
-		s.codec.seal(nil, id, fromAcceptor, randomSalt(), probe, nil, make([]byte, 8)),
-		s.codec.seal(nil, id, fromAcceptor, randomSalt(), data, nil, []byte{0x42}),
-	} {
-		if _, err := peer.WriteTo(packet, pc.LocalAddr()); err != nil {
-			t.Fatal(err)
-		}
-	}
-	pc.SetReadDeadline(time.Now().Add(2 * time.Second))
-	var dst [1200]byte
-	if n, _, err := s.ReadFrom(dst[:]); err != nil || n != 1 {
-		t.Fatal(n, err)
-	}
-	if got := s.Answered(addr, remote); got != 1 {
-		t.Fatalf("answered %d", got)
-	}
-	release()
-	if got := s.Answered(addr, remote); got != 0 {
-		t.Fatalf("answered %d after release", got)
-	}
-}
-
 // Review T8: with a legacy handler an ed3k datagram derives each candidate
 // key once.
 func TestLegacyRoutingDerivesKeysOnce(t *testing.T) {

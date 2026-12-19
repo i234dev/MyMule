@@ -55,7 +55,6 @@ type Socket struct {
 	incoming      assembly
 	mu            sync.Mutex
 	outbound      map[netip.AddrPort]map[[identity.ObfIDSize]byte]int
-	answered      map[dialKey]uint64 // non-PROBE datagrams per registered dial
 	credit        map[netip.AddrPort]*list.Element
 	credits       list.List
 	activeCredit  list.List
@@ -96,7 +95,6 @@ func Wrap(pc net.PacketConn, node [identity.NodeIDSize]byte, name string) (*Sock
 	return &Socket{
 		PacketConn: pc, codec: c, local: identity.ObfID(node),
 		outbound: make(map[netip.AddrPort]map[[identity.ObfIDSize]byte]int),
-		answered: make(map[dialKey]uint64),
 		credit:   make(map[netip.AddrPort]*list.Element),
 		ids:      make(map[datagramID]*list.Element),
 		probes:   make(chan Probe, 32),
@@ -132,27 +130,10 @@ func (s *Socket) Register(addr *net.UDPAddr, peer [identity.NodeIDSize]byte) fun
 			return
 		}
 		delete(ids, id)
-		delete(s.answered, dialKey{key, id})
 		if len(ids) == 0 {
 			delete(s.outbound, key)
 		}
 	}
-}
-
-type dialKey struct {
-	addr netip.AddrPort
-	id   [identity.ObfIDSize]byte
-}
-
-// Answered counts the datagrams other than PROBE that arrived from addr
-// under the key of a registered dial to peer (§4.5 step 1), since the
-// registration began. §9.5 step 4 reads a nonzero count as "a valid QUIC
-// packet arrived from T on that dial" where QUIC does not tell.
-func (s *Socket) Answered(addr *net.UDPAddr, peer [identity.NodeIDSize]byte) uint64 {
-	key, _ := udpAddr(addr)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.answered[dialKey{key, identity.ObfID(peer)}]
 }
 
 // ReadFrom drops unrecognized traffic and incomplete handshake fragments.
@@ -236,13 +217,6 @@ func (s *Socket) receive(source netip.AddrPort, packet []byte, now time.Time) (b
 	for _, id := range keys {
 		k, body, magicOK, ok := s.codec.unmask(packet, id, fromAcceptor)
 		if ok {
-			if k != probe {
-				s.mu.Lock()
-				if s.outbound[source][id] != 0 {
-					s.answered[dialKey{source, id}]++
-				}
-				s.mu.Unlock()
-			}
 			b, n := s.complete(source, id, fromAcceptor, k, body, len(packet), now)
 			return b, n, fromAcceptor, true
 		}

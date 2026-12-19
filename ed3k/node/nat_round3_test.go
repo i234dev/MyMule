@@ -429,7 +429,8 @@ func TestDialSourcesDoesNotWaitForSlowSource(t *testing.T) {
 	client.traversal.timing.gather = 200 * time.Millisecond
 	client.traversal.timing.direct = time.Minute
 	start := time.Now()
-	sessions := client.dialSources(ctx, []*sourcePeer{
+	dialCtx, stopDials := context.WithCancel(ctx)
+	sessions, late := client.dialSources(dialCtx, []*sourcePeer{
 		{id: fast.ID, eps: []netip.AddrPort{fast.Endpoint}},
 		{id: kad.ID{0x5}, eps: []netip.AddrPort{slowEp}},
 	})
@@ -438,6 +439,20 @@ func TestDialSourcesDoesNotWaitForSlowSource(t *testing.T) {
 	}
 	if len(sessions) != 1 || sessions[0].PeerNodeID() != fast.ID {
 		t.Fatalf("%d sessions", len(sessions))
+	}
+	// The silent source is still being dialled: late stays open until its
+	// dial ends, here by cancelling it, and then closes without a session.
+	if late == nil {
+		t.Fatal("no late channel while a dial still runs")
+	}
+	stopDials()
+	select {
+	case s, ok := <-late:
+		if ok {
+			t.Fatal("late session from a silent source", s)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("late not closed after the dials were cancelled")
 	}
 }
 

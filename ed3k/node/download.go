@@ -164,26 +164,26 @@ func (n *Node) Resume(ctx context.Context, sources []kad.Contact, root filehash.
 	}
 	peers := sourcePeers(n.id, sources, routes)
 	n.rememberRoutes(peers)
-	sessions := n.dialSources(ctx, peers)
+	sessions, late := n.dialSources(ctx, peers)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if len(sessions) == 0 && size > 0 {
+	if len(sessions) == 0 && late == nil && size > 0 {
 		return transfer.ErrIncomplete
 	}
-	return n.downloads.Assemble(ctx, sessions, root, size, dst, legacy)
+	return n.downloads.AssembleFrom(ctx, sessions, late, root, size, dst, legacy)
 }
 
 // dialSources connects to the sources at once, each by the dial race and
-// punch tries of §8.3 and §9.5, and keeps the first 16 that answer. It
-// returns once every dial ended, 16 answered, or the gather time after the
-// first answer: a connection idles out 30 s after its last packet and gets
+// punch tries of §8.3 and §9.5, up to 16 of them. It returns the sessions
+// that answered once every dial ended, 16 answered, or the gather time after
+// the first answer: a connection idles out 30 s after its last packet and gets
 // no PING before a file stream opens on it (§4.1), so the sessions that
 // answered first must not wait for a slow punch (review N30). Dials still
-// running then are cancelled.
-func (n *Node) dialSources(ctx context.Context, peers []*sourcePeer) []*protocol.Session {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+// running go on: their sessions come on late, which is closed once they all
+// ended or 16 answered in all, and nil when nothing is left to wait for. The
+// dials and late end with ctx.
+func (n *Node) dialSources(ctx context.Context, peers []*sourcePeer) ([]*protocol.Session, <-chan *protocol.Session) {
 	results := make(chan *protocol.Session, len(peers))
 	for _, p := range peers {
 		go func() {
@@ -196,7 +196,9 @@ func (n *Node) dialSources(ctx context.Context, peers []*sourcePeer) []*protocol
 	}
 	var sessions []*protocol.Session
 	var gather <-chan time.Time
-	for pending := len(peers); pending > 0 && len(sessions) < activeSources; {
+	pending := len(peers)
+collect:
+	for pending > 0 && len(sessions) < activeSources {
 		select {
 		case s := <-results:
 			pending--
@@ -210,12 +212,37 @@ func (n *Node) dialSources(ctx context.Context, peers []*sourcePeer) []*protocol
 				gather = timer.C
 			}
 		case <-gather:
-			return sessions
+			break collect
 		case <-ctx.Done():
-			return sessions
+			return sessions, nil
 		}
 	}
-	return sessions
+	if pending == 0 || len(sessions) >= activeSources {
+		return sessions, nil
+	}
+	late := make(chan *protocol.Session)
+	seen := slices.Clone(sessions)
+	go func() {
+		defer close(late)
+		for pending > 0 && len(seen) < activeSources {
+			select {
+			case s := <-results:
+				pending--
+				if s == nil || slices.Contains(seen, s) {
+					continue
+				}
+				seen = append(seen, s)
+				select {
+				case late <- s:
+				case <-ctx.Done():
+					return
+				}
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return sessions, late
 }
 
 const activeSources = 16 // sessions of one Assemble

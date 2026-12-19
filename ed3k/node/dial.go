@@ -192,17 +192,22 @@ func (n *Node) dialer() *dialer {
 }
 
 // dialOwned is Connect for the dial race. A session Connect reuses (live,
-// or a dial already pending for that address, e.g. of a lookup or a PROBE
-// source) is not owned: the race never closes it (review N21).
+// the peer's kept connection whichever side opened it, or a dial already
+// pending for that address, e.g. of a lookup or a PROBE source) is not
+// owned: the race never closes it (review N21, N31). A session the peer
+// opened is never owned.
 func (n *Node) dialOwned(ctx context.Context, c kad.Contact) (*protocol.Session, bool, error) {
 	n.mu.Lock()
-	shared := n.pending[c] != nil
-	if s := n.live[c]; s != nil && s.Context().Err() == nil {
+	shared := n.pending[c] != nil || usableSession(n.live[c]) || n.inboundFrom(c) != nil
+	n.mu.Unlock()
+	if protocol.PeerSession(n.tr, c.ID, c.Endpoint.Addr().Is4()) != nil {
 		shared = true
 	}
-	n.mu.Unlock()
 	s, err := n.Connect(ctx, c)
-	return s, !shared, err
+	if err != nil {
+		return nil, false, err
+	}
+	return s, !shared && s.Initiated(), nil
 }
 
 // dropLoser closes a race loser the race opened itself (§8.3). It leaves
@@ -240,11 +245,20 @@ func (n *Node) reachPeer(ctx context.Context, id kad.ID, eps []netip.AddrPort, r
 	return n.dialer().connect(ctx, id, eps, relays)
 }
 
+// liveSession returns a usable session with id: one this node opened, else
+// the peer's kept connection in either family, whichever side opened it
+// (§4.6: it carries the requests of both sides; review N31).
 func (n *Node) liveSession(id kad.ID) *protocol.Session {
 	n.mu.Lock()
-	defer n.mu.Unlock()
 	for c, s := range n.live {
-		if c.ID == id && s.Context().Err() == nil {
+		if c.ID == id && usableSession(s) {
+			n.mu.Unlock()
+			return s
+		}
+	}
+	n.mu.Unlock()
+	for _, ipv4 := range []bool{false, true} {
+		if s := protocol.PeerSession(n.tr, id, ipv4); usableSession(s) {
 			return s
 		}
 	}

@@ -10,6 +10,7 @@ import (
 	"mymule/ed3k/internal/endpoint"
 	"mymule/ed3k/kad"
 	wire "mymule/ed3k/proto"
+	"mymule/ed3k/protocol"
 )
 
 // contactOf is the contact of a test node at its socket's address.
@@ -124,5 +125,52 @@ func TestReachTestEndToEnd(t *testing.T) {
 	}
 	if src != bAddr.Endpoint {
 		t.Fatalf("PROBE from %v, want B at %v", src, bAddr.Endpoint)
+	}
+}
+
+// inboundSession waits for the session id opened to n.
+func inboundSession(ctx context.Context, n *Node, id kad.ID) *protocol.Session {
+	for ctx.Err() == nil {
+		n.mu.Lock()
+		for s := range n.inbound {
+			if s.Context().Err() == nil && kad.ID(s.PeerNodeID()) == id {
+				n.mu.Unlock()
+				return s
+			}
+		}
+		n.mu.Unlock()
+		time.Sleep(5 * time.Millisecond)
+	}
+	return nil
+}
+
+// Review N31: the dial race never owns the connection the peer opened, so
+// losing the race cannot close it; reachPeer finds that session before
+// dialling anew.
+func TestDialRaceSharesInbound(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	a, aAddr := testNode(t, true)
+	b, bAddr := testNode(t, false)
+	if _, err := b.Connect(ctx, aAddr); err != nil {
+		t.Fatal(err)
+	}
+	in := inboundSession(ctx, a, bAddr.ID)
+	if in == nil {
+		t.Fatal("no inbound session at A")
+	}
+	s, owned, err := a.dialOwned(ctx, bAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if owned {
+		t.Fatalf("dial race owns a session it did not open (same as inbound: %v)", s == in)
+	}
+	if got := a.liveSession(bAddr.ID); got != in {
+		t.Fatalf("liveSession missed the peer's connection: %p, want %p", got, in)
+	}
+	got, err := a.reachPeer(ctx, bAddr.ID, nil, nil)
+	if err != nil || got != in {
+		t.Fatalf("reachPeer dialled anew: %v", err)
 	}
 }

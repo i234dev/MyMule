@@ -488,6 +488,32 @@ func TestFragmentAttemptsCountFlights(t *testing.T) {
 	}
 }
 
+// Review T13: resends a LAN probe timeout apart (a few ms) are separate
+// attempts: a flight's window runs from its first datagram and never slides.
+func TestFlightWindowDoesNotSlide(t *testing.T) {
+	pc := &recordedSocket{}
+	s, _ := Wrap(pc, [identity.NodeIDSize]byte{}, "")
+	now := time.Now()
+	s.clock = func() time.Time { return now }
+	w := sender{socket: s}
+	addr := net.UDPAddrFromAddrPort(netip.MustParseAddrPort("192.0.2.1:4662"))
+	handshakePacket := append([]byte{0xe3}, make([]byte, 599)...)
+	for resend := range 3 {
+		pc.out = nil
+		if err := w.write(handshakePacket, addr, true); err != nil {
+			t.Fatal(err)
+		}
+		k, _, _ := s.codec.open(pc.out[0], w.id, w.direction)
+		if got := k == fragment; got != (resend < 2) {
+			t.Fatalf("resend %d fragmented=%v", resend, got)
+		}
+		now = now.Add(flightWindow + time.Millisecond)
+	}
+	if w.attempts[2] != 3 {
+		t.Fatalf("flights counted %d", w.attempts[2])
+	}
+}
+
 // Review T8: with a legacy handler an ed3k datagram derives each candidate
 // key once.
 func TestLegacyRoutingDerivesKeysOnce(t *testing.T) {

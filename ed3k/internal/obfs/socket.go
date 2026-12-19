@@ -21,11 +21,14 @@ const (
 	maxCredit          = 64 << 10 // Bound unused credit on established paths.
 	maxFragmentIDs     = 65536
 
-	// flightGap separates two flights of one long-header packet type (§4.4):
-	// QUIC writes the datagrams of a flight back to back, and resends one
-	// only after a probe timeout, which is 300 ms or more while the
-	// handshake has no answer (no RTT sample yet).
-	flightGap = 20 * time.Millisecond
+	// flightWindow bounds one flight of a long-header packet type (§4.4:
+	// where QUIC doesn't tell flights apart, datagrams of one type sent
+	// within a short time MAY count as one). QUIC writes a flight's
+	// datagrams back to back. The window runs from the flight's first
+	// datagram, never sliding, and is short because a probe timeout after an
+	// RTT sample on a LAN can be a few milliseconds (review T13): a resend
+	// after it counts as a new attempt.
+	flightWindow = 5 * time.Millisecond
 )
 
 // Socket adapts a UDP PacketConn to the QUIC stack. Its underlying socket
@@ -421,10 +424,10 @@ type sender struct {
 
 	mu sync.Mutex
 	// attempts counts flights per long-header packet type (§4.4); the first
-	// two are fragmented. lastSent and split describe the current flight.
-	attempts [4]uint8
-	lastSent [4]time.Time
-	split    [4]bool
+	// two are fragmented. flightStart and split describe the current flight.
+	attempts    [4]uint8
+	flightStart [4]time.Time
+	split       [4]bool
 }
 
 func (w *sender) write(p []byte, addr net.Addr, validated bool) error {
@@ -436,9 +439,10 @@ func (w *sender) write(p []byte, addr net.Addr, validated bool) error {
 	defer w.mu.Unlock()
 	now := w.socket.now()
 	// A datagram counts under the type of its first long-header packet;
-	// datagrams of that type written back to back are one flight (§4.4).
+	// datagrams of that type written within flightWindow of the flight's
+	// first one are one flight (§4.4).
 	long, packetType := p[0]&0x80 != 0, (p[0]>>4)&3
-	newFlight := long && now.Sub(w.lastSent[packetType]) > flightGap
+	newFlight := long && (w.flightStart[packetType].IsZero() || now.Sub(w.flightStart[packetType]) > flightWindow)
 	split := long && (newFlight && w.attempts[packetType] < 2 || !newFlight && w.split[packetType])
 	onWire, lease := w.shape(p, destination, now, split)
 	size := 0
@@ -467,8 +471,8 @@ func (w *sender) write(p []byte, addr net.Addr, validated bool) error {
 			if newFlight {
 				w.attempts[packetType] = min(w.attempts[packetType]+1, 255)
 				w.split[packetType] = split
+				w.flightStart[packetType] = now
 			}
-			w.lastSent[packetType] = now
 		}
 		if i == 0 && n == 0 && lease != nil {
 			w.socket.releaseFragmentID(lease)

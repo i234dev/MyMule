@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"net"
+	"net/netip"
 	"os"
 	"testing"
 	"time"
@@ -345,5 +346,33 @@ func TestConnectReusesInbound(t *testing.T) {
 	target := kad.ID{9}
 	if err := s.Request(ctx, &wire.KadRequest{Target: target[:]}, &wire.KadAnswer{}, true); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Review K33: Connect reuses the connection the peer keeps with this node in
+// that family whatever its remote address, the one the peer opened
+// included (§4.6): no second connection is opened.
+func TestConnectReusesPeerConnectionAnyAddress(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	a, aContact := testNode(t, false)
+	b, bContact := testNode(t, false)
+	if _, err := a.Connect(ctx, bContact); err != nil {
+		t.Fatal(err)
+	}
+	other := aContact
+	other.Endpoint = netip.AddrPortFrom(aContact.Endpoint.Addr(), aContact.Endpoint.Port()+1)
+	for protocol.PeerSession(b.tr, aContact.ID, true) == nil {
+		if ctx.Err() != nil {
+			t.Fatal("peer's connection never accepted")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	s, err := b.Connect(ctx, other)
+	if err != nil || s.Initiated() {
+		t.Fatal("peer's connection not reused", err)
+	}
+	if s.PeerNodeID() != aContact.ID {
+		t.Fatal("wrong peer")
 	}
 }

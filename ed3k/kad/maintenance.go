@@ -205,7 +205,7 @@ func (n *Node) Maintain(ctx context.Context, v6 bool, connect Connect) {
 		}
 		// The check is reconnected outbound, beside an inbound connection
 		// of the contact if one lives (§10.2 Maintenance, review K19).
-		_, _, _, _ = n.ask(transport.WithCheckDial(ctx), &wire.KadRequest{Target: n.config.ID[:], Want: want}, c, connect, true)
+		_, _, _, _, _ = n.ask(transport.WithCheckDial(ctx), &wire.KadRequest{Target: n.config.ID[:], Want: want}, c, connect, true)
 	}
 }
 
@@ -220,14 +220,16 @@ func busyClose(err error) bool {
 // because the peer is already connected in that family (the contact is
 // alive, the inbound connection just cannot be used from here), or because
 // of its own back-off after a BUSY close (review K28), which says nothing
-// of the contact now.
+// of the contact now; nor an answer this node gave up for its own frame
+// memory (protocol.ErrBodyBudget, review W5).
 //
 // dialled tells an answer on a connection this node opened, which verifies
 // the contact, from one on the contact's inbound connection, which only
 // resets its failed attempts (§10.2).
 func (t *Table) outcome(ctx context.Context, c Contact, answer *wire.KadAnswer, err error, dialled bool) {
 	var remote *protocol.RemoteError
-	if ctx.Err() == nil && !errors.As(err, &remote) && !errors.Is(err, transport.ErrPeerConnected) && !errors.Is(err, transport.ErrPeerBusy) {
+	if ctx.Err() == nil && !errors.As(err, &remote) && !errors.Is(err, transport.ErrPeerConnected) && !errors.Is(err, transport.ErrPeerBusy) &&
+		!errors.Is(err, protocol.ErrBodyBudget) {
 		t.reportAt(c, answer != nil, dialled, time.Now())
 	}
 }

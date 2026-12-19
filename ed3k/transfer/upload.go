@@ -397,8 +397,13 @@ func (u *Uploader) serveFile(ctx context.Context, stream *transport.Stream, file
 			default:
 				r := pending[0]
 				pending = pending[1:]
-				if len(pending) == 0 {
-					idle.Reset(u.slotIdle)
+				// The range is outstanding until its Block is sent (§12.2):
+				// the 30 s without one start once it is handed over, not
+				// before a slow read or write (review X30).
+				served := func() {
+					if len(pending) == 0 {
+						idle.Reset(u.slotIdle)
+					}
 				}
 				if u.turnOver(time.Since(o.turn.start), o.turn.bytes.Load()) {
 					return u.rotate(stream, id, address)
@@ -407,6 +412,7 @@ func (u *Uploader) serveFile(ctx context.Context, stream *transport.Stream, file
 					if err := sendHave(); err != nil {
 						return err
 					}
+					served()
 					continue
 				}
 				block, ok := readVerified(file, r, reads)
@@ -422,6 +428,7 @@ func (u *Uploader) serveFile(ctx context.Context, stream *transport.Stream, file
 					if err := sendHave(); err != nil {
 						return err
 					}
+					served()
 					continue
 				}
 				_ = stream.SetWriteDeadline(time.Now().Add(time.Minute))
@@ -433,6 +440,7 @@ func (u *Uploader) serveFile(ctx context.Context, stream *transport.Stream, file
 				}
 				o.turn.bytes.Add(uint64(len(block)))
 				remember(recent, r.offset)
+				served()
 				continue
 			}
 		} else {

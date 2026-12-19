@@ -48,34 +48,43 @@ func (t *Table) zone(now time.Time) (own, radius ID, adopted, ok bool) {
 	return t.self, distances[zoneContactCount-1], true, true
 }
 
-// farTarget reports whether target lies above 16 × the zone radius from
-// every own routing ID, and its smallest distance to one. A family with an
-// own routing ID but an unknown zone makes nothing far.
-func (n *Node) farTarget(target ID, now time.Time) (ID, bool) {
-	var nearest ID
-	families := 0
+// farFunc computes the zone of each family once and returns, for one scan,
+// whether a target lies above 16 × the zone radius from every own routing
+// ID, and its smallest distance to one (review K26: no zone per target). A
+// family with an own routing ID but an unknown zone makes nothing far.
+func (n *Node) farFunc(now time.Time) func(ID) (ID, bool) {
+	type zone struct {
+		own   ID
+		limit *big.Int
+	}
+	var zones []zone
 	for _, table := range []*Table{n.v4, n.v6} {
 		own, radius, adopted, ok := table.zone(now)
 		if !adopted {
 			continue
 		}
 		if !ok {
-			return ID{}, false
+			return func(ID) (ID, bool) { return ID{}, false }
 		}
-		families++
-		var d ID
-		for i := range d {
-			d[i] = own[i] ^ target[i]
-		}
-		limit := new(big.Int).Mul(new(big.Int).SetBytes(radius[:]), big.NewInt(evictFarFactor))
-		if new(big.Int).SetBytes(d[:]).Cmp(limit) <= 0 {
-			return ID{}, false
-		}
-		if families == 1 || bytes.Compare(d[:], nearest[:]) < 0 {
-			nearest = d
-		}
+		zones = append(zones, zone{own, new(big.Int).Mul(new(big.Int).SetBytes(radius[:]), big.NewInt(evictFarFactor))})
 	}
-	return nearest, families > 0
+	distance := new(big.Int)
+	return func(target ID) (ID, bool) {
+		var nearest ID
+		for i, z := range zones {
+			var d ID
+			for j := range d {
+				d[j] = z.own[j] ^ target[j]
+			}
+			if distance.SetBytes(d[:]).Cmp(z.limit) <= 0 {
+				return ID{}, false
+			}
+			if i == 0 || bytes.Compare(d[:], nearest[:]) < 0 {
+				nearest = d
+			}
+		}
+		return nearest, len(zones) > 0
+	}
 }
 
 // evictFar drops up to 256 records of far targets, furthest first, and
@@ -86,26 +95,20 @@ func (s *recordStore) evictFar(now time.Time) int {
 	if s.far == nil || now.Before(s.evictPause) {
 		return 0
 	}
+	far := s.far(now)
 	type victim struct {
 		target   recordTarget
 		key      recordKey
 		distance ID
 	}
 	var victims []victim
-	distances := make(map[ID]*ID)
 	for target, set := range s.sets {
-		d, seen := distances[target.target]
-		if !seen {
-			if distance, far := s.far(target.target, now); far {
-				d = &distance
-			}
-			distances[target.target] = d
-		}
-		if d == nil {
+		d, ok := far(target.target)
+		if !ok {
 			continue
 		}
 		for key := range set {
-			victims = append(victims, victim{target, key, *d})
+			victims = append(victims, victim{target, key, d})
 		}
 	}
 	slices.SortFunc(victims, func(a, b victim) int { return bytes.Compare(b.distance[:], a.distance[:]) })
@@ -114,21 +117,10 @@ func (s *recordStore) evictFar(now time.Time) int {
 		s.evictPause = now.Add(evictScanPause)
 	}
 	for _, v := range victims {
-		set := s.sets[v.target]
-		record := set[v.key]
-		delete(set, v.key)
-		if len(set) == 0 {
-			delete(s.sets, v.target)
-		}
-		s.count--
-		s.adjust(record, -1)
-		if ledger := s.ledgers[v.target]; ledger != nil && record.file != nil {
-			for _, k := range []quotaKey{{pub: record.pub, root: record.root}, {site: record.site, root: record.root}} {
-				if _, held := ledger[k]; held {
-					delete(ledger, k)
-					s.ledgerCount--
-				}
-			}
+		record := s.remove(v.target, v.key)
+		if record.file != nil {
+			s.dropHold(v.target, quotaKey{pub: record.pub, root: record.root})
+			s.dropHold(v.target, quotaKey{site: record.site, root: record.root})
 		}
 	}
 	return len(victims)

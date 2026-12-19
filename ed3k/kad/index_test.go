@@ -167,3 +167,40 @@ func TestIndexErrorAnswers(t *testing.T) {
 		t.Fatal("responsible = false counted as a failed try", got, served.Load())
 	}
 }
+
+// Review K29: after a normal connection end the 30 s redial gap does not
+// make the client move to another index node for good (§11 one at a time);
+// requests wait for the gap, the index node stays in use. A failed try
+// still moves on.
+func TestIndexKeptThroughRedialGap(t *testing.T) {
+	n := NewNode(Config{})
+	a := Contact{ID{1}, netip.MustParseAddrPort("8.8.8.8:4662")}
+	b := Contact{ID{2}, netip.MustParseAddrPort("9.9.9.9:4662")}
+	list := []Contact{a, b}
+	now := time.Now()
+	if c, ok := n.PickIndex(list, now); !ok || c != a {
+		t.Fatal("first pick", c, ok)
+	}
+	x := &n.indexes
+	x.mu.Lock()
+	d := x.dial(a.ID)
+	d.next, d.gap = now.Add(indexRedialMin), true // a connection open 60 s ended
+	x.mu.Unlock()
+	if c, ok := n.PickIndex(list, now); !ok || c != a {
+		t.Fatal("moved during the redial gap", c, ok)
+	}
+	_, _, err := n.QueryIndexPage(t.Context(), &wire.KadRequest{Target: make([]byte, 16)}, a, func(context.Context, Contact) (*protocol.Session, func(), error) {
+		t.Fatal("dialled inside the redial gap")
+		return nil, nil, nil
+	})
+	var busy *IndexBusyError
+	if !errors.As(err, &busy) || !busy.Until.Equal(now.Add(indexRedialMin)) {
+		t.Fatal("redial gap answer", err)
+	}
+	x.mu.Lock()
+	x.failed(a.ID, now)
+	x.mu.Unlock()
+	if c, ok := n.PickIndex(list, now); !ok || c != b {
+		t.Fatal("stayed on an unreachable index node", c, ok)
+	}
+}

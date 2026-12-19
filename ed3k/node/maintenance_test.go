@@ -55,7 +55,7 @@ func TestCacheIsNotRoutingAuthority(t *testing.T) {
 func TestRejectUnsafeSeed(t *testing.T) {
 	n, _ := testNode(t, false)
 	for _, url := range []string{"http://127.0.0.1/", "https://user@127.0.0.1", "https://127.0.0.1/", "https://[::1]/"} {
-		if _, err := n.fetch(t.Context(), SeedSource{url, make(ed25519.PublicKey, 32)}); err == nil {
+		if _, err := n.fetchVia(t.Context(), SeedSource{url, make(ed25519.PublicKey, 32)}, nil); err == nil {
 			t.Fatal(url)
 		}
 	}

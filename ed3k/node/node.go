@@ -283,11 +283,11 @@ func (n *Node) Close() error {
 }
 
 // Connect dials an explicitly supplied address and requires its expected
-// node ID. A live connection with the peer at that endpoint is used instead,
-// the one it opened to us included: that one carries requests of both sides
-// (§4.6, §10.2; review K19). A check dial (transport.WithCheckDial) uses
-// only a connection this node opened, and otherwise dials beside the
-// peer's inbound one.
+// node ID. The connection kept with the peer in that family is used
+// instead, whichever side opened it and whatever its remote address: it
+// carries the requests of both sides (§4.6, §10.2; review K19, K33). A
+// check dial (transport.WithCheckDial) uses only a connection this node
+// opened to that endpoint, and otherwise dials beside the peer's one.
 func (n *Node) Connect(ctx context.Context, contact kad.Contact) (*protocol.Session, error) {
 	if !endpoint.Allowed(contact.Endpoint, n.config.NetworkName != "") {
 		return nil, endpoint.ErrEndpoint
@@ -297,11 +297,16 @@ func (n *Node) Connect(ctx context.Context, contact kad.Contact) (*protocol.Sess
 		n.mu.Unlock()
 		return old, nil
 	}
+	n.mu.Unlock()
 	if !transport.IsCheckDial(ctx) {
-		if in := n.inboundFrom(contact); in != nil {
-			n.mu.Unlock()
-			return in, nil
+		if kept := n.familySession(ctx, contact); kept != nil {
+			return kept, nil
 		}
+	}
+	n.mu.Lock()
+	if old := n.live[contact]; usableSession(old) {
+		n.mu.Unlock()
+		return old, nil
 	}
 	if dial := n.pending[contact]; dial != nil {
 		n.mu.Unlock()
@@ -356,37 +361,30 @@ func (n *Node) Connect(ctx context.Context, contact kad.Contact) (*protocol.Sess
 	return dial.session, dial.err
 }
 
-// superseder is the §4.6 duplicate signal of a session: closed once its
-// connection lost to the kept one. protocol.Session may implement it.
-type superseder interface{ Superseded() <-chan struct{} }
-
-// usableSession reports a live session whose connection is not superseded
-// or draining: new requests go over the kept connection (§4.6, review
-// K19/T11), else they would fail with ErrConnectionDraining.
+// usableSession reports a live session on the connection kept with its
+// peer: new requests go there (§4.6, review K19/T11). A loser restored
+// within the grace period is current again although Superseded closed.
 func usableSession(s *protocol.Session) bool {
-	if s == nil || s.Context().Err() != nil {
-		return false
-	}
-	if sp, ok := any(s).(superseder); ok {
-		select {
-		case <-sp.Superseded():
-			return false
-		default:
-		}
-	}
-	return true
+	return s != nil && s.Context().Err() == nil && s.Current()
 }
 
-// inboundFrom returns a live connection the contact opened from its
-// endpoint, if any. Called with n.mu held.
-func (n *Node) inboundFrom(contact kad.Contact) *protocol.Session {
-	for s := range n.inbound {
-		if !usableSession(s) || s.PeerNodeID() != contact.ID {
-			continue
-		}
-		if ep, err := endpoint.UDP(s.RemoteAddr()); err == nil && ep == contact.Endpoint {
-			return s
-		}
+// peerSessionWait bounds the wait for a peer's connection that is still in
+// the accept queue or exchanging Hello.
+const peerSessionWait = 2 * time.Second
+
+// peerSession finds the session of the connection the transport keeps with
+// a peer in one family, whichever side opened it.
+var peerSession = func(ctx context.Context, t *transport.Transport, id kad.ID, ipv4 bool) *protocol.Session {
+	return protocol.PeerSession(t, id, ipv4)
+}
+
+// familySession returns the usable session of the connection kept with the
+// contact's node in the contact's family, whatever its remote address.
+func (n *Node) familySession(ctx context.Context, contact kad.Contact) *protocol.Session {
+	wait, cancel := context.WithTimeout(ctx, peerSessionWait)
+	defer cancel()
+	if s := peerSession(wait, n.tr, contact.ID, contact.Endpoint.Addr().Is4()); usableSession(s) {
+		return s
 	}
 	return nil
 }

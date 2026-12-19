@@ -38,6 +38,7 @@ type savedQuota struct {
 	Site   netip.Prefix
 	Root   [32]byte
 	Until  time.Time
+	Host   netip.Addr // address of the Store that charged it; zero in old files
 }
 type savedIndex struct {
 	Records []savedRecord
@@ -70,9 +71,9 @@ func (n *Node) SaveIndex(file checkpoint.File, now time.Time) error {
 		}
 	}
 	for t, ledger := range s.ledgers {
-		for k, until := range ledger {
-			if now.Before(until) {
-				state.Quota = append(state.Quota, savedQuota{t.target, t.kind, k.pub, k.site, k.root, until})
+		for k, h := range ledger {
+			if now.Before(h.until) {
+				state.Quota = append(state.Quota, savedQuota{t.target, t.kind, k.pub, k.site, k.root, h.until, h.g.host.Addr()})
 			}
 		}
 	}
@@ -92,15 +93,12 @@ func (n *Node) LoadIndex(file checkpoint.File, now time.Time) error {
 	} else if err != nil {
 		return err
 	}
-	if len(state.Records) > maxStoredRecords || len(state.Spill) > maxStoredRecords || len(state.Quota) > maxLedgerEntries {
+	capacity := n.records.capacity
+	if len(state.Records) > capacity || len(state.Spill) > capacity || len(state.Quota) > 2*capacity {
 		return checkpoint.ErrInvalid
 	}
 	tmp := NewNode(n.config)
-	for _, q := range state.Quota {
-		if now.Before(q.Until) && !q.Until.After(now.Add(keywordLifetime/2)) {
-			tmp.records.charge(recordTarget{q.Target, q.Kind}, quotaKey{q.Pub, q.Site, q.Root}, q.Until.Add(-keywordLifetime/2))
-		}
-	}
+	tmp.records.secret, tmp.records.rotate = n.records.secret, n.records.rotate
 	for _, r := range state.Records {
 		if !r.Expires.After(now) || !r.Host.IsValid() {
 			continue
@@ -131,13 +129,32 @@ func (n *Node) LoadIndex(file checkpoint.File, now time.Time) error {
 			tmp.records.putSigned(target, r.Publisher, r.Host, clean, body, r.Level, r.Forwarded, now)
 		}
 	}
+	// The holds keep the ends they had, not one charged anew from now; a
+	// hold whose record is gone lapses as it would have.
+	t := &tmp.records
+	t.pruneLedgers(now)
+	for _, q := range state.Quota {
+		if !now.Before(q.Until) || q.Until.After(now.Add(keywordLifetime+time.Hour)) {
+			continue
+		}
+		target, k := recordTarget{q.Target, q.Kind}, quotaKey{q.Pub, q.Site, q.Root}
+		if _, found := t.ledgers[target][k]; found {
+			t.setUntil(target, k, later(q.Until, t.heldUntil(target, k, now)))
+		} else if t.ledgerCount < 2*capacity {
+			var g addressGroups
+			if q.Host.IsValid() {
+				g = groups(q.Host)
+			}
+			t.charge(target, k, q.Until, g)
+		}
+	}
 	n.records.spill = make(map[recordTarget]time.Time)
 	for _, x := range state.Spill {
 		if now.Before(x.Until) {
 			n.records.spill[recordTarget{x.Target, x.Kind}] = x.Until
 		}
 	}
-	n.records.sets, n.records.count, n.records.usage = tmp.records.sets, tmp.records.count, tmp.records.usage
-	n.records.ledgers, n.records.ledgerCount = tmp.records.ledgers, tmp.records.ledgerCount
+	n.records.sets, n.records.count, n.records.usage, n.records.roots = t.sets, t.count, t.usage, t.roots
+	n.records.ledgers, n.records.files, n.records.lapse, n.records.ledgerCount = t.ledgers, t.files, t.lapse, t.ledgerCount
 	return nil
 }

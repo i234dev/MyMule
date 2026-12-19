@@ -65,7 +65,7 @@ func TestIndexRestart(t *testing.T) {
 }
 
 func TestAddressQuotaAcrossTargets(t *testing.T) {
-	n := NewNode(Config{Index: true})
+	n := NewNode(Config{Index: true, MaxRecords: 2048 * hostShare})
 	now := time.Now()
 	ip := netip.MustParseAddr("8.8.8.8")
 	p := &wire.Peer{Id: make([]byte, 16), Ep4: []byte{8, 8, 8, 8, 1, 1}}
@@ -134,5 +134,43 @@ func TestIndexRestartSkipsStaleRecord(t *testing.T) {
 	n = NewNode(Config{Index: true})
 	if err = n.LoadIndex(file, now.Add(-time.Hour)); err != nil || n.records.count != 1 {
 		t.Fatal(err, n.records.count)
+	}
+}
+
+// Review nit (persist.go): a reload keeps each quota hold's end instead of
+// charging it anew from the time of the reload.
+func TestIndexRestartKeepsHoldEnds(t *testing.T) {
+	key, err := identity.GenerateNodeKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := checkpoint.File{Key: key, Network: "test", Purpose: "index", Path: filepath.Join(t.TempDir(), "index")}
+	now := time.Now().Truncate(time.Second)
+	n := NewNode(Config{Index: true})
+	ip := netip.MustParseAddr("8.8.8.8")
+	target := recordTarget{KeywordTarget("example", 0), wire.Kind_KEYWORD}
+	body := &wire.Record{Expires: uint64(now.Add(24 * time.Hour).Unix()), File: &wire.FileInfo{Name: "example.txt", Root: make([]byte, 32), Size: 10}}
+	msg, err := SignRecord(key, wire.Kind_KEYWORD, target.target, 0, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := n.records.putSigned(target, [32]byte(key.Public()), ip, msg, body, 0, false, now); r != wire.StoreResult_STORED {
+		t.Fatal(r)
+	}
+	if err = n.SaveIndex(file, now); err != nil {
+		t.Fatal(err)
+	}
+	n = NewNode(Config{Index: true})
+	if err = n.LoadIndex(file, now.Add(time.Hour)); err != nil || n.records.count != 1 || n.records.ledgerCount != 2 {
+		t.Fatal(err, n.records.count, n.records.ledgerCount)
+	}
+	want := now.Add(keywordLifetime / 2)
+	for k, h := range n.records.ledgers[target] {
+		if !h.until.Equal(want) || h.g.host != groups(ip).host {
+			t.Fatalf("hold %v ends %v (want %v), host %v", k, h.until, want, h.g.host)
+		}
+	}
+	if n.records.usage[groups(ip).host] != 2 {
+		t.Fatal("holds not counted for their host", n.records.usage)
 	}
 }

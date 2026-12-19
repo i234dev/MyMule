@@ -29,7 +29,14 @@ var ErrNoIndex = errors.New("ed3k: no index node reachable")
 var ErrSourceHeld = errors.New("ed3k: unreachable source, SOURCE records held")
 
 func (n *Node) index(ctx context.Context, c kad.Contact, r *wire.KadRequest) (*wire.KadAnswer, error) {
-	return n.routing.QueryIndex(ctx, r, c, func(ctx context.Context, c kad.Contact) (*protocol.Session, func(), error) {
+	a, _, err := n.indexPage(ctx, c, r)
+	return a, err
+}
+
+// indexPage is index that also returns how many records the index node
+// sent, before any was dropped here (kad.QueryIndexPage).
+func (n *Node) indexPage(ctx context.Context, c kad.Contact, r *wire.KadRequest) (*wire.KadAnswer, int, error) {
+	return n.routing.QueryIndexPage(ctx, r, c, func(ctx context.Context, c kad.Contact) (*protocol.Session, func(), error) {
 		s, err := n.Connect(ctx, c)
 		return s, nil, err
 	})
@@ -56,6 +63,13 @@ func unreachableIndex(err error) bool {
 // once: one that answered, BUSY included, stays in use (review K17). It
 // returns the index node that answered.
 func (n *Node) indexRequest(ctx context.Context, r *wire.KadRequest) (*wire.KadAnswer, kad.Contact, error) {
+	a, c, _, err := n.indexRequestPage(ctx, r)
+	return a, c, err
+}
+
+// indexRequestPage is indexRequest that also returns the record count of
+// indexPage.
+func (n *Node) indexRequestPage(ctx context.Context, r *wire.KadRequest) (*wire.KadAnswer, kad.Contact, int, error) {
 	var failures []error
 	asked := make(map[kad.ID]bool)
 	for {
@@ -64,23 +78,17 @@ func (n *Node) indexRequest(ctx context.Context, r *wire.KadRequest) (*wire.KadA
 			break
 		}
 		asked[c.ID] = true
-		answer, err := n.index(ctx, c, r)
+		answer, raw, err := n.indexPage(ctx, c, r)
 		if !unreachableIndex(err) || ctx.Err() != nil {
-			return answer, c, err
+			return answer, c, raw, err
 		}
 		failures = append(failures, err)
 	}
-	return nil, kad.Contact{}, errors.Join(append(failures, ErrNoIndex)...)
+	return nil, kad.Contact{}, 0, errors.Join(append(failures, ErrNoIndex)...)
 }
 
-// closedReporter is the NAT query §10.4 needs: a family is proven closed when
-// it is not open and either symmetric or a ReachTest there asked a prober and
-// no PROBE came. nat.Observer may implement it; until it does, only the
-// symmetric class counts as proven closed.
-type closedReporter interface {
-	ProvenClosed(ipv6 bool, now time.Time) bool
-}
-
+// provenClosed applies §10.4: a family is proven closed when it is not open
+// and either symmetric or a ReachTest there asked a prober and no PROBE came.
 func (n *Node) provenClosed(ipv6 bool, state nat.State, now time.Time) bool {
 	switch {
 	case state.Class == nat.Open:
@@ -88,10 +96,7 @@ func (n *Node) provenClosed(ipv6 bool, state nat.State, now time.Time) bool {
 	case state.Class == nat.Symmetric:
 		return true
 	}
-	if r, ok := any(&n.observed).(closedReporter); ok {
-		return r.ProvenClosed(ipv6, now)
-	}
-	return false
+	return n.observed.ProvenClosed(ipv6, now)
 }
 
 // sourceFamily reports whether the node takes part in a family (NAT

@@ -24,6 +24,10 @@ type Config struct {
 	Named              bool
 	Address4, Address6 netip.AddrPort
 	Index              bool
+	// MaxRecords is how many records the store holds; 0 sizes it from
+	// memory (docs/store-eviction.md §2). Each publisher host address, site
+	// and block may hold 1/16, 1/8 and 1/4 of it.
+	MaxRecords int
 }
 
 // Node serves core Kad requests and keeps separate verified routing tables.
@@ -34,6 +38,8 @@ type Node struct {
 	router  atomic.Pointer[func(ipv6 bool) bool]
 	indexes indexClient
 	dialIn  dialInChecks
+	rate    storeRate
+	refresh chan struct{} // bounds the refresh lookups running at once
 }
 
 // SetRouter supplies whether this node is a ROUTER that is open in a family
@@ -58,9 +64,10 @@ func NewNode(config Config) *Node {
 	if !node.v6.SetAddress(config.Address6) {
 		node.config.Address6 = netip.AddrPort{}
 	}
-	node.records.sets = make(map[recordTarget]map[recordKey]storedRecord)
+	node.records.init(storeCapacity(config.MaxRecords))
+	node.refresh = make(chan struct{}, refreshLookups)
 	if !config.Index {
-		node.records.far = node.farTarget
+		node.records.far = node.farFunc
 	}
 	rand.Read(node.records.secret[:])
 	return node
@@ -228,15 +235,29 @@ func (n *Node) storeRecords(session *protocol.Session, r *wire.KadRequest, encod
 		pub = s.Signer
 	}
 	peer, _ := endpoint.UDP(session.RemoteAddr())
+	forwarded := len(s.Signer) != 0
+	// Cheap checks come before the Ed25519 verification (review K27): the
+	// sender's rate per kind, its store-wide share, the record's encoding
+	// and content, and a copy of the record held.
 	signed := func(record *wire.Signed, original []byte) wire.StoreResult {
 		if original == nil || r.Kind == wire.Kind_KEYWORD && r.Level > 15 || CheckSignedWire(original) != nil {
 			return wire.StoreResult_REJECTED
+		}
+		if !n.rate.allow(peer.Addr(), r.Kind, now) {
+			return wire.StoreResult_BUSY // over its request rate (§10.3)
+		}
+		if !n.records.admits(peer.Addr()) {
+			return wire.StoreResult_REJECTED
+		}
+		if key, ok := heldKey(pub, r.Kind, target, uint8(r.Level), record); ok &&
+			n.records.identical(recordTarget{target, r.Kind}, key, record, forwarded, now) {
+			return wire.StoreResult_OLDER // byte-identical to the one held (§11 Load)
 		}
 		body, clean, err := VerifyRecord(pub, r.Kind, target, uint8(r.Level), record, now, true)
 		if err != nil {
 			return wire.StoreResult_REJECTED
 		}
-		return n.records.putSigned(recordTarget{target, r.Kind}, [32]byte(pub), peer.Addr(), clean, body, uint8(r.Level), len(s.Signer) != 0, now)
+		return n.records.putSigned(recordTarget{target, r.Kind}, [32]byte(pub), peer.Addr(), clean, body, uint8(r.Level), forwarded, now)
 	}
 	for i, record := range s.Files {
 		answer(func() wire.StoreResult {

@@ -23,6 +23,10 @@ type indexDial struct {
 	busy    time.Time         // Error{BUSY}: in use, but no request before
 	wait    time.Duration     // back-off charged by the next failed try
 	session *protocol.Session // the connection being watched
+	// gap: next is only the redial wait after a normal end (or a
+	// retry_after of an answering index node), no failed try: the index
+	// node stays the one in use through it (review K29).
+	gap bool
 }
 
 // indexClient keeps the client side of §11: one index node in use at a time
@@ -58,6 +62,7 @@ func (x *indexClient) failed(id ID, now time.Time) {
 	d := x.dial(id)
 	d.next = later(d.next, now.Add(d.wait))
 	d.wait = min(2*d.wait, indexRedialMax)
+	d.gap = false
 	if x.using && x.current == id {
 		x.using = false
 	}
@@ -78,7 +83,7 @@ func (x *indexClient) watch(id ID, session *protocol.Session, now time.Time) {
 		return
 	}
 	d.session = session
-	d.next = time.Time{}
+	d.next, d.gap = time.Time{}, false
 	done := session.Context().Done()
 	go func() {
 		<-done
@@ -92,6 +97,7 @@ func (x *indexClient) watch(id ID, session *protocol.Session, now time.Time) {
 		if end.Sub(now) >= indexStableTime {
 			d.wait = indexRedialMin
 			d.next = later(d.next, end.Add(indexRedialMin))
+			d.gap = true
 			return
 		}
 		x.failed(id, end)
@@ -105,15 +111,17 @@ func (x *indexClient) retryAfter(id ID, until time.Time) {
 }
 
 // PickIndex returns the index node in use: the current one while it is
-// usable, else the first usable one of list, which then becomes current
-// (§11 **One index node at a time**). False when every one is backing off.
+// usable or only waiting out the redial gap after a normal end, else the
+// first usable one of list, which then becomes current (§11 **One index
+// node at a time**: a client moves on only when the one in use is
+// unreachable; review K29). False when every one is backing off.
 func (n *Node) PickIndex(list []Contact, now time.Time) (Contact, bool) {
 	x := &n.indexes
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	if x.using {
 		for _, c := range list {
-			if c.ID == x.current && x.usable(c.ID, now) {
+			if c.ID == x.current && (x.usable(c.ID, now) || x.dial(c.ID).gap) {
 				return c, true
 			}
 		}

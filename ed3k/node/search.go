@@ -196,11 +196,12 @@ func (n *Node) Search(ctx context.Context, text string) ([]*wire.FileInfo, error
 			spill := false
 			for page := 0; page < 4; page++ {
 				var a *wire.KadAnswer
+				var raw int
 				var err error
 				if level == 0 && page == 0 {
-					a, c, err = n.indexRequest(ctx, r)
+					a, c, raw, err = n.indexRequestPage(ctx, r)
 				} else {
-					a, err = n.index(ctx, c, r)
+					a, raw, err = n.indexPage(ctx, c, r)
 				}
 				if err != nil {
 					failures = append(failures, err)
@@ -209,10 +210,12 @@ func (n *Node) Search(ctx context.Context, text string) ([]*wire.FileInfo, error
 				answered = true
 				add(a)
 				spill = a.Spill
-				if !a.More || len(a.Files) == 0 || len(results) >= 100 {
+				if !a.More || raw == 0 || len(results) >= 100 {
 					break
 				}
-				q.Offset += uint32(len(a.Files))
+				// offset counts the records as the index node sent them,
+				// those dropped here included (§10.3, review K30).
+				q.Offset += uint32(raw)
 			}
 			if !spill {
 				break

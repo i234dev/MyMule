@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -275,5 +276,31 @@ func TestSourceSearchIndexLimit(t *testing.T) {
 	}
 	if counts[0].Load() != 1 || asked != 1+maxExtraIndexes {
 		t.Fatal("index nodes asked:", asked)
+	}
+}
+
+// Review K30: a search pages on with offset counting the records the index
+// node sent, those dropped here (bad signature, not matching) included.
+func TestSearchOffsetCountsRecordsSent(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var offsets []uint32
+	var mu sync.Mutex
+	index, _ := fakeIndexNode(t, func(r *wire.KadRequest) (proto.Message, error) {
+		mu.Lock()
+		offsets = append(offsets, r.Search.GetOffset())
+		mu.Unlock()
+		if r.Search.GetOffset() == 0 && r.Level == 0 {
+			return &wire.KadAnswer{Responsible: true, More: true, Files: []*wire.Signed{{Body: []byte{1}}, {Body: []byte{2}}}}, nil
+		}
+		return &wire.KadAnswer{Responsible: true}, nil
+	})
+	client, _ := testNode(t, false)
+	client.config.Indexes = []kad.Contact{index}
+	client.Search(ctx, "example")
+	mu.Lock()
+	defer mu.Unlock()
+	if len(offsets) != 2 || offsets[1] != 2 {
+		t.Fatal("offsets asked", offsets)
 	}
 }

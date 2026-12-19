@@ -33,7 +33,7 @@ func TestEvictFarWhenFull(t *testing.T) {
 		if r := n.records.putSource(recordTarget{far, wire.Kind_SOURCE}, source, "", ip, now); r != wire.StoreResult_STORED {
 			t.Fatal(r)
 		}
-		n.records.count = maxStoredRecords
+		n.records.count = n.records.capacity
 		other := &wire.Peer{Id: append(make([]byte, 15), 1), Ep4: source.Ep4}
 		r := n.records.putSource(recordTarget{own, wire.Kind_SOURCE}, other, "", ip, now)
 		_, kept := n.records.sets[recordTarget{far, wire.Kind_SOURCE}]

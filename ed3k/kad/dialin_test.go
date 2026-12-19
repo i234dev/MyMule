@@ -241,3 +241,45 @@ func TestAlsoOutsideZoneFar(t *testing.T) {
 		t.Fatal(answer.Responsible, answer.Results)
 	}
 }
+
+// Review K33: the peer's connection carries this node's request whatever
+// its remote address (§4.6). An answer over it is used and resets the
+// contact's failed attempts; not having been dialled to the contact's
+// endpoint, it does not verify the contact.
+func TestRequestOverPeerConnectionFromOtherAddress(t *testing.T) {
+	router := &wire.Hello{Caps: 1, Nat: 1}
+	self := newPeerSide(t, router)
+	peer := newPeerSide(t, router)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	opened, err := protocol.Dial(ctx, peer.tr, net.UDPAddrFromAddrPort(self.contact.Endpoint), self.contact.ID, router)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go opened.ServeOne(ctx, func(context.Context, protocol.Frame) (proto.Message, error) {
+		return &wire.KadAnswer{}, nil
+	})
+	inbound, err := self.listener.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := NewNode(Config{ID: self.key.NodeID(), Named: true})
+	table := n.Table(false)
+	// The contact as an answer named it: same node, another port.
+	c := Contact{peer.contact.ID, netip.AddrPortFrom(peer.contact.Endpoint.Addr(), peer.contact.Endpoint.Port()+1)}
+	now := time.Now()
+	if !table.insert(tableEntry{contact: c, due: now.Add(time.Minute)}) {
+		t.Fatal("insert")
+	}
+	table.report(c, false, now)
+	answer, _, _, _, _ := n.ask(ctx, &wire.KadRequest{Target: make([]byte, 16), Want: 1}, c, func(context.Context, Contact) (*protocol.Session, func(), error) {
+		return inbound, nil, nil
+	}, false)
+	if answer == nil {
+		t.Fatal("answer over the peer's connection not used")
+	}
+	e, _ := entryOf(table, c.ID)
+	if !e.failed.IsZero() || e.due.After(now.Add(5*time.Minute)) {
+		t.Fatal("failed attempts not reset, or contact verified", e)
+	}
+}

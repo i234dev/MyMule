@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"net"
+	"net/netip"
 	"os"
 	"testing"
 	"time"
@@ -345,5 +346,59 @@ func TestConnectReusesInbound(t *testing.T) {
 	target := kad.ID{9}
 	if err := s.Request(ctx, &wire.KadRequest{Target: target[:]}, &wire.KadAnswer{}, true); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Review K33: Connect reuses the connection the peer keeps with this node in
+// that family whatever its remote address, the one the peer opened
+// included (§4.6): no second connection is opened.
+func TestConnectReusesPeerConnectionAnyAddress(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	a, aContact := testNode(t, false)
+	b, bContact := testNode(t, false)
+	if _, err := a.Connect(ctx, bContact); err != nil {
+		t.Fatal(err)
+	}
+	other := aContact
+	other.Endpoint = netip.AddrPortFrom(aContact.Endpoint.Addr(), aContact.Endpoint.Port()+1)
+	for protocol.PeerSession(b.tr, aContact.ID, true) == nil {
+		if ctx.Err() != nil {
+			t.Fatal("peer's connection never accepted")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	s, err := b.Connect(ctx, other)
+	if err != nil || s.Initiated() {
+		t.Fatal("peer's connection not reused", err)
+	}
+	if s.PeerNodeID() != aContact.ID {
+		t.Fatal("wrong peer")
+	}
+}
+
+// Review K32: seeds are dialled in parallel, so silent ones ahead in the
+// list no longer eat the budget 5 s at a time before a live one is tried.
+func TestBootstrapDialsSeedsInParallel(t *testing.T) {
+	client, _ := testNode(t, false)
+	_, live := testNode(t, false)
+	var list []kad.Contact
+	for i := range 7 {
+		silent, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 1, byte(i+1))}) // one host each
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { silent.Close() })
+		ep, _ := endpoint.UDP(silent.LocalAddr())
+		list = append(list, kad.Contact{ID: kad.ID{byte(i + 1)}, Endpoint: ep})
+	}
+	list = append(list, live)
+	start := time.Now()
+	result, _ := client.Bootstrap(t.Context(), list)
+	if len(result[0].Seeds) != 1 || result[0].Seeds[0] != live {
+		t.Fatal("live seed not found", result[0].Seeds)
+	}
+	if took := time.Since(start); took > 3*seedDialWait {
+		t.Fatal("seed dials ran one after another:", took)
 	}
 }

@@ -131,10 +131,6 @@ func pickSaved(families [2][]kad.Contact) []kad.Contact {
 	return contacts
 }
 
-func (n *Node) fetch(ctx context.Context, s SeedSource) ([]kad.Contact, error) {
-	return n.fetchVia(ctx, s, nil)
-}
-
 // defaultPort completes a proxy host as the transport dials it.
 func defaultPort(u *url.URL) string {
 	if u.Port() != "" {

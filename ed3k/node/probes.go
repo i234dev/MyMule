@@ -25,6 +25,7 @@ type trackedSocket struct {
 	sent      map[netip.Prefix]time.Time
 	unasked   map[netip.Prefix]time.Time // first datagram from a host we had not sent to in 60 min
 	saturated time.Time
+	pruned    time.Time // last pruning of a full sent map
 	routing   *kad.Node
 	named     bool                  // named network: a private IPv6 address is its own host (§9.2)
 	answers   map[dialKey]time.Time // last QUIC packet per dialled address and peer
@@ -47,22 +48,34 @@ func (s *trackedSocket) WriteTo(data []byte, addr net.Addr) (int, error) {
 	if ep, err := endpoint.UDP(addr); err == nil {
 		key := s.host(ep.Addr())
 		s.mu.Lock()
-		now := time.Now()
-		if _, exists := s.sent[key]; exists || len(s.sent) < 32768 {
-			s.sent[key] = now
-		} else if !now.Before(s.saturated) {
-			for h, t := range s.sent {
-				if now.Sub(t) > time.Hour {
-					delete(s.sent, h)
-				}
-			}
-			s.saturated = now.Add(time.Hour)
-		} else {
-			s.saturated = now.Add(time.Hour)
-		}
+		s.record(key, time.Now())
 		s.mu.Unlock()
 	}
 	return s.PacketConn.WriteTo(data, addr)
+}
+
+// maxSent bounds the hosts the socket remembers sending to.
+const maxSent = 32768
+
+// record notes a datagram sent to host. When the map is full, entries
+// older than 60 min are pruned, at most once a minute; only a send that
+// still finds no room makes the evidence unreliable, for 60 min from then
+// (review N35: pruning went on while saturated, so it could last forever).
+// Called with s.mu held.
+func (s *trackedSocket) record(host netip.Prefix, now time.Time) {
+	if _, exists := s.sent[host]; !exists && len(s.sent) >= maxSent && now.Sub(s.pruned) >= time.Minute {
+		s.pruned = now
+		for h, t := range s.sent {
+			if now.Sub(t) > time.Hour {
+				delete(s.sent, h)
+			}
+		}
+	}
+	if _, exists := s.sent[host]; exists || len(s.sent) < maxSent {
+		s.sent[host] = now
+		return
+	}
+	s.saturated = now.Add(time.Hour)
 }
 
 func (s *trackedSocket) fresh(ip netip.Addr, now time.Time) bool {
@@ -88,7 +101,7 @@ func (n *Node) probe(ctx context.Context, v6 bool, p *probeSchedule) {
 	}
 	now := time.Now()
 	state := n.Observed(v6)
-	if own := n.ownAddress(); state.Endpoint != p.address || own != p.own {
+	if own := n.ownAddressIn(v6); state.Endpoint != p.address || own != p.own {
 		*p = probeSchedule{address: state.Endpoint, own: own, tried: p.tried, changed: p.address.IsValid() || p.own != 0}
 	}
 	if now.Before(p.due) {
@@ -122,12 +135,13 @@ func (n *Node) probe(ctx context.Context, v6 bool, p *probeSchedule) {
 			return
 		}
 		now = time.Now()
-		if src.IsValid() && (!endpoint.Allowed(src, n.config.NetworkName != "") || !n.socket.fresh(src.Addr(), now)) {
-			return
-		}
+		// A PROBE from a host the node sent to in the last 60 min, or from
+		// a non-acceptable address, is no evidence: the test got no PROBE
+		// (§9.3 step 5; review N34), it is not asked again at once.
+		received := src.IsValid() && endpoint.Allowed(src, n.config.NetworkName != "") && n.socket.fresh(src.Addr(), now)
 		p.backoff = 0
 		p.changed = false
-		next := n.observed.Probe(peer.Endpoint, src.IsValid(), now)
+		next := n.observed.Probe(peer.Endpoint, received, now)
 		p.due = now.Add(next)
 		if next == 0 && state.Class != nat.Open {
 			n.probe(ctx, v6, p)
@@ -187,10 +201,9 @@ func (s *trackedSocket) wasUnasked(ip netip.Addr, now time.Time) bool {
 
 // netWatch notices local network signals (§9.2 Address moved): a change of
 // local interface addresses, a link or network change (an interface going
-// up or down, the default route's source address changing), and resume
-// from sleep shown by a late timer.
+// up or down, the default route's source address changing). Resume from
+// sleep comes from the node's sleep detector (sleep.go).
 type netWatch struct {
-	last  time.Time
 	addrs [2]string
 	links string
 	route [2]netip.Addr
@@ -201,7 +214,26 @@ var (
 	interfaceAddrs = net.InterfaceAddrs
 	interfaces     = net.Interfaces
 	routeSource    = defaultRouteSource
+	unstableAddrs  = unstableIPv6
 )
+
+// stableSource replaces a temporary or deprecated default route source
+// address, which the kernel prefers as source when privacy addresses are
+// on, by the stable address of the same /64; invalid when there is none.
+// The socket's address is the stable one (§9.2; review N33), and a privacy
+// address rotating is no address change: watchNetwork leaves those out.
+func stableSource(route netip.Addr, stable []netip.Addr, unstable map[netip.Addr]bool) netip.Addr {
+	if !unstable[route] {
+		return route
+	}
+	prefix := netip.PrefixFrom(route, 64).Masked()
+	for _, a := range stable {
+		if a.Is6() && prefix.Contains(a) {
+			return a
+		}
+	}
+	return netip.Addr{}
+}
 
 // defaultRouteSource is the source address the host sends from by its
 // default route in a family. Connecting a UDP socket sends nothing.
@@ -313,11 +345,10 @@ func (n *Node) updateSocket(route [2]netip.Addr, addrs []netip.Addr) {
 	}
 }
 
-func (n *Node) watchNetwork(w *netWatch, interval time.Duration, now time.Time) {
-	slept := !w.last.IsZero() && now.Sub(w.last) > interval+2*time.Minute
-	w.last = now
+func (n *Node) watchNetwork(w *netWatch, now time.Time) {
 	var sets [2][]string
 	var local []netip.Addr
+	unstable := unstableAddrs()
 	if addrs, err := interfaceAddrs(); err == nil {
 		for _, a := range addrs {
 			prefix, err := netip.ParsePrefix(a.String())
@@ -325,7 +356,7 @@ func (n *Node) watchNetwork(w *netWatch, interval time.Duration, now time.Time) 
 				continue
 			}
 			ip := prefix.Addr().Unmap()
-			if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() {
+			if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() || unstable[ip] {
 				continue
 			}
 			local = append(local, ip)
@@ -337,7 +368,7 @@ func (n *Node) watchNetwork(w *netWatch, interval time.Duration, now time.Time) 
 	w.links = links
 	var route [2]netip.Addr
 	for i, v6 := range []bool{false, true} {
-		route[i] = routeSource(v6)
+		route[i] = stableSource(routeSource(v6), local, unstable)
 		slices.Sort(sets[i])
 		current := strings.Join(sets[i], ",")
 		moved := w.ready && current != w.addrs[i]
@@ -345,11 +376,11 @@ func (n *Node) watchNetwork(w *netWatch, interval time.Duration, now time.Time) 
 		w.addrs[i], w.route[i] = current, route[i]
 		if moved {
 			n.traversal.mu.Lock()
-			n.traversal.local++
+			n.traversal.local[i]++
 			n.traversal.mu.Unlock()
 		}
 		// A link or network change counts even when no address changed.
-		if moved || rerouted || relinked || slept {
+		if moved || rerouted || relinked {
 			n.observed.Signal(v6, now)
 		}
 	}

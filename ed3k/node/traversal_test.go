@@ -5,6 +5,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
@@ -265,7 +266,7 @@ func TestReservationFollowsKeptConnection(t *testing.T) {
 		// losing connection fail at once, so none can be placed after.
 		leaf.followSuperseded(first)
 		for ctx.Err() == nil {
-			if kept, _ := leaf.keptSession(ctx, first); kept != nil && kept != first && leaf.relays.Reserved(kept) {
+			if kept, _ := leaf.keptSession(ctx, first); kept != nil && kept != first && slices.Contains(leaf.relays.Sessions(relayAddr.ID), kept) {
 				return
 			}
 			time.Sleep(10 * time.Millisecond)
@@ -325,10 +326,10 @@ func TestLinkChangeSignals(t *testing.T) {
 	n, _ := testNodeAt(t, net.IPv4(127, 0, 0, 1), Config{})
 	var w netWatch
 	now := time.Now()
-	n.watchNetwork(&w, 15*time.Second, now)
+	n.watchNetwork(&w, now)
 	up = []net.Interface{{Index: 3, Name: "eth0", Flags: net.FlagUp | net.FlagRunning}}
 	before := n.ownAddress()
-	n.watchNetwork(&w, 15*time.Second, now.Add(time.Second))
+	n.watchNetwork(&w, now.Add(time.Second))
 	if !n.observed.LastSignal(false).Equal(now.Add(time.Second)) {
 		t.Fatal("link change without an address change gave no signal")
 	}

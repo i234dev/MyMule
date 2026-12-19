@@ -6,6 +6,9 @@ import (
 	"time"
 )
 
+// len reports the keys held.
+func (w *rateWindow[K]) len() int { return len(w.periods) }
+
 // Review N23: a full rate map evicts its oldest key instead of answering
 // every further check BUSY for up to a minute.
 func TestRateWindowEvictsWhenFull(t *testing.T) {

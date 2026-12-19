@@ -12,14 +12,24 @@ import (
 	"mymule/ed3k/nat"
 	wire "mymule/ed3k/proto"
 	"mymule/ed3k/protocol"
+	"mymule/ed3k/transport"
 )
 
-// heldRelay is a relay holding our reservation, with its endpoints verified
-// as RELAY and nat = 1 on a live direct connection we opened (§9.4 Listing).
+// heldRelay is a relay holding our reservation, kept by relay node ID
+// whichever connection holds the slot (review N29), with its endpoints
+// verified as RELAY and nat = 1 on a direct connection we opened in that
+// family (§9.4 Listing). A verified endpoint stays while the reservation
+// lives, also once it moved to the relay's own connection (§4.6).
 type heldRelay struct {
 	id       kad.ID
 	verified [2]netip.AddrPort // by family: 0 = IPv4, 1 = IPv6
+	checked  [2]time.Time      // last check dial by family, at most one a minute
 }
+
+// errRelayUnverified: the reservation is held, but no connection this node
+// opened verified the relay in the family asked (§9.4 Listing), so it is
+// not listed there; maintenance tries it again later, not every round.
+var errRelayUnverified = errors.New("ed3k: relay reserved but not verified")
 
 func familyIndex(v6 bool) int {
 	if v6 {
@@ -43,16 +53,12 @@ func (n *Node) heldRelays() []heldRelay {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	var out []heldRelay
-	for _, c := range n.reservations {
-		if s := n.live[c]; s == nil || s.Context().Err() != nil {
+	for _, h := range n.reservations {
+		if len(n.relays.Sessions(h.id)) == 0 {
 			continue
 		}
-		if slices.ContainsFunc(out, func(h heldRelay) bool { return h.id == c.ID }) {
-			continue
-		}
-		h := heldRelay{id: c.ID}
 		for contact, s := range n.live {
-			if contact.ID == c.ID && verifiedRelay(contact, s) {
+			if contact.ID == h.id && verifiedRelay(contact, s) {
 				h.verified[familyIndex(contact.Endpoint.Addr().Is6())] = contact.Endpoint
 			}
 		}
@@ -214,15 +220,107 @@ func (n *Node) sameRelaySite(h heldRelay, ep netip.AddrPort) bool {
 	return false
 }
 
-func (n *Node) rememberRelay(c kad.Contact, s *protocol.Session) {
+// ReserveRelay reserves signalling capacity on a relay. The connection
+// Connect returns may be the relay's own (§4.6: it carries the requests of
+// both sides); the relay is then verified for listing on a direct
+// connection this node opens beside it (transport.WithCheckDial, §9.4
+// Listing; review N28). errRelayUnverified: the slot is held but that check
+// failed, so the relay is not listed in the contact's family.
+func (n *Node) ReserveRelay(ctx context.Context, contact kad.Contact) error {
+	session, err := n.Connect(ctx, contact)
+	if err != nil {
+		return err
+	}
+	if err := n.relays.Reserve(ctx, session); err != nil {
+		return err
+	}
+	n.followSuperseded(session)
+	verified := verifiedRelay(contact, session) || n.relayVerified(contact)
+	if !verified && n.mayCheckRelay(contact) {
+		// RELAY was seen in the relay's Hello on the reserving connection
+		// of this family; nat = 1 and the endpoint need a dial of our own.
+		check, err := n.Connect(transport.WithCheckDial(ctx), contact)
+		verified = err == nil && check.Initiated() && verifiedEndpoint(contact, check)
+	}
+	n.rememberRelay(contact.ID, contact.Endpoint, verified)
+	if !verified {
+		return errRelayUnverified
+	}
+	return nil
+}
+
+// mayCheckRelay allows one check dial per relay and family a minute: each
+// one beside the relay's connection is a duplicate there (§4.6). Called
+// with a reservation held at the relay.
+func (n *Node) mayCheckRelay(c kad.Contact) bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.live[c] != s {
-		return
+	f, now := familyIndex(c.Endpoint.Addr().Is6()), time.Now()
+	i := slices.IndexFunc(n.reservations, func(h heldRelay) bool { return h.id == c.ID })
+	if i < 0 {
+		n.reservations = append(n.reservations, heldRelay{id: c.ID})
+		i = len(n.reservations) - 1
 	}
-	n.reservations = slices.DeleteFunc(n.reservations, func(old kad.Contact) bool { return old == c || n.live[old] == nil })
-	n.reservations = append([]kad.Contact{c}, n.reservations...)
+	h := &n.reservations[i]
+	if now.Sub(h.checked[f]) < time.Minute {
+		return false
+	}
+	h.checked[f] = now
+	return true
+}
+
+// relayVerified reports the contact's endpoint verified for the relay
+// before, on a connection since superseded or closed (review N29).
+func (n *Node) relayVerified(c kad.Contact) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	i := slices.IndexFunc(n.reservations, func(h heldRelay) bool { return h.id == c.ID })
+	return i >= 0 && n.reservations[i].verified[familyIndex(c.Endpoint.Addr().Is6())] == c.Endpoint
+}
+
+// verifiedEndpoint: a live connection this node opened to the contact's
+// endpoint, whose Hello shows nat = 1 in that family.
+func verifiedEndpoint(c kad.Contact, s *protocol.Session) bool {
+	if s == nil || s.Context().Err() != nil || !s.Initiated() {
+		return false
+	}
+	observed, err := endpoint.UDP(s.RemoteAddr())
+	return err == nil && observed == c.Endpoint && s.PeerHello().Nat == 1
+}
+
+// rememberRelay puts the relay id first among the held relays, adding ep
+// as verified in its family when verified, and drops relays whose
+// reservation ended.
+func (n *Node) rememberRelay(id kad.ID, ep netip.AddrPort, verified bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	h := heldRelay{id: id}
+	if i := slices.IndexFunc(n.reservations, func(old heldRelay) bool { return old.id == id }); i >= 0 {
+		h = n.reservations[i]
+	}
+	if verified {
+		h.verified[familyIndex(ep.Addr().Is6())] = ep
+	}
+	n.reservations = slices.DeleteFunc(n.reservations, func(old heldRelay) bool {
+		return old.id == id || len(n.relays.Sessions(old.id)) == 0
+	})
+	n.reservations = append([]heldRelay{h}, n.reservations...)
 	n.refreshShares()
+}
+
+// relayLost runs when a reservation's connection ended: relays left with
+// no reservation leave the list, the records get the new one, and
+// maintenance replaces the relay at once (§9.4).
+func (n *Node) relayLost() {
+	n.mu.Lock()
+	before := len(n.reservations)
+	n.reservations = slices.DeleteFunc(n.reservations, func(h heldRelay) bool { return len(n.relays.Sessions(h.id)) == 0 })
+	changed := len(n.reservations) != before
+	n.mu.Unlock()
+	if changed {
+		n.refreshShares()
+	}
+	n.wakeRelays()
 }
 
 type relayRoute struct {
@@ -275,13 +373,30 @@ func (n *Node) wakeRelays() {
 
 // followSuperseded moves the reservation held on s to the kept connection
 // once s loses to a duplicate (§4.6, §9.4 One slot per leaf): the leaf
-// repeats Relay{reserve} there at once, before s closes (review T11).
+// repeats Relay{reserve} there at once, before s closes (review T11). One
+// watcher per session (review N28). The relay stays listed by its node ID
+// with the endpoints verified before (review N29).
 func (n *Node) followSuperseded(s *protocol.Session) {
 	lost := s.Superseded()
 	if lost == nil {
 		return
 	}
+	n.mu.Lock()
+	if n.following[s] {
+		n.mu.Unlock()
+		return
+	}
+	if n.following == nil {
+		n.following = make(map[*protocol.Session]bool)
+	}
+	n.following[s] = true
+	n.mu.Unlock()
 	go func() {
+		defer func() {
+			n.mu.Lock()
+			delete(n.following, s)
+			n.mu.Unlock()
+		}()
 		select {
 		case <-s.Context().Done():
 			return
@@ -300,17 +415,9 @@ func (n *Node) followSuperseded(s *protocol.Session) {
 			n.wakeRelays()
 			return
 		}
-		n.mu.Lock()
-		var contact kad.Contact
-		for c, live := range n.live {
-			if live == kept {
-				contact = c
-			}
-		}
-		n.mu.Unlock()
-		if contact.Endpoint.IsValid() {
-			n.rememberRelay(contact, kept)
-		}
+		id := kad.ID(kept.PeerNodeID())
+		remote, _ := endpoint.UDP(kept.RemoteAddr())
+		n.rememberRelay(id, remote, verifiedEndpoint(kad.Contact{ID: id, Endpoint: remote}, kept))
 		n.followSuperseded(kept)
 	}()
 }

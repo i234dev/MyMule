@@ -32,6 +32,7 @@ type dialTiming struct {
 	probeWindow time.Duration // a PROBE counts until this long after the answer (§9.5 step 4)
 	tries       int
 	mark        time.Duration
+	gather      time.Duration // sources of one download waited for after the first answered (review N30)
 }
 
 var defaultTiming = dialTiming{
@@ -43,6 +44,7 @@ var defaultTiming = dialTiming{
 	probeWindow: 5 * time.Second,
 	tries:       3,
 	mark:        30 * time.Minute,
+	gather:      15 * time.Second,
 }
 
 // traversal holds the NAT traversal state of a node (§8.3, §9.5).
@@ -53,7 +55,7 @@ type traversal struct {
 	mu         sync.Mutex
 	marks      map[kad.ID]punchMark
 	retryAfter map[[2]kad.ID]time.Time  // (R, T)
-	local      uint64                   // local address changes
+	local      [2]uint64                // local address changes by family
 	routes     map[kad.ID][]kad.Contact // relays of recent sources, for redials
 	socket     [2]netip.AddrPort        // socket's address by family (§9.2)
 }
@@ -192,17 +194,23 @@ func (n *Node) dialer() *dialer {
 }
 
 // dialOwned is Connect for the dial race. A session Connect reuses (live,
-// or a dial already pending for that address, e.g. of a lookup or a PROBE
-// source) is not owned: the race never closes it (review N21).
+// the peer's kept connection whichever side opened it, or a dial already
+// pending for that address, e.g. of a lookup or a PROBE source) is not
+// owned: the race never closes it (review N21, N31). A session the peer
+// opened is never owned.
 func (n *Node) dialOwned(ctx context.Context, c kad.Contact) (*protocol.Session, bool, error) {
 	n.mu.Lock()
-	shared := n.pending[c] != nil
-	if s := n.live[c]; s != nil && s.Context().Err() == nil {
+	shared := n.pending[c] != nil || usableSession(n.live[c])
+	n.mu.Unlock()
+	// The peer's kept session in that family, whichever side opened it.
+	if usableSession(protocol.PeerSession(n.tr, c.ID, c.Endpoint.Addr().Is4())) {
 		shared = true
 	}
-	n.mu.Unlock()
 	s, err := n.Connect(ctx, c)
-	return s, !shared, err
+	if err != nil {
+		return nil, false, err
+	}
+	return s, !shared && s.Initiated(), nil
 }
 
 // dropLoser closes a race loser the race opened itself (§8.3). It leaves
@@ -221,10 +229,17 @@ func (n *Node) dropLoser(s *protocol.Session) {
 // ownAddress changes whenever the local address or the adopted endpoint
 // changes in either family (§9.5 Address change).
 func (n *Node) ownAddress() uint64 {
+	return n.ownAddressIn(false) + n.ownAddressIn(true)
+}
+
+// ownAddressIn changes whenever the local address or the adopted endpoint
+// changes in one family: a change there makes its next ReachTest due
+// (§9.2 Testing again), one in the other family does not.
+func (n *Node) ownAddressIn(v6 bool) uint64 {
 	n.traversal.mu.Lock()
-	local := n.traversal.local
+	local := n.traversal.local[familyIndex(v6)]
 	n.traversal.mu.Unlock()
-	return local + n.observed.Changes(false) + n.observed.Changes(true)
+	return local + n.observed.Changes(v6)
 }
 
 // reachPeer connects to id: an open session if any, else the dial race over
@@ -240,11 +255,20 @@ func (n *Node) reachPeer(ctx context.Context, id kad.ID, eps []netip.AddrPort, r
 	return n.dialer().connect(ctx, id, eps, relays)
 }
 
+// liveSession returns a usable session with id: one this node opened, else
+// the peer's kept connection in either family, whichever side opened it
+// (§4.6: it carries the requests of both sides; review N31).
 func (n *Node) liveSession(id kad.ID) *protocol.Session {
 	n.mu.Lock()
-	defer n.mu.Unlock()
 	for c, s := range n.live {
-		if c.ID == id && s.Context().Err() == nil {
+		if c.ID == id && usableSession(s) {
+			n.mu.Unlock()
+			return s
+		}
+	}
+	n.mu.Unlock()
+	for _, ipv4 := range []bool{false, true} {
+		if s := protocol.PeerSession(n.tr, id, ipv4); usableSession(s) {
 			return s
 		}
 	}
@@ -266,7 +290,8 @@ func (n *Node) families() (v4, v6 bool) {
 
 // connect makes up to the configured number of tries (§9.5 step 5).
 func (d *dialer) connect(ctx context.Context, id kad.ID, eps []netip.AddrPort, relays []kad.Contact) (*protocol.Session, error) {
-	if d.book != nil && len(relays) > 0 && d.book.marked(id, d.own(), time.Now()) {
+	marked := d.book != nil && len(relays) > 0 && d.book.marked(id, d.own(), time.Now())
+	if marked {
 		relays = nil // marked: direct attempts only
 		if len(eps) == 0 {
 			return nil, ErrUnreachable
@@ -305,6 +330,9 @@ func (d *dialer) connect(ctx context.Context, id kad.ID, eps []netip.AddrPort, r
 			return nil, errors.Join(append(errs, nat.ErrDeclined, ErrUnreachable)...)
 		}
 		last = out.asked
+	}
+	if marked {
+		return nil, errors.Join(append(errs, ErrUnreachable)...)
 	}
 	if len(relays) == 0 {
 		if len(errs) == 0 {
@@ -539,8 +567,10 @@ func (d *dialer) try(ctx context.Context, id kad.ID, eps []netip.AddrPort, relay
 		case errors.Is(err, nat.ErrDeclined):
 			out.declined++
 		case errors.As(err, &remote) && remote.Code == wire.Error_BUSY && d.book != nil:
-			// I cannot tell whether R or T was busy (§9.5 step 1).
-			d.book.busy(relay.ID, id, max(remote.RetryAfter, time.Minute), time.Now())
+			// I cannot tell whether R or T was busy (§9.5 step 1). The
+			// retry_after given holds, shorter than 1 min too; without
+			// one, the common default of 1 min (§5.6).
+			d.book.busy(relay.ID, id, remote.RetryDelay(0), time.Now())
 		}
 		if err != nil {
 			out.errs = append(out.errs, err)

@@ -238,8 +238,9 @@ func (s *Socket) complete(source netip.AddrPort, id [identity.ObfIDSize]byte, di
 		listener.Unmasked(source, now)
 	}
 	// A datagram under a dial's key (§4.5 step 1) is a QUIC packet from the
-	// dialled peer, never a PROBE: §9.5 step 4 restarts a punch dial only
-	// while none arrived.
+	// dialled peer, never a PROBE: a PROBE goes to the acceptor's key, and
+	// unmask refuses one in the fromAcceptor direction. §9.5 step 4
+	// restarts a punch dial only while none arrived.
 	if listener, ok := s.PacketConn.(interface {
 		DialAnswered(netip.AddrPort, [identity.ObfIDSize]byte, time.Time)
 	}); ok && direction == fromAcceptor {

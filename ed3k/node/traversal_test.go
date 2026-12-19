@@ -181,3 +181,21 @@ func TestDialAnsweredSignal(t *testing.T) {
 		t.Fatal("packet counted for another peer")
 	}
 }
+
+// Review N3, N18, §9.3 step 1: the asker dials no index node or table
+// contact for a ReachTest, and without any connection to ask over the
+// initial tests have not run, so no relay is taken yet.
+func TestReachTestDialsNobody(t *testing.T) {
+	index := kad.Contact{ID: kad.ID{9}, Endpoint: netip.MustParseAddrPort("127.0.0.9:4662")}
+	n, _ := testNodeAt(t, net.IPv4(127, 0, 0, 1), Config{Indexes: []kad.Contact{index}})
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	var p probeSchedule
+	n.probe(ctx, false, &p)
+	if p.tried {
+		t.Fatal("initial tests counted as run without a candidate")
+	}
+	if !n.socket.fresh(index.Endpoint.Addr(), time.Now()) {
+		t.Fatal("index node dialled for a ReachTest")
+	}
+}

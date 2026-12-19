@@ -100,15 +100,21 @@ func (n *Node) probe(ctx context.Context, v6 bool, p *probeSchedule) {
 		p.due = unasked.Add(time.Hour)
 		return
 	}
+	candidates := n.reachCandidates(v6)
+	if len(candidates) == 0 {
+		return // no connection to ask over yet: try again next round
+	}
 	p.backoff = min(time.Hour, max(30*time.Second, p.backoff*2))
 	p.due = now.Add(p.backoff)
-	defer func() { p.tried = true }()
-	for _, peer := range n.reachCandidates(v6) {
+	for _, peer := range candidates {
 		site := n.reachSite(peer.Endpoint.Addr())
 		if site == p.previous {
 			continue
 		}
 		p.previous = site
+		// The initial tests ran once one was asked, whatever came back
+		// (§9.3 step 1; review N18: not before any candidate existed).
+		p.tried = true
 		attempt, cancel := context.WithTimeout(ctx, 22*time.Second)
 		asked, src, _ := n.Reach(attempt, peer)
 		cancel()
@@ -140,9 +146,10 @@ func (n *Node) reachSite(a netip.Addr) netip.Prefix {
 	return netip.PrefixFrom(a, 24).Masked()
 }
 
-// reachCandidates lists peers to ask as A (§9.3 step 1): connections the
-// node already opened first, then configured index nodes, and routing table
-// contacts last, which the asker SHOULD NOT dial for it.
+// reachCandidates lists peers to ask as A (§9.3 step 1): only connections
+// the node already opened in the family, table contacts included. The asker
+// dials nobody for a test: its NAT may already map a table contact, and a
+// dial would pre-contact routers A could pick as B (review N3).
 func (n *Node) reachCandidates(v6 bool) []kad.Contact {
 	var out []kad.Contact
 	n.mu.Lock()
@@ -153,17 +160,6 @@ func (n *Node) reachCandidates(v6 bool) []kad.Contact {
 	}
 	n.mu.Unlock()
 	rand.Shuffle(len(out), func(i, j int) { out[i], out[j] = out[j], out[i] })
-	add := func(c kad.Contact) {
-		if c.Endpoint.Addr().Is6() == v6 && !slices.Contains(out, c) {
-			out = append(out, c)
-		}
-	}
-	for _, c := range n.config.Indexes {
-		add(c)
-	}
-	for _, c := range n.routing.Table(v6).Closest(n.id, 1280) {
-		add(c)
-	}
 	return out
 }
 

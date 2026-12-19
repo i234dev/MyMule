@@ -62,6 +62,10 @@ func (s *Session) RemoteAddr() net.Addr { return s.conn.RemoteAddr() }
 // Context is done when the underlying connection closes.
 func (s *Session) Context() context.Context { return s.conn.Context() }
 
+// Superseded is closed once the connection lost to a duplicate (§4.6); nil
+// for a connection outside the connection budget. See transport.Conn.
+func (s *Session) Superseded() <-chan struct{} { return s.conn.Superseded() }
+
 // Ping sends a QUIC packet for a session that must remain alive.
 func (s *Session) Ping() { s.conn.Ping() }
 

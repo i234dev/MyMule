@@ -277,8 +277,8 @@ type blockRange struct {
 // once readable (§12.2).
 type disk struct {
 	timeout  time.Duration
-	hung     atomic.Int32
-	restored chan uint64 // pieces readable again
+	inFlight atomic.Int32 // includes timed-out reads until the disk returns
+	restored chan uint64  // pieces readable again
 	mu       sync.Mutex
 	cleared  map[uint64]blockRange // piece → a block of it that failed
 	probing  map[uint64]bool
@@ -317,16 +317,19 @@ func (d *disk) retry(file *SharedFile) {
 	defer d.mu.Unlock()
 	started := 0
 	for piece, r := range d.cleared {
-		if started == probesPerRetry || d.hung.Load() >= maxHungReads {
+		if started == probesPerRetry {
 			return
 		}
 		if d.probing[piece] {
 			continue
 		}
+		if !d.reserveRead() {
+			return
+		}
 		d.probing[piece] = true
 		started++
 		go func() {
-			_, ok := readVerified(file, r, d)
+			_, ok := readReserved(file, r, d)
 			d.mu.Lock()
 			delete(d.probing, piece)
 			d.mu.Unlock()
@@ -543,6 +546,20 @@ func (u *Uploader) serveFile(ctx context.Context, stream *transport.Stream, file
 	}
 }
 
+// Reserve before launching the goroutine. Concurrent probes share the
+// same limit with foreground reads, even before their timers expire.
+func (d *disk) reserveRead() bool {
+	for {
+		n := d.inFlight.Load()
+		if n >= maxHungReads {
+			return false
+		}
+		if d.inFlight.CompareAndSwap(n, n+1) {
+			return true
+		}
+	}
+}
+
 // readVerified reads and checks one block. A read not done within
 // diskTimeout counts as unreadable; if it completes later with good data,
 // the piece is offered again (§12.2: set again once readable). A block that
@@ -550,12 +567,17 @@ func (u *Uploader) serveFile(ctx context.Context, stream *transport.Stream, file
 // wait while none of its pieces reads (§12.5).
 func readVerified(file *SharedFile, r blockRange, reads *disk) ([]byte, bool) {
 	piece := r.offset / filehash.PieceSize
-	if reads.hung.Load() >= maxHungReads {
+	if !reads.reserveRead() {
 		// Not read now: retried once the hung reads end.
 		reads.clear(r)
 		file.mark(piece, false)
 		return nil, false
 	}
+	return readReserved(file, r, reads)
+}
+
+func readReserved(file *SharedFile, r blockRange, reads *disk) ([]byte, bool) {
+	piece := r.offset / filehash.PieceSize
 	done := make(chan []byte, 1)
 	go func() {
 		block := make([]byte, r.length)
@@ -565,6 +587,7 @@ func readVerified(file *SharedFile, r blockRange, reads *disk) ([]byte, bool) {
 			block = nil
 		}
 		file.mark(piece, block != nil)
+		reads.inFlight.Add(-1)
 		done <- block
 	}()
 	timer := time.NewTimer(reads.timeout)
@@ -576,12 +599,10 @@ func readVerified(file *SharedFile, r blockRange, reads *disk) ([]byte, bool) {
 		}
 		return block, block != nil
 	case <-timer.C:
-		reads.hung.Add(1)
 		reads.clear(r)
 		file.mark(piece, false)
 		go func() {
 			block := <-done
-			reads.hung.Add(-1)
 			if block != nil {
 				file.mark(piece, true) // may have raced the mark above
 				reads.push(piece)

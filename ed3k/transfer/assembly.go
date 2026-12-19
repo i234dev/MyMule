@@ -29,15 +29,17 @@ type assembly struct {
 	hashes rangeCache
 	// For a worker started by a SlotOffer (Downloader.Offer): the job's
 	// size and lifetime; Assemble waits for such workers before it returns.
-	size    uint64
-	ctx     context.Context
-	workers sync.WaitGroup
+	size       uint64
+	ctx        context.Context
+	workers    sync.WaitGroup
+	offerEnded chan struct{} // a worker outside the round returned
 	// active counts the job's workers; changed is closed when
 	// a block ends or a worker leaves (review X31). out holds sources
 	// whose values went with an unproven size (§12.3).
-	active  int
-	changed chan struct{}
-	out     map[nodeID]bool
+	active        int
+	waitingValues int // workers waiting solely for hashes in the current sweep
+	changed       chan struct{}
+	out           map[nodeID]bool
 }
 
 func (a *assembly) notifyLocked() {
@@ -45,6 +47,7 @@ func (a *assembly) notifyLocked() {
 		close(a.changed)
 	}
 	a.changed = make(chan struct{})
+	a.waitingValues = 0
 }
 
 // watch returns a channel closed at the next change.
@@ -63,6 +66,12 @@ func (a *assembly) join() {
 	a.active++
 }
 
+func (a *assembly) hasWorkers() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.active > 0
+}
+
 func (a *assembly) leave() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -70,12 +79,27 @@ func (a *assembly) leave() {
 	a.notifyLocked()
 }
 
-// others reports another worker of the job, whose values may serve this
-// one's source.
-func (a *assembly) others() bool {
+// waitForValues lets the last stalled worker leave, waking the others.
+// A change during the sweep means the caller must rescan immediately.
+func (a *assembly) waitForValues(wake <-chan struct{}) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.active > 1
+	if wake != a.changed {
+		return true
+	}
+	if a.waitingValues+1 >= a.active {
+		return false
+	}
+	a.waitingValues++
+	return true
+}
+
+func (a *assembly) endWait(wake <-chan struct{}) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if wake == a.changed {
+		a.waitingValues--
+	}
 }
 
 func (a *assembly) complete() bool {
@@ -165,7 +189,7 @@ func (d *Downloader) AssembleFrom(ctx context.Context, sessions []*protocol.Sess
 	}
 	jobCtx, endJob := context.WithCancel(ctx)
 	defer endJob()
-	a := &assembly{dst: dst, legacy: legacy, state: make([]byte, 1+(size-1)/filehash.BlockSize), size: size, ctx: jobCtx}
+	a := &assembly{dst: dst, legacy: legacy, state: make([]byte, 1+(size-1)/filehash.BlockSize), size: size, ctx: jobCtx, offerEnded: make(chan struct{}, 1)}
 	if d != nil {
 		d.mu.Lock()
 		if d.jobs == nil {
@@ -206,18 +230,26 @@ func (d *Downloader) AssembleFrom(ctx context.Context, sessions []*protocol.Sess
 			running++
 			a.join()
 			go func() {
-				defer a.leave()
 				child, cancel := context.WithTimeout(round, 5*time.Hour)
 				defer cancel()
-				ch <- result{s, d.download(child, s, root, size, nil, a, nil)}
+				err := d.download(child, s, root, size, nil, a, nil)
+				a.leave()
+				ch <- result{s, err}
 			}()
 		}
 		for s := range ready {
 			start(s)
 		}
 		ended := ctx.Done()
-		for running > 0 || late != nil {
+		for running > 0 || late != nil || (a.hasWorkers() && !a.complete()) {
 			select {
+			case <-a.offerEnded:
+				// An accepted offer can outlive the last dial, or complete
+				// the job while ordinary workers are still queued.
+				if a.complete() {
+					stop()
+					late = nil
+				}
 			case r := <-ch:
 				running--
 				if a.complete() {

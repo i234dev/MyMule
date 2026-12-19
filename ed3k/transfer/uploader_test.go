@@ -137,7 +137,7 @@ func TestHungDiskReadRestoresPiece(t *testing.T) {
 	r := stuckReader{bytes.NewReader(data), make(chan struct{})}
 	f.reader = r
 	reads := newDisk(20 * time.Millisecond)
-	if _, ok := readVerified(f, blockRange{filehash.PieceSize, 1}, reads); ok || reads.hung.Load() != 1 {
+	if _, ok := readVerified(f, blockRange{filehash.PieceSize, 1}, reads); ok || reads.inFlight.Load() != 1 {
 		t.Fatal("hung read served")
 	}
 	close(r.release)

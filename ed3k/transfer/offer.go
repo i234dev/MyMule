@@ -113,6 +113,7 @@ func (d *Downloader) Offer(ctx context.Context, s *protocol.Session, stream *tra
 	if w == nil && placed && len(jobs) > 0 {
 		job = jobs[0]
 		job.workers.Add(1) // under mu: Assemble waits for it
+		job.join()
 	}
 	if w == nil && !placed || w == nil && len(jobs) == 0 {
 		delete(d.places, id)
@@ -122,13 +123,16 @@ func (d *Downloader) Offer(ctx context.Context, s *protocol.Session, stream *tra
 	case w != nil:
 	case job != nil:
 		defer job.workers.Done()
-		job.join()
-		defer job.leave()
 		wctx, cancel := context.WithTimeout(job.ctx, 5*time.Hour)
 		defer cancel()
 		stop := context.AfterFunc(ctx, cancel)
 		defer stop()
 		_ = d.download(wctx, s, id.root, job.size, nil, job, &offer{s, stream, make(chan struct{})})
+		job.leave()
+		select {
+		case job.offerEnded <- struct{}{}:
+		default: // another completion already wakes the coordinator
+		}
 		return nil
 	case placed:
 		return finishError(stream, wire.Error_NOT_FOUND)

@@ -69,13 +69,18 @@ var errMoved = errors.New("ed3k transfer: file stream moved to the kept connecti
 // verified bytes written, so a stream opened anew goes on where the last
 // one stopped.
 type counted struct {
-	w io.Writer
-	n uint64
+	w        io.Writer
+	n        uint64
+	writeErr error
 }
 
 func (c *counted) Write(p []byte) (int, error) {
 	n, err := c.w.Write(p)
 	c.n += uint64(n)
+	if err == nil && n != len(p) {
+		err = io.ErrShortWrite
+	}
+	c.writeErr = err
 	return n, err
 }
 
@@ -458,7 +463,11 @@ func (d *Downloader) receive(ctx context.Context, session *protocol.Session, str
 	err := d.transfer(src, session, root, size, dst, job)
 	stop()
 	var q *Queued
-	if err != nil && parent.Err() == nil && errors.Is(context.Cause(ctx), errMoved) && !errors.As(err, &q) {
+	// A local write can fail while the connection moves. Replaying a
+	// partially written block on a sequential destination would duplicate bytes.
+	if dst != nil && dst.writeErr != nil {
+		err = dst.writeErr
+	} else if err != nil && parent.Err() == nil && errors.Is(context.Cause(ctx), errMoved) && !errors.As(err, &q) {
 		// The uploader closes the old stream once it answered the new
 		// one's first FileRequest (§4.6, §12.5): not reset here, only
 		// read to its end (review X34).
@@ -548,6 +557,9 @@ func (d *Downloader) transfer(src *source, session *protocol.Session, root fileh
 			src.finish()
 		}
 		return err
+	}
+	if dst != nil && dst.n != size {
+		return io.ErrShortWrite
 	}
 	// The file is verified: nothing the uploader sends after done can
 	// fail it, e.g. a ping or have update crossing it (§12.1).
@@ -734,7 +746,7 @@ func downloadBlocks(src *source, root filehash.Digest, size uint64, dst *counted
 			return errExcluded
 		}
 		wake := job.watch()
-		progress, again := false, false
+		progress, again, missing := false, false, false
 		for step := uint64(0); step < total; step++ {
 			if err := src.ctx.Err(); err != nil {
 				return err
@@ -749,7 +761,7 @@ func downloadBlocks(src *source, root filehash.Digest, size uint64, dst *counted
 			case valuesLater, claimed:
 				again = true
 			case valuesElsewhere:
-				again = again || job.others()
+				missing = true
 			}
 		}
 		if job.complete() {
@@ -759,7 +771,21 @@ func downloadBlocks(src *source, root filehash.Digest, size uint64, dst *counted
 			continue
 		}
 		if !again {
-			return nil
+			if !missing {
+				return nil
+			}
+			// With only NOT_FOUND left, waiting is useful only while another
+			// worker can still supply values. BUSY and claimed blocks have their
+			// own wakeup and must not count as stalled.
+			if !job.waitForValues(wake) {
+				return nil
+			}
+			err := src.wait(time.Now().Add(time.Hour), wake)
+			job.endWait(wake)
+			if err != nil {
+				return err
+			}
+			continue
 		}
 		until := time.Now().Add(time.Hour)
 		if src.hashesBusy.After(time.Now()) {

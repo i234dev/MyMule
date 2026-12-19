@@ -287,14 +287,11 @@ func (r *flakyReader) ReadAt(p []byte, off int64) (int, error) {
 // succeeds; one cleared because too many reads hung, once they end
 // (§12.2). X25: while no piece of a file reads, it gets no SlotOffer.
 func TestUnreadablePiecesSetAgain(t *testing.T) {
-	oldTimeout := diskTimeout
-	diskTimeout = 20 * time.Millisecond
-	defer func() { diskTimeout = oldTimeout }()
 	data := bytes.Repeat([]byte{5}, filehash.PieceSize+1)
 	f := sharedOf(t, data)
 	flaky := &flakyReader{ReaderAt: bytes.NewReader(data), fails: 1}
 	f.reader = flaky
-	reads := &disk{restored: make(chan uint64, 4)}
+	reads := newDisk(diskTimeout)
 	if _, ok := readVerified(f, blockRange{filehash.PieceSize, 1}, reads); ok {
 		t.Fatal("failed read served")
 	}
@@ -313,7 +310,7 @@ func TestUnreadablePiecesSetAgain(t *testing.T) {
 
 	stuck := stuckReader{bytes.NewReader(data), make(chan struct{})}
 	f.reader = stuck
-	reads = &disk{restored: make(chan uint64, 4)}
+	reads = newDisk(20 * time.Millisecond)
 	for range maxHungReads {
 		readVerified(f, blockRange{0, filehash.BlockSize}, reads)
 	}

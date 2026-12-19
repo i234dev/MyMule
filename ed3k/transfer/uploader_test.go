@@ -129,9 +129,6 @@ func (r stuckReader) ReadAt(p []byte, off int64) (int, error) {
 // X6: a read not done within the hung-disk timeout is unreadable, and its
 // piece is offered again once the read completes with good data.
 func TestHungDiskReadRestoresPiece(t *testing.T) {
-	old := diskTimeout
-	diskTimeout = 20 * time.Millisecond
-	defer func() { diskTimeout = old }()
 	data := bytes.Repeat([]byte{5}, filehash.PieceSize+1)
 	f, err := IndexFile(bytes.NewReader(data), int64(len(data)), "f")
 	if err != nil {
@@ -139,7 +136,7 @@ func TestHungDiskReadRestoresPiece(t *testing.T) {
 	}
 	r := stuckReader{bytes.NewReader(data), make(chan struct{})}
 	f.reader = r
-	reads := &disk{restored: make(chan uint64, 1)}
+	reads := newDisk(20 * time.Millisecond)
 	if _, ok := readVerified(f, blockRange{filehash.PieceSize, 1}, reads); ok || reads.hung.Load() != 1 {
 		t.Fatal("hung read served")
 	}

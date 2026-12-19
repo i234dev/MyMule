@@ -47,8 +47,7 @@ var (
 )
 
 // diskTimeout: a block not read within this time is a hung disk (§12.2).
-// A variable for tests.
-var diskTimeout = 15 * time.Second
+const diskTimeout = 15 * time.Second
 
 type uploadID struct {
 	peer [identity.NodeIDSize]byte
@@ -277,11 +276,16 @@ type blockRange struct {
 // pieces cleared from this stream's have as unreadable, to be set again
 // once readable (§12.2).
 type disk struct {
+	timeout  time.Duration
 	hung     atomic.Int32
 	restored chan uint64 // pieces readable again
 	mu       sync.Mutex
 	cleared  map[uint64]blockRange // piece → a block of it that failed
 	probing  map[uint64]bool
+}
+
+func newDisk(timeout time.Duration) *disk {
+	return &disk{timeout: timeout, restored: make(chan uint64, 64)}
 }
 
 // diskRetry is how often pieces cleared as unreadable are read again; local
@@ -352,7 +356,7 @@ func (u *Uploader) serveFile(ctx context.Context, stream *transport.Stream, file
 	lastHave := time.Now() // the granting FileStatus carried have
 	dirty := false
 	var haveDue <-chan time.Time
-	reads := &disk{restored: make(chan uint64, 64)}
+	reads := newDisk(diskTimeout)
 	retry := time.NewTicker(diskRetry)
 	defer retry.Stop()
 	sendHave := func() error {
@@ -563,7 +567,7 @@ func readVerified(file *SharedFile, r blockRange, reads *disk) ([]byte, bool) {
 		file.mark(piece, block != nil)
 		done <- block
 	}()
-	timer := time.NewTimer(diskTimeout)
+	timer := time.NewTimer(reads.timeout)
 	defer timer.Stop()
 	select {
 	case block := <-done:

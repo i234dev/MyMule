@@ -122,7 +122,7 @@ func (s *Session) RequestChecked(ctx context.Context, request, answer proto.Mess
 		reset(stream)
 		return err
 	}
-	frame, err := s.readFrame(ctx, stream)
+	frame, err := s.readFrame(stream)
 	if err == nil {
 		switch frame.Type {
 		case TypeError:
@@ -201,9 +201,7 @@ func (s *Session) serveStream(ctx context.Context, stream *transport.Stream, han
 	readBy := stream.OpenedAt().Add(requestTimeout)
 	stop := setStreamDeadline(ctx, stream, readBy)
 	defer stop()
-	readCtx, cancel := context.WithDeadline(ctx, readBy)
-	frame, err := s.readFrame(readCtx, stream)
-	cancel()
+	frame, err := s.readFrame(stream)
 	if err == nil && (frame.Type == TypeFileRequest || frame.Type == TypeSlotOffer) && files != nil {
 		deadline, _ := ctx.Deadline()
 		if ctx.Err() != nil {
@@ -251,6 +249,8 @@ func (s *Session) serveStream(ctx context.Context, stream *transport.Stream, han
 			answer = &wire.Error{Code: wire.Error_MALFORMED}
 		case errors.Is(err, ErrUnsupported):
 			answer = &wire.Error{Code: wire.Error_UNSUPPORTED}
+		case errors.Is(err, ErrBodyBudget):
+			answer = &wire.Error{Code: wire.Error_BUSY} // §5.2 bounding memory
 		case errors.As(err, &response):
 			seconds := min(max(response.RetryAfter, 0), 24*time.Hour) / time.Second
 			answer = &wire.Error{Code: response.Code, RetryAfter: uint32(seconds)}
@@ -276,13 +276,13 @@ func (s *Session) serveStream(ctx context.Context, stream *transport.Stream, han
 	return nil
 }
 
-// readFrame reads one frame within the connection's body budget, waiting
-// for room at most until ctx is done.
-func (s *Session) readFrame(ctx context.Context, stream *transport.Stream) (Frame, error) {
+// readFrame reads one frame within the connection's body budget. It never
+// waits for room (review T10): see connBodyBudget.
+func (s *Session) readFrame(stream *transport.Stream) (Frame, error) {
 	if s.bodies == nil {
 		return ReadFrame(stream)
 	}
-	return readFrame(stream, s.bodies.reserver(ctx))
+	return readFrame(stream, s.bodies, func() { stream.CancelRead(0) })
 }
 
 // OpenFile starts a file exchange after Hello and leaves both halves open.

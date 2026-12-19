@@ -3,8 +3,11 @@ package protocol
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -77,8 +80,11 @@ func TestReadFrameGrowsToTheDeclaredSize(t *testing.T) {
 	}
 }
 
-// Review F1: exchanges declaring 1 MiB without sending it hold neither memory
-// nor more than the connection's body budget; the peer stalls only itself.
+// kadRequestHeader declares a 1 MiB KadRequest body.
+var kadRequestHeader = []byte{byte(TypeKadRequest) << 1, 0x80, 0x80, 0x40}
+
+// Review F1: exchanges declaring 1 MiB without sending it hold no memory
+// beyond the first chunk each; the peer stalls only itself.
 func TestSessionBodyBudgetBoundsDeclaredBodies(t *testing.T) {
 	ctx := testContext(t)
 	server, key := testTransport(t)
@@ -97,23 +103,154 @@ func TestSessionBodyBudgetBoundsDeclaredBodies(t *testing.T) {
 	const streams = transport.MaxPeerExchanges - 1
 	for range streams {
 		stream := openTestStream(t, ctx, conn)
-		if _, err := stream.Write(megabyteHeader); err != nil {
+		if _, err := stream.Write(kadRequestHeader); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for session.bodies.available() != 0 {
+	for session.bodies.inUse() != streams*bodyChunk {
 		select {
 		case <-ctx.Done():
-			t.Fatalf("budget left %d", session.bodies.available())
+			t.Fatalf("body memory %d", session.bodies.inUse())
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
-	time.Sleep(100 * time.Millisecond) // let the other readers reach the budget
 	if allocated := totalAlloc() - before; allocated > 16<<20 {
 		t.Fatalf("%d exchanges declaring 1 MiB allocated %d bytes", streams, allocated)
 	}
-	if free := session.bodies.available(); free != 0 {
-		t.Fatalf("budget %d", free)
+}
+
+// Review T10: bodies whose bytes do arrive beyond the connection's budget
+// give up the newest exchanges with Error{BUSY} at once; the budget is never
+// exceeded and the older exchanges complete.
+func TestSessionBodyBudgetGivesUpNewestExchange(t *testing.T) {
+	ctx := testContext(t)
+	server, key := testTransport(t)
+	l := testListener(t, server)
+	client, _ := testTransport(t)
+	conn := dialRaw(t, ctx, client, l.Addr(), key)
+	rawHello(t, ctx, conn)
+	session, err := l.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go session.Serve(ctx, func(context.Context, Frame) (proto.Message, error) { return &wire.KadAnswer{}, nil }, nil)
+	const streams = connBodyBudget/MaxBodySize + 4
+	var opened []*transport.Stream
+	body := make([]byte, MaxBodySize-1)
+	base := session.bodies.seqNow()
+	for range streams {
+		stream := openTestStream(t, ctx, conn)
+		if _, err := stream.Write(kadRequestHeader); err != nil {
+			t.Fatal(err)
+		}
+		opened = append(opened, stream)
+		// Wait until the peer started this body, so the order is known.
+		for session.bodies.seqNow() < base+uint64(len(opened)) {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	peak := make(chan int)
+	go func() {
+		high := 0
+		defer func() { peak <- high }()
+		for ctx.Err() == nil {
+			high = max(high, session.bodies.inUse())
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Millisecond):
+			}
+			if session.bodies.inUse() == 0 && high > 0 {
+				return
+			}
+		}
+	}()
+	results := make(chan error, streams)
+	for i, stream := range opened {
+		go func() {
+			_, err := stream.Write(body)
+			if err == nil {
+				_, err = stream.Write([]byte{0}) // the last byte
+			}
+			_ = stream.Close()
+			frame, rerr := ReadFrame(stream)
+			if rerr != nil {
+				results <- fmt.Errorf("exchange %d: %v (write %v)", i, rerr, err)
+				return
+			}
+			if frame.Type == TypeError {
+				answer := new(wire.Error)
+				_ = frame.Decode(answer)
+				if answer.Code != wire.Error_BUSY {
+					results <- fmt.Errorf("exchange %d: error %v", i, answer.Code)
+					return
+				}
+				results <- fmt.Errorf("busy %d", i)
+				return
+			}
+			results <- nil
+		}()
+	}
+	busy, ok := 0, 0
+	for range streams {
+		err := <-results
+		switch {
+		case err == nil:
+			ok++
+		case strings.HasPrefix(err.Error(), "busy "):
+			busy++
+		default:
+			t.Error(err)
+		}
+	}
+	if busy == 0 || ok < connBodyBudget/MaxBodySize-1 {
+		t.Fatalf("%d answered, %d busy", ok, busy)
+	}
+	if high := <-peak; high > connBodyBudget {
+		t.Fatalf("body memory peaked at %d", high)
+	}
+	if conn.Context().Err() != nil {
+		t.Fatal("connection closed")
+	}
+}
+
+func TestBodyBudgetPicksNewestReader(t *testing.T) {
+	b := newBodyBudget()
+	cancelled := make([]bool, 3)
+	var readers []*bodyReader
+	for i := range 3 {
+		readers = append(readers, b.start(func() { cancelled[i] = true }))
+	}
+	if err := readers[0].grow(connBodyBudget / 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := readers[2].grow(connBodyBudget / 2); err != nil {
+		t.Fatal(err)
+	}
+	// The newest reader asks for more: it is given up itself, nobody else.
+	if err := readers[2].grow(1); !errors.Is(err, ErrBodyBudget) {
+		t.Fatalf("newest grew: %v", err)
+	}
+	if cancelled[0] || cancelled[1] || cancelled[2] {
+		t.Fatalf("cancelled %v", cancelled)
+	}
+	// An older reader takes the newest one's room.
+	if err := readers[1].grow(1); err != nil {
+		t.Fatal(err)
+	}
+	if !cancelled[2] || cancelled[0] || cancelled[1] || !readers[2].givenUp() {
+		t.Fatalf("cancelled %v", cancelled)
+	}
+	if err := readers[2].grow(1); !errors.Is(err, ErrBodyBudget) {
+		t.Fatalf("given-up reader grew: %v", err)
+	}
+	if used := b.inUse(); used != connBodyBudget/2+1 {
+		t.Fatalf("in use %d", used)
+	}
+	for _, r := range readers {
+		r.done()
+	}
+	if used := b.inUse(); used != 0 {
+		t.Fatalf("in use %d after done", used)
 	}
 }
 
@@ -150,5 +287,66 @@ func TestServeAnswerHasWriteDeadline(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("unread answer held the exchange")
+	}
+}
+
+// Review T10: concurrent answers whose declared lengths together exceed the
+// connection's body memory must still all arrive. A reader that waited for
+// room without reading left its bytes in the QUIC connection window and
+// starved the exchanges holding the room: every one timed out after 30 s.
+func TestConcurrentLargeAnswersDoNotDeadlock(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		count int
+		size  int
+	}{
+		{"8x1MiB", 8, MaxBodySize - 16},
+		{"16x300KiB", 16, 300 << 10},
+		{"64x100KiB", 64, 100 << 10},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			server, key := testTransport(t)
+			l := testListener(t, server)
+			client, _ := testTransport(t)
+			accepted := make(chan *Session, 1)
+			go func() {
+				s, err := l.Accept(ctx)
+				if err != nil {
+					t.Error(err)
+				}
+				accepted <- s
+			}()
+			session, err := Dial(ctx, client, l.Addr().(*net.UDPAddr), key.NodeID(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			served := <-accepted
+			if served == nil {
+				return
+			}
+			go served.Serve(ctx, func(context.Context, Frame) (proto.Message, error) {
+				return &wire.KadAnswer{Nodes4: make([]byte, c.size)}, nil
+			}, nil)
+			start := time.Now()
+			errs := make(chan error, c.count)
+			for range c.count {
+				go func() {
+					answer := new(wire.KadAnswer)
+					err := session.Request(ctx, &wire.KadRequest{}, answer, false)
+					if err == nil && len(answer.Nodes4) != c.size {
+						err = fmt.Errorf("answer of %d bytes", len(answer.Nodes4))
+					}
+					errs <- err
+				}()
+			}
+			for range c.count {
+				if err := <-errs; err != nil {
+					t.Fatalf("after %v: %v", time.Since(start), err)
+				}
+			}
+			t.Logf("%d answers in %v", c.count, time.Since(start))
+		})
 	}
 }

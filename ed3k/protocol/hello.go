@@ -166,7 +166,7 @@ func exchangeHello(ctx context.Context, conn *transport.Conn, template *wire.Hel
 
 	// Stream 0 is read within the same body budget as the exchanges after it.
 	bodies := newBodyBudget()
-	frame, err := readFrame(stream, bodies.reserver(ctx))
+	frame, err := readFrame(stream, bodies, func() { stream.CancelRead(0) })
 	var peer *wire.Hello
 	if err == nil {
 		peer, err = readHello(frame, observed, conn.NamedNetwork())

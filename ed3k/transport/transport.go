@@ -269,6 +269,18 @@ func (l *Listener) Close() error {
 	return err
 }
 
+// DialAnswered counts the datagrams other than PROBE that arrived from addr
+// under the obfuscation key of a dial to peer still registered there (a dial
+// in progress or its connection), §4.5 step 1. Zero means no valid QUIC
+// packet has arrived from the peer on that dial: §9.5 step 4 restarts a dial
+// to an answer address only then. Always 0 without the UDP binding.
+func (t *Transport) DialAnswered(addr *net.UDPAddr, peer [identity.NodeIDSize]byte) uint64 {
+	if t.udp == nil {
+		return 0
+	}
+	return t.udp.Answered(addr, peer)
+}
+
 // Dial connects to addr, an IP address and port (never a host name), and
 // authenticates the server as the node with ID expected. If the server
 // presents another key after decoding the same network binding, the

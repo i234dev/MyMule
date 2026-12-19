@@ -113,7 +113,7 @@ func (d *Downloader) download(ctx context.Context, session *protocol.Session, ro
 			return nil
 		}
 	}
-	turn := &streamTurn{d: d, peer: id.peer}
+	turn := &streamTurn{d: d, peer: id.peer, job: job}
 	defer turn.drop()
 	brief := false
 	o := first
@@ -220,6 +220,7 @@ var errOfferBusy = errors.New("ed3k transfer: offer left for the open file strea
 // streamTurn is a worker's hold on an uploader's turn: at most one file
 // stream of this downloader is open to an uploader (§12.5).
 type streamTurn struct {
+	job     *assembly
 	d       *Downloader
 	peer    nodeID
 	release func()
@@ -231,6 +232,7 @@ func (t *streamTurn) take(ctx context.Context, wait bool) error {
 	if t.release != nil || t.d == nil {
 		return nil
 	}
+	blocked := false
 	for {
 		t.d.mu.Lock()
 		if t.d.streams == nil {
@@ -252,6 +254,11 @@ func (t *streamTurn) take(ctx context.Context, wait bool) error {
 		t.d.mu.Unlock()
 		if !wait {
 			return errOfferBusy
+		}
+		if !blocked && t.job != nil {
+			resume := t.job.blockTurn(t.peer)
+			defer resume()
+			blocked = true
 		}
 		select {
 		case <-ctx.Done():

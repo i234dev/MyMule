@@ -39,6 +39,7 @@ type assembly struct {
 	// a block ends or a worker leaves (review X31). out holds sources
 	// whose values went with an unproven size (§12.3).
 	active        map[nodeID]int
+	blocked       int // waiting for another file to release the uploader
 	waitingValues int // workers waiting solely for hashes in the current sweep
 	changed       chan struct{}
 	out           map[nodeID]bool
@@ -74,17 +75,36 @@ func (a *assembly) join(peer nodeID) {
 func (a *assembly) hasWorkers() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return len(a.active) > 0
+	return len(a.active) > 0 || a.blocked > 0
 }
 
 func (a *assembly) leave(peer nodeID) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.removeActiveLocked(peer)
+}
+
+func (a *assembly) removeActiveLocked(peer nodeID) {
 	a.active[peer]--
 	if a.active[peer] == 0 {
 		delete(a.active, peer)
 	}
 	a.notifyLocked()
+}
+
+// Two files may hold opposite uploaders. Waiting for hashes from a
+// worker blocked on the other file's stream turn would stall both jobs.
+func (a *assembly) blockTurn(peer nodeID) func() {
+	a.mu.Lock()
+	a.blocked++
+	a.removeActiveLocked(peer)
+	a.mu.Unlock()
+	return func() {
+		a.mu.Lock()
+		a.blocked--
+		a.active[peer]++
+		a.mu.Unlock()
+	}
 }
 
 // waitForValues lets the last stalled worker leave, waking the others.
@@ -181,6 +201,10 @@ func (d *Downloader) Assemble(ctx context.Context, sessions []*protocol.Session,
 // maxJobSources bounds the sources of one job, late ones included.
 const maxJobSources = 16
 
+// After the file is complete, let other sources exchange done and FIN.
+// Bound the wait for sources still queued or unresponsive.
+const completionGrace = time.Second
+
 // AssembleFrom is Assemble with sources that may arrive while the job runs:
 // each session received on late starts a worker like the initial ones, so a
 // slow dial or punch need not hold up the sources already connected. late
@@ -232,7 +256,7 @@ func (d *Downloader) AssembleFrom(ctx context.Context, sessions []*protocol.Sess
 			err error
 		}
 		ch := make(chan result, maxJobSources)
-		round, stop := context.WithCancel(ctx)
+		round, stop := context.WithCancel(jobCtx)
 		running := 0
 		start := func(s *protocol.Session) {
 			running++
@@ -249,21 +273,14 @@ func (d *Downloader) AssembleFrom(ctx context.Context, sessions []*protocol.Sess
 			start(s)
 		}
 		ended := ctx.Done()
-		for running > 0 || late != nil || (a.hasWorkers() && !a.complete()) {
+		var grace <-chan time.Time
+		for running > 0 || late != nil || a.hasWorkers() {
 			select {
 			case <-a.offerEnded:
 				// An accepted offer can outlive the last dial, or complete
 				// the job while ordinary workers are still queued.
-				if a.complete() {
-					stop()
-					late = nil
-				}
 			case r := <-ch:
 				running--
-				if a.complete() {
-					stop()
-					late = nil
-				}
 				if r.err != nil {
 					delete(ready, r.s)
 					failures = append(failures, r.err)
@@ -278,6 +295,14 @@ func (d *Downloader) AssembleFrom(ctx context.Context, sessions []*protocol.Sess
 				}
 			case <-ended:
 				ended, late = nil, nil
+			case <-grace:
+				endJob()
+			}
+			if a.complete() {
+				late = nil
+				if grace == nil && a.hasWorkers() {
+					grace = time.After(completionGrace)
+				}
 			}
 		}
 		stop()

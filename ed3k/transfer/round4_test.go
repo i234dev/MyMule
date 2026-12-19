@@ -175,3 +175,97 @@ func checkOfferAndLate(t *testing.T, dialsFirst bool) {
 		t.Fatalf("job waited for a late dial despite completed offer, result after closing channel: %v", <-result)
 	}
 }
+
+// A second source can still be closing its file stream after the first
+// reports completion. Both uploaders should see done and close normally.
+func TestCompletionLetsOtherStreamsClose(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	f := threeBlockFile(t)
+	a, ai := sessionPair(t, ctx)
+	b, bi := sessionPair(t, ctx)
+	slow := &scriptedUploader{file: f, afterDone: func(*transport.Stream) { time.Sleep(75 * time.Millisecond) }}
+	fast := &scriptedUploader{file: f}
+	results := make(chan error, 2)
+	go func() { results <- ai.ServeExchange(ctx, nil, slow.serve) }()
+	go func() { results <- bi.ServeExchange(ctx, nil, fast.serve) }()
+	d, _ := NewDownloader(checkpoint.File{}, false)
+	err := d.Assemble(ctx, []*protocol.Session{a, b}, f.Root(), f.Size(), &memStorage{b: make([]byte, f.Size())}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := <-results; err != nil {
+			t.Fatalf("uploader did not close normally: %v", err)
+		}
+	}
+}
+
+// Each file holds the turn the other file needs. Neither uploader has hashes.
+func TestMissingHashesAcrossJobs(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	a, ai := sessionPair(t, ctx)
+	b, bi := sessionPair(t, ctx)
+	d, _ := NewDownloader(checkpoint.File{}, false)
+	waiting := make(chan struct{}, 2)
+	proceed := make(chan struct{})
+	files := []*SharedFile{threeBlockFile(t), sharedOf(t, make([]byte, filehash.BlockSize+1))}
+	serve := func(ctx context.Context, s *transport.Stream, frame protocol.Frame) error {
+		req := new(wire.FileRequest)
+		if err := frame.Decode(req); err != nil {
+			return err
+		}
+		f := files[0]
+		if filehash.Digest(req.Root) == files[1].Root() {
+			f = files[1]
+		}
+		select {
+		case waiting <- struct{}{}:
+		case <-proceed:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		select {
+		case <-proceed:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		u := &scriptedUploader{file: f, hash: func(s *transport.Stream, _ *wire.HashRequest) bool {
+			protocol.WriteFrame(s, &wire.Error{Code: wire.Error_NOT_FOUND}, false)
+			return true
+		}}
+		return u.serve(ctx, s, frame)
+	}
+	go ai.Serve(ctx, nil, serve)
+	go bi.Serve(ctx, nil, serve)
+	result := make(chan error, 2)
+	late := []chan *protocol.Session{make(chan *protocol.Session), make(chan *protocol.Session)}
+	peers := []*protocol.Session{a, b}
+	for i, f := range files {
+		go func() {
+			result <- d.AssembleFrom(ctx, peers[i:i+1], late[i], f.Root(), f.Size(), &memStorage{b: make([]byte, f.Size())}, nil)
+		}()
+	}
+	for range 2 {
+		select {
+		case <-waiting:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	for i, ch := range late {
+		select {
+		case ch <- peers[1-i]:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		close(ch)
+	}
+	close(proceed)
+	for range 2 {
+		if err := <-result; !errors.Is(err, ErrIncomplete) {
+			t.Error(err)
+		}
+	}
+}

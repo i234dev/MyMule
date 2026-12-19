@@ -5,6 +5,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
@@ -265,7 +266,7 @@ func TestReservationFollowsKeptConnection(t *testing.T) {
 		// losing connection fail at once, so none can be placed after.
 		leaf.followSuperseded(first)
 		for ctx.Err() == nil {
-			if kept, _ := leaf.keptSession(ctx, first); kept != nil && kept != first && leaf.relays.Reserved(kept) {
+			if kept, _ := leaf.keptSession(ctx, first); kept != nil && kept != first && slices.Contains(leaf.relays.Sessions(relayAddr.ID), kept) {
 				return
 			}
 			time.Sleep(10 * time.Millisecond)

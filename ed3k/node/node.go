@@ -57,7 +57,8 @@ type Node struct {
 	refresh      chan struct{}
 	relayWake    chan struct{} // a reservation ended: replace it at once (§9.4)
 	downloads    *transfer.Downloader
-	reservations []kad.Contact
+	reservations []heldRelay                // relays holding our reservation by ID, newest first (§9.4)
+	following    map[*protocol.Session]bool // reservations followSuperseded watches (review N28)
 	key          *identity.NodeKey
 	saveMu       sync.Mutex
 	ctx          context.Context
@@ -144,7 +145,7 @@ func Start(pc net.PacketConn, key *identity.NodeKey, config Config) (*Node, erro
 	n.relays.LongIdle = func(id kad.ID) bool {
 		return config.Index || slices.ContainsFunc(config.Indexes, func(c kad.Contact) bool { return c.ID == id })
 	}
-	n.relays.OnLost = n.wakeRelays
+	n.relays.OnLost = n.relayLost
 	if err := protocol.ValidateHello(n.hello(false)); err != nil {
 		cancel()
 		tr.Close()
@@ -342,11 +343,6 @@ func (n *Node) Connect(ctx context.Context, contact kad.Contact) (*protocol.Sess
 			defer n.mu.Unlock()
 			if n.live[contact] == dial.session {
 				delete(n.live, contact)
-
-				if slices.Contains(n.reservations, contact) {
-					n.reservations = slices.DeleteFunc(n.reservations, func(c kad.Contact) bool { return c == contact })
-					n.refreshShares()
-				}
 			}
 		})
 		go n.serve(dial.session)
@@ -415,20 +411,6 @@ func (n *Node) Reach(ctx context.Context, contact kad.Contact) (bool, netip.Addr
 		return false, netip.AddrPort{}, err
 	}
 	return n.reach.Ask(ctx, session)
-}
-
-// ReserveRelay reserves signalling capacity on a directly verified relay.
-func (n *Node) ReserveRelay(ctx context.Context, contact kad.Contact) error {
-	session, err := n.Connect(ctx, contact)
-	if err != nil {
-		return err
-	}
-	if err := n.relays.Reserve(ctx, session); err != nil {
-		return err
-	}
-	n.rememberRelay(contact, session)
-	n.followSuperseded(session)
-	return nil
 }
 
 // Punch asks a verified relay to introduce target, then authenticates target

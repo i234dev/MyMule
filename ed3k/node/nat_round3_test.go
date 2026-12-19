@@ -1,8 +1,12 @@
 package node
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"net"
+	"runtime"
+	"slices"
 	"testing"
 	"time"
 
@@ -173,4 +177,116 @@ func TestDialRaceSharesInbound(t *testing.T) {
 	if err != nil || got != in {
 		t.Fatalf("reachPeer dialled anew: %v", err)
 	}
+}
+
+// Review N28, §9.4, §4.6: a leaf reserving at a relay that opened the
+// connection to it holds the slot on that connection, verifies the relay on
+// a dial of its own and lists it; repeated calls (each maintenance round)
+// add no watcher goroutines.
+func TestReserveOnRelayConnectionListed(t *testing.T) {
+	for _, leafLower := range []bool{true, false} {
+		t.Run(map[bool]string{true: "leaf ID lower", false: "leaf ID higher"}[leafLower], func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+			defer cancel()
+			var relay, leaf *Node
+			var relayAddr, leafAddr kad.Contact
+			for {
+				relay, relayAddr = testNode(t, true)
+				leaf, leafAddr = testNode(t, false)
+				if (bytes.Compare(leafAddr.ID[:], relayAddr.ID[:]) < 0) == leafLower {
+					break
+				}
+			}
+			if _, err := relay.Connect(ctx, leafAddr); err != nil {
+				t.Fatal(err)
+			}
+			if inboundSession(ctx, leaf, relayAddr.ID) == nil {
+				t.Fatal("no inbound session at the leaf")
+			}
+			// With the higher ID the leaf's check dial loses the §4.6 tie
+			// to the relay's connection before its Hello. It verifies once
+			// protocol.Dial finishes the Hello there (review W1); until
+			// then the slot is held, unlisted, and retried later.
+			reserve := func() error {
+				err := leaf.ReserveRelay(ctx, relayAddr)
+				if errors.Is(err, errRelayUnverified) && !leafLower {
+					return nil
+				}
+				return err
+			}
+			if err := reserve(); err != nil {
+				t.Fatal(err)
+			}
+			verified := leaf.ReserveRelay(ctx, relayAddr) == nil
+			time.Sleep(100 * time.Millisecond)
+			base := runtime.NumGoroutine()
+			for range 50 {
+				if err := reserve(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if len(leaf.relays.Sessions(relayAddr.ID)) == 0 {
+				t.Fatal("no reservation held")
+			}
+			r4, _ := listRelays(leaf.heldRelays(), true, false)
+			if verified && (len(r4) != 1 || r4[0] != relayAddr) || !verified && len(r4) != 0 {
+				t.Fatalf("relay listing %v, verified %v", r4, verified)
+			}
+			if !verified {
+				t.Log("check dial beside the relay's connection failed (review W1): relay not listed")
+			}
+			if grown := runtime.NumGoroutine() - base; grown >= 20 {
+				t.Fatalf("goroutines grew by %d over 50 ReserveRelay calls", grown)
+			}
+		})
+	}
+}
+
+// Review N29, §4.6, §9.4: the reservation moves to the relay's connection
+// kept in place of the leaf's; the relay stays listed with the endpoint the
+// leaf verified, also once the losing connection closed.
+func TestMovedRelayStaysListed(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	for attempt := 0; attempt < 40 && ctx.Err() == nil; attempt++ {
+		relay, relayAddr := testNode(t, true)
+		leaf, leafAddr := testNode(t, false)
+		if bytes.Compare(relayAddr.ID[:], leafAddr.ID[:]) > 0 {
+			continue // both keep the lower node ID's: the leaf's must lose
+		}
+		done := make(chan struct{})
+		go func() { relay.Connect(ctx, leafAddr); close(done) }()
+		first, err := leaf.Connect(ctx, relayAddr)
+		<-done
+		if err != nil {
+			continue
+		}
+		select {
+		case <-first.Superseded():
+		case <-time.After(time.Second):
+			continue // no duplicate this time
+		}
+		// As if first held the reservation when it lost.
+		leaf.rememberRelay(relayAddr.ID, relayAddr.Endpoint, verifiedEndpoint(relayAddr, first))
+		leaf.followSuperseded(first)
+		var kept *protocol.Session
+		for kept == nil && ctx.Err() == nil {
+			if k, _ := leaf.keptSession(ctx, first); k != nil && k != first && slices.Contains(leaf.relays.Sessions(relayAddr.ID), k) {
+				kept = k
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if kept == nil {
+			t.Fatal("reservation not moved")
+		}
+		first.Close()
+		<-first.Context().Done()
+		time.Sleep(100 * time.Millisecond)
+		r4, _ := listRelays(leaf.heldRelays(), true, false)
+		if len(r4) != 1 || r4[0] != relayAddr {
+			t.Fatalf("relay holding the moved reservation not listed: %v (kept initiated %v)", r4, kept.Initiated())
+		}
+		return
+	}
+	t.Skip("no simultaneous-dial duplicate came about")
 }

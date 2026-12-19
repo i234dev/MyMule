@@ -36,6 +36,14 @@ type reservation struct {
 	session *protocol.Session
 	address netip.AddrPort
 }
+
+// leafReservation is a reservation this node holds as a leaf; confirmed
+// once the relay answered it.
+type leafReservation struct {
+	stop      context.CancelFunc
+	confirmed bool
+}
+
 type relayRate struct {
 	id   kad.ID
 	host netip.Prefix
@@ -52,7 +60,7 @@ type RelayService struct {
 	advertise func(ipv6 bool) netip.AddrPort
 	mu        sync.Mutex
 	held      map[kad.ID][]reservation
-	reserved  map[*protocol.Session]context.CancelFunc
+	reserved  map[*protocol.Session]*leafReservation
 	rates     rateWindow[relayRate]
 	punches   ratePeriod // punches T starts per minute, never evicted
 
@@ -73,7 +81,7 @@ type RelayService struct {
 // node's advertised endpoint in a family (§9.2), invalid when it has none.
 func NewRelayService(tr *transport.Transport, observe *Observer, named bool, serve func() bool, advertise func(ipv6 bool) netip.AddrPort) *RelayService {
 	return &RelayService{tr: tr, observe: observe, named: named, serve: serve, advertise: advertise, held: make(map[kad.ID][]reservation),
-		reserved: make(map[*protocol.Session]context.CancelFunc), rates: newRateWindow[relayRate](8192)}
+		reserved: make(map[*protocol.Session]*leafReservation), rates: newRateWindow[relayRate](8192)}
 }
 
 // Available reports a free relay slot while the service is offered.
@@ -234,11 +242,19 @@ func (r *RelayService) Reserve(ctx context.Context, s *protocol.Session) error {
 	return r.reserve(ctx, s)
 }
 
-// Reserved reports a reservation this node holds over s as a leaf.
-func (r *RelayService) Reserved(s *protocol.Session) bool {
+// Sessions lists the live connections over which this node holds a
+// confirmed reservation as a leaf at the relay id: one slot per leaf, held
+// by all of them (§9.4 One slot per leaf).
+func (r *RelayService) Sessions(id kad.ID) []*protocol.Session {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.reserved[s] != nil
+	var out []*protocol.Session
+	for s, held := range r.reserved {
+		if held.confirmed && s.Context().Err() == nil && kad.ID(s.PeerNodeID()) == id {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // Move repeats Relay{reserve} on the connection kept when the one holding
@@ -256,7 +272,8 @@ func (r *RelayService) reserve(ctx context.Context, s *protocol.Session) error {
 		return nil
 	}
 	keep, stop := context.WithCancel(s.Context())
-	r.reserved[s] = stop
+	held := &leafReservation{stop: stop}
+	r.reserved[s] = held
 	r.mu.Unlock()
 	reply := new(wire.Relay)
 	err := s.Request(ctx, &wire.Relay{Reserve: true}, reply, false)
@@ -271,6 +288,9 @@ func (r *RelayService) reserve(ctx context.Context, s *protocol.Session) error {
 		stop()
 		return err
 	}
+	r.mu.Lock()
+	held.confirmed = true
+	r.mu.Unlock()
 	// At an index node the connection idles 300 s when the node dialled
 	// it as one (§11 Keepalive): PING every 60 s ±10 %, else every 20 s
 	// (§4.1). The relay's ttl does not decide it (review N26).

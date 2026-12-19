@@ -253,3 +253,27 @@ func TestRenewalBeforeNextRound(t *testing.T) {
 		t.Fatal("unpublished word not due")
 	}
 }
+
+// Review K13: a SOURCE search asks the index node in use and at most 3
+// further listed ones (§11 What a searcher sees).
+func TestSourceSearchIndexLimit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	client, _ := testNode(t, false)
+	var counts []*atomic.Int32
+	for range 6 {
+		c, served := fakeIndexNode(t, func(*wire.KadRequest) (proto.Message, error) { return &wire.KadAnswer{Responsible: true}, nil })
+		client.config.Indexes = append(client.config.Indexes, c)
+		counts = append(counts, served)
+	}
+	if _, err := client.Sources(ctx, filehash.Digest{6}); err != nil {
+		t.Log(err)
+	}
+	asked := 0
+	for _, served := range counts {
+		asked += int(served.Load())
+	}
+	if counts[0].Load() != 1 || asked != 1+maxExtraIndexes {
+		t.Fatal("index nodes asked:", asked)
+	}
+}

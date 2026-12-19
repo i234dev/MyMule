@@ -13,6 +13,7 @@ import (
 	"mymule/ed3k/internal/endpoint"
 	"mymule/ed3k/kad"
 	wire "mymule/ed3k/proto"
+	"mymule/ed3k/protocol"
 	"mymule/ed3k/transfer"
 )
 
@@ -317,5 +318,32 @@ func TestCoexistenceRequiresAuthenticatedPeer(t *testing.T) {
 	}
 	if client.PreferED3K(hash) {
 		t.Fatal("did not restore fallback")
+	}
+}
+
+// Review K19: the peer's live inbound connection carries our requests too
+// (§4.6, §10.2), where a second dial would be refused.
+func TestConnectReusesInbound(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	a, aContact := testNode(t, false)
+	b, bContact := testNode(t, false)
+	if _, err := a.Connect(ctx, bContact); err != nil {
+		t.Fatal(err)
+	}
+	var s *protocol.Session
+	var err error
+	for ctx.Err() == nil {
+		if s, err = b.Connect(ctx, aContact); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond) // until b accepted a's connection
+	}
+	if err != nil || s.Initiated() || s.PeerNodeID() != aContact.ID {
+		t.Fatal("inbound connection not used", err)
+	}
+	target := kad.ID{9}
+	if err := s.Request(ctx, &wire.KadRequest{Target: target[:]}, &wire.KadAnswer{}, true); err != nil {
+		t.Fatal(err)
 	}
 }

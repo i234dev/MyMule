@@ -39,7 +39,8 @@ type Config struct {
 	// Router advertises ROUTER while open (§2) and serves relays then
 	// (§9.4). Experimental, off by default: a ROUTER must store every
 	// version-1 record kind, extensions' included (§10.3), which kad/
-	// does not yet do.
+	// does not yet do. Start refuses it unless built with the tag
+	// ed3k_router (ErrRouterUnsupported).
 	Router bool
 }
 
@@ -83,6 +84,9 @@ func Start(pc net.PacketConn, key *identity.NodeKey, config Config) (*Node, erro
 	if pc == nil {
 		return nil, errors.New("ed3k node: nil UDP socket")
 	}
+	if config.Router && !routerAllowed {
+		return nil, ErrRouterUnsupported
+	}
 	config.Indexes = append([]kad.Contact(nil), config.Indexes...)
 	socket := &trackedSocket{PacketConn: pc, sent: make(map[netip.Prefix]time.Time), named: config.NetworkName != ""}
 	tr, err := transport.NewTransport(socket, key, transport.Config{LegacyUDP: config.LegacyUDP, NetworkName: config.NetworkName, Index: config.Index, KnownIndex: func(id kad.ID) bool {
@@ -111,6 +115,9 @@ func Start(pc net.PacketConn, key *identity.NodeKey, config Config) (*Node, erro
 	n.downloads.Moved = n.keptSession
 	socket.routing = n.routing
 	n.routing.SetRouter(n.kadRouter)
+	for _, v6 := range []bool{false, true} {
+		n.routing.Table(v6).OnOnline = func() { n.offlineEnded(v6) }
+	}
 	if config.IndexPath != "" {
 		if !config.Index {
 			cancel()
@@ -275,15 +282,26 @@ func (n *Node) Close() error {
 	return errors.Join(err, n.saveIndex())
 }
 
-// Connect dials an explicitly supplied address and requires its expected node ID.
+// Connect dials an explicitly supplied address and requires its expected
+// node ID. A live connection with the peer at that endpoint is used instead,
+// the one it opened to us included: that one carries requests of both sides
+// (§4.6, §10.2; review K19). A check dial (transport.WithCheckDial) uses
+// only a connection this node opened, and otherwise dials beside the
+// peer's inbound one.
 func (n *Node) Connect(ctx context.Context, contact kad.Contact) (*protocol.Session, error) {
 	if !endpoint.Allowed(contact.Endpoint, n.config.NetworkName != "") {
 		return nil, endpoint.ErrEndpoint
 	}
 	n.mu.Lock()
-	if old := n.live[contact]; old != nil && old.Context().Err() == nil {
+	if old := n.live[contact]; usableSession(old) {
 		n.mu.Unlock()
 		return old, nil
+	}
+	if !transport.IsCheckDial(ctx) {
+		if in := n.inboundFrom(contact); in != nil {
+			n.mu.Unlock()
+			return in, nil
+		}
 	}
 	if dial := n.pending[contact]; dial != nil {
 		n.mu.Unlock()
@@ -336,6 +354,41 @@ func (n *Node) Connect(ctx context.Context, contact kad.Contact) (*protocol.Sess
 	close(dial.done)
 	n.mu.Unlock()
 	return dial.session, dial.err
+}
+
+// superseder is the §4.6 duplicate signal of a session: closed once its
+// connection lost to the kept one. protocol.Session may implement it.
+type superseder interface{ Superseded() <-chan struct{} }
+
+// usableSession reports a live session whose connection is not superseded
+// or draining: new requests go over the kept connection (§4.6, review
+// K19/T11), else they would fail with ErrConnectionDraining.
+func usableSession(s *protocol.Session) bool {
+	if s == nil || s.Context().Err() != nil {
+		return false
+	}
+	if sp, ok := any(s).(superseder); ok {
+		select {
+		case <-sp.Superseded():
+			return false
+		default:
+		}
+	}
+	return true
+}
+
+// inboundFrom returns a live connection the contact opened from its
+// endpoint, if any. Called with n.mu held.
+func (n *Node) inboundFrom(contact kad.Contact) *protocol.Session {
+	for s := range n.inbound {
+		if !usableSession(s) || s.PeerNodeID() != contact.ID {
+			continue
+		}
+		if ep, err := endpoint.UDP(s.RemoteAddr()); err == nil && ep == contact.Endpoint {
+			return s
+		}
+	}
+	return nil
 }
 
 // Lookup walks one address family, starting with configured or learned peers.

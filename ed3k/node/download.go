@@ -27,22 +27,14 @@ func (n *Node) discover(ctx context.Context, root filehash.Digest) ([]kad.Contac
 	var routes []relayRoute
 	seen := map[kad.Contact]bool{}
 	var out []kad.Contact
-	var errs []error
+	indexed, errs := n.indexSources(ctx, root)
 	for _, v6 := range []bool{false, true} {
 		results, err := n.Lookup(ctx, &wire.KadRequest{Kind: wire.Kind_SOURCE, Target: root[:16], Search: &wire.Query{}}, v6, nil)
 		if err != nil {
 			errs = append(errs, err)
 		}
-		for _, c := range n.config.Indexes {
-			if c.Endpoint.Addr().Is6() != v6 {
-				continue
-			}
-			answer, e := n.index(ctx, c, &wire.KadRequest{Kind: wire.Kind_SOURCE, Target: root[:16], Search: &wire.Query{}})
-			if e != nil {
-				errs = append(errs, e)
-				continue
-			}
-			results = append(results, kad.Result{Contact: c, Answer: answer})
+		if !v6 {
+			results = append(results, indexed...)
 		}
 		for _, r := range results {
 			for _, p := range r.Answer.Sources {
@@ -67,6 +59,49 @@ func (n *Node) discover(ctx context.Context, root filehash.Digest) ([]kad.Contac
 		}
 	}
 	return out, routes, errors.Join(errs...)
+}
+
+// maxExtraIndexes is how many listed index nodes a search asks besides the
+// one in use (§11 What a searcher sees, 3).
+const maxExtraIndexes = 3
+
+// indexSources asks the index node in use for the file's sources, and up to
+// 3 further listed index nodes (§11, review K13). An index node inside its
+// redial back-off or its retry_after is not asked and does not count.
+func (n *Node) indexSources(ctx context.Context, root filehash.Digest) ([]kad.Result, []error) {
+	if len(n.config.Indexes) == 0 {
+		return nil, nil
+	}
+	r := &wire.KadRequest{Kind: wire.Kind_SOURCE, Target: root[:16], Search: &wire.Query{}}
+	var results []kad.Result
+	var errs []error
+	answer, current, err := n.indexRequest(ctx, r)
+	if err == nil {
+		results = append(results, kad.Result{Contact: current, Answer: answer})
+	} else {
+		errs = append(errs, err)
+	}
+	extra := 0
+	for _, c := range n.config.Indexes {
+		if extra == maxExtraIndexes || ctx.Err() != nil {
+			break
+		}
+		if err == nil && c.ID == current.ID {
+			continue
+		}
+		answer, e := n.index(ctx, c, r)
+		var busy *kad.IndexBusyError
+		if errors.Is(e, kad.ErrIndexBackoff) || errors.As(e, &busy) {
+			continue
+		}
+		extra++
+		if e != nil {
+			errs = append(errs, e)
+			continue
+		}
+		results = append(results, kad.Result{Contact: c, Answer: answer})
+	}
+	return results, errs
 }
 
 type sourcePeer struct {

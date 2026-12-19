@@ -29,34 +29,41 @@ var ErrNoIndex = errors.New("ed3k: no index node reachable")
 var ErrSourceHeld = errors.New("ed3k: unreachable source, SOURCE records held")
 
 func (n *Node) index(ctx context.Context, c kad.Contact, r *wire.KadRequest) (*wire.KadAnswer, error) {
-	answer, err := n.routing.QueryIndex(ctx, r, c, func(ctx context.Context, c kad.Contact) (*protocol.Session, func(), error) {
+	return n.routing.QueryIndex(ctx, r, c, func(ctx context.Context, c kad.Contact) (*protocol.Session, func(), error) {
 		s, err := n.Connect(ctx, c)
 		return s, nil, err
 	})
-	var remote *protocol.RemoteError
-	if errors.As(err, &remote) && remote.RetryAfter > 0 {
-		n.routing.IndexRetryAfter(c.ID, time.Now().Add(remote.RetryAfter))
-	}
-	return answer, err
 }
 
-// unreachableIndex tells an index node that could not be used from one that
-// answered (an Error answer or an answer refusing records).
+// unreachableIndex tells an index node that could not be used, or refused
+// this client with Error{DENIED}, from one that answered: a KadAnswer of any
+// content, Error{BUSY} or another Error is no failed try (§11).
 func unreachableIndex(err error) bool {
 	var remote *protocol.RemoteError
-	return err != nil && !errors.As(err, &remote)
+	var busy *kad.IndexBusyError
+	switch {
+	case err == nil, errors.Is(err, kad.ErrIndexNotResponsible), errors.As(err, &busy):
+		return false
+	case errors.As(err, &remote):
+		return remote.Code == wire.Error_DENIED
+	}
+	return true
 }
 
 // indexRequest sends r to the one index node in use, moving on to the next
-// listed one while the current one is unreachable (§11 One index node at a
-// time). It returns the index node that answered.
+// listed one while the current one is unreachable or refuses this client
+// (§11 One index node at a time). Each listed index node is asked at most
+// once: one that answered, BUSY included, stays in use (review K17). It
+// returns the index node that answered.
 func (n *Node) indexRequest(ctx context.Context, r *wire.KadRequest) (*wire.KadAnswer, kad.Contact, error) {
 	var failures []error
-	for range n.config.Indexes {
+	asked := make(map[kad.ID]bool)
+	for {
 		c, ok := n.routing.PickIndex(n.config.Indexes, time.Now())
-		if !ok {
+		if !ok || asked[c.ID] {
 			break
 		}
+		asked[c.ID] = true
 		answer, err := n.index(ctx, c, r)
 		if !unreachableIndex(err) || ctx.Err() != nil {
 			return answer, c, err
@@ -183,20 +190,61 @@ func (s *restoreSchedule) done(now time.Time) {
 
 // advertiseState is what Advertise remembers between rounds.
 type advertiseState struct {
-	nextName map[filehash.Digest]time.Time
-	index    kad.ID // index node the last round stored at
-	stored   bool
-	held     bool // SOURCE records held back (§10.4 Unreachable source)
-	failed   bool // the index node in use became unreachable during the round
+	names  map[filehash.Digest]map[string]nameDue
+	busy   map[filehash.Digest]time.Time // SOURCE answered Error{BUSY}: repeated then (§11)
+	index  kad.ID                        // index node the last round stored at
+	stored bool
+	held   bool // SOURCE records held back (§10.4 Unreachable source)
+	failed bool // the index node in use became unreachable during the round
 }
 
-func (n *Node) advertiseRound(ctx context.Context, roots []filehash.Digest, st *advertiseState, report func(error)) {
+// advertiseInterval is the time between two rounds of Advertise.
+const advertiseInterval = 4 * time.Hour
+
+// nameDue reports a keyword record to store in a round: one never stored,
+// a retry whose time has come, or a renewal falling due before the next
+// round, so that none lapses between two rounds (§10.3, review K18).
+func (st *advertiseState) nameDue(root filehash.Digest, word string, now, nextRound time.Time) bool {
+	d, ok := st.names[root][word]
+	switch {
+	case !ok:
+		return true
+	case d.renew:
+		return d.at.Before(nextRound)
+	}
+	return !now.Before(d.at)
+}
+
+// retryDue reports a keyword or SOURCE retry (BUSY) whose time has come.
+func (st *advertiseState) retryDue(now time.Time) bool {
+	for _, at := range st.busy {
+		if !now.Before(at) {
+			return true
+		}
+	}
+	for _, words := range st.names {
+		for _, d := range words {
+			if !d.renew && !now.Before(d.at) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// advertiseRound stores what is due at the index node in use: keyword
+// records by their own times and every SOURCE record, or in a retry round
+// only those answered BUSY whose retry time has come.
+func (n *Node) advertiseRound(ctx context.Context, roots []filehash.Digest, st *advertiseState, report func(error), nextRound time.Time, retry bool) {
 	c, ok := n.routing.PickIndex(n.config.Indexes, time.Now())
 	if ok && st.stored && c.ID != st.index {
 		// Moving to another index node stores the records there at once (§11).
-		clear(st.nextName)
+		clear(st.names)
 	}
-	st.held, st.failed = false, false
+	if !retry {
+		st.held = false
+	}
+	st.failed = false
 	for _, root := range roots {
 		if ctx.Err() != nil || n.ctx.Err() != nil {
 			return
@@ -204,20 +252,34 @@ func (n *Node) advertiseRound(ctx context.Context, roots []filehash.Digest, st *
 		if n.uploads.Info(root) == nil {
 			continue
 		}
-		if n.config.PublishNames && !time.Now().Before(st.nextName[root]) {
-			if err := n.PublishName(ctx, root); err == nil {
-				// Stored again a few hours before expires (§10.3, 2 h).
-				now := time.Now()
-				st.nextName[root] = now.Add(keywordExpiry(now) - 2*time.Hour)
-			} else {
+		if n.config.PublishNames {
+			now := time.Now()
+			next, err := n.publishNames(ctx, root, func(word string) bool { return st.nameDue(root, word, now, nextRound) })
+			if st.names[root] == nil {
+				st.names[root] = make(map[string]nameDue)
+			}
+			for word, d := range next {
+				st.names[root][word] = d
+			}
+			if err != nil {
 				st.failed = st.failed || errors.Is(err, ErrNoIndex) || unreachableIndex(err)
 				if report != nil {
 					report(err)
 				}
 			}
 		}
+		if at, busy := st.busy[root]; retry && (!busy || time.Now().Before(at)) {
+			continue
+		}
+		delete(st.busy, root)
 		err := n.Announce(ctx, root)
+		var remote *protocol.RemoteError
+		var busy *kad.IndexBusyError
 		switch {
+		case errors.As(err, &busy):
+			st.busy[root] = busy.Until
+		case errors.As(err, &remote) && remote.Code == wire.Error_BUSY:
+			st.busy[root] = time.Now().Add(remote.RetryDelay(0))
 		case errors.Is(err, ErrSourceHeld):
 			st.held = true
 		case err != nil:
@@ -237,10 +299,11 @@ func (n *Node) Advertise(ctx context.Context, roots []filehash.Digest, report fu
 	if len(n.config.Indexes) == 0 || len(roots) == 0 {
 		return
 	}
-	st := &advertiseState{nextName: make(map[filehash.Digest]time.Time)}
+	st := &advertiseState{names: make(map[filehash.Digest]map[string]nameDue), busy: make(map[filehash.Digest]time.Time)}
 	var restore restoreSchedule
-	ticker := time.NewTicker(4 * time.Hour)
+	ticker := time.NewTicker(advertiseInterval)
 	defer ticker.Stop()
+	nextRound := time.Now().Add(advertiseInterval)
 	poll := time.NewTicker(30 * time.Second)
 	defer poll.Stop()
 	due := true
@@ -252,16 +315,19 @@ func (n *Node) Advertise(ctx context.Context, roots []filehash.Digest, report fu
 			} else {
 				restore.pending = false
 			}
-			n.advertiseRound(ctx, roots, st, report)
+			n.advertiseRound(ctx, roots, st, report, nextRound, false)
 			due = false
+		} else if st.retryDue(now) {
+			n.advertiseRound(ctx, roots, st, report, nextRound, true)
 		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-n.ctx.Done():
 			return
-		case <-ticker.C:
+		case now := <-ticker.C:
 			due = true
+			nextRound = now.Add(advertiseInterval)
 		case <-n.refresh:
 			restore.change(time.Now())
 		case <-poll.C:

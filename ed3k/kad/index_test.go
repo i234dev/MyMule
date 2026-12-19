@@ -3,9 +3,13 @@ package kad
 import (
 	"context"
 	"errors"
+	"net"
 	"net/netip"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"google.golang.org/protobuf/proto"
 
 	wire "mymule/ed3k/proto"
 	"mymule/ed3k/protocol"
@@ -67,5 +71,99 @@ func TestPickIndexOneAtATime(t *testing.T) {
 	n.indexes.failed(a.ID, now.Add(time.Hour))
 	if _, ok := n.PickIndex(list, now.Add(time.Hour)); ok {
 		t.Fatal("picked an index inside its back-off")
+	}
+}
+
+// fakeIndex serves KadRequests on one connection with answer and counts
+// them; its Connect reuses the one session.
+func fakeIndex(t *testing.T, answer func() (proto.Message, error)) (Connect, Contact, *atomic.Int32) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	t.Cleanup(cancel)
+	server, key := testTransport(t)
+	client, _ := testTransport(t)
+	listener, err := protocol.Listen(server, &wire.Hello{Caps: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	addr := listener.Addr().(*net.UDPAddr).AddrPort()
+	self := Contact{key.NodeID(), netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())}
+	served := new(atomic.Int32)
+	go func() {
+		incoming, err := listener.Accept(ctx)
+		if err != nil {
+			return
+		}
+		for incoming.ServeOne(ctx, func(context.Context, protocol.Frame) (proto.Message, error) {
+			served.Add(1)
+			return answer()
+		}) == nil {
+		}
+	}()
+	var session *protocol.Session
+	connect := func(ctx context.Context, c Contact) (*protocol.Session, func(), error) {
+		if session == nil {
+			s, err := protocol.Dial(ctx, client, net.UDPAddrFromAddrPort(c.Endpoint), c.ID, nil)
+			if err != nil {
+				return nil, nil, err
+			}
+			session = s
+		}
+		return session, nil, nil
+	}
+	return connect, self, served
+}
+
+// Review K17: the index node's Error and a responsible = false answer are
+// told apart (§11): BUSY keeps it in use and holds requests until
+// retry_after, DENIED is a failed try that moves on, responsible = false is
+// no failed try.
+func TestIndexErrorAnswers(t *testing.T) {
+	r := &wire.KadRequest{Target: make([]byte, 16), Kind: wire.Kind_SOURCE, Search: &wire.Query{}}
+	other := Contact{ID{0xbb}, netip.MustParseAddrPort("127.0.0.1:9")}
+
+	n := NewNode(Config{})
+	connect, c, served := fakeIndex(t, func() (proto.Message, error) {
+		return nil, &protocol.RemoteError{Code: wire.Error_BUSY, RetryAfter: 2 * time.Minute}
+	})
+	list := []Contact{c, other}
+	n.PickIndex(list, time.Now())
+	var remote *protocol.RemoteError
+	if _, err := n.QueryIndex(t.Context(), r, c, connect); !errors.As(err, &remote) || remote.Code != wire.Error_BUSY {
+		t.Fatal(err)
+	}
+	var busy *IndexBusyError
+	if _, err := n.QueryIndex(t.Context(), r, c, connect); !errors.As(err, &busy) || served.Load() != 1 || time.Until(busy.Until) < time.Minute {
+		t.Fatal("request repeated inside retry_after", err, served.Load())
+	}
+	if got, _ := n.PickIndex(list, time.Now()); got != c {
+		t.Fatal("moved away from a BUSY index node", got)
+	}
+
+	n = NewNode(Config{})
+	connect, c, _ = fakeIndex(t, func() (proto.Message, error) {
+		return nil, &protocol.RemoteError{Code: wire.Error_DENIED}
+	})
+	list = []Contact{c, other}
+	n.PickIndex(list, time.Now())
+	if _, err := n.QueryIndex(t.Context(), r, c, connect); !errors.As(err, &remote) || remote.Code != wire.Error_DENIED {
+		t.Fatal(err)
+	}
+	if got, _ := n.PickIndex(list, time.Now()); got != other {
+		t.Fatal("stayed at an index node that refused this client", got)
+	}
+
+	n = NewNode(Config{})
+	connect, c, served = fakeIndex(t, func() (proto.Message, error) { return &wire.KadAnswer{}, nil })
+	list = []Contact{c, other}
+	n.PickIndex(list, time.Now())
+	for range 2 {
+		if _, err := n.QueryIndex(t.Context(), r, c, connect); !errors.Is(err, ErrIndexNotResponsible) {
+			t.Fatal(err)
+		}
+	}
+	if got, _ := n.PickIndex(list, time.Now()); got != c || served.Load() != 2 {
+		t.Fatal("responsible = false counted as a failed try", got, served.Load())
 	}
 }

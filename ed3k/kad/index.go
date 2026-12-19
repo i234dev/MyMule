@@ -20,6 +20,7 @@ var ErrIndexBackoff = errors.New("ed3k: index node redial back-off")
 
 type indexDial struct {
 	next    time.Time         // no dial (or request, after retry_after) before
+	busy    time.Time         // Error{BUSY}: in use, but no request before
 	wait    time.Duration     // back-off charged by the next failed try
 	session *protocol.Session // the connection being watched
 }

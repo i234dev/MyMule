@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math/rand/v2"
 	"net/netip"
+	"slices"
 	"time"
 
 	"mymule/ed3k/internal/endpoint"
@@ -144,6 +145,31 @@ type joinState struct {
 	next, nextFetch time.Time
 	delay           time.Duration // rejoin back-off
 	fetched         [][]kad.Contact
+	seeds           []kad.Contact // seeds of earlier first contacts, newest first
+}
+
+// rejoinList is the one more list of a rejoin (bootstrap.md §4.1, review
+// K11): the contacts dropped for failed attempts, newest first, then the
+// seeds of earlier first contacts, at most 200.
+func (n *Node) rejoinList(js *joinState) []kad.Contact {
+	list := append(n.routing.Table(false).Dropped(), n.routing.Table(true).Dropped()...)
+	for _, c := range js.seeds {
+		if !slices.Contains(list, c) {
+			list = append(list, c)
+		}
+	}
+	return list[:min(len(list), 200)]
+}
+
+// noteSeeds remembers the seeds a first contact authenticated.
+func (js *joinState) noteSeeds(result [2]BootstrapFamily) {
+	for _, family := range result {
+		for _, c := range family.Seeds {
+			js.seeds = slices.DeleteFunc(js.seeds, func(old kad.Contact) bool { return old == c })
+			js.seeds = slices.Insert(js.seeds, 0, c)
+		}
+	}
+	js.seeds = js.seeds[:min(len(js.seeds), 200)]
 }
 
 // verifiedContacts counts routing-table contacts of both families, up to 10
@@ -158,7 +184,11 @@ func (n *Node) verifiedContacts() int {
 // seed that answers no longer prevents the fetch.
 func (n *Node) firstContact(ctx context.Context, d Discovery, js *joinState, cached []kad.Contact, warn func(error)) {
 	lists := append([][]kad.Contact{cached, d.Seeds}, js.fetched...)
-	_, err := n.Bootstrap(ctx, lists...)
+	if rejoin := n.rejoinList(js); len(rejoin) > 0 {
+		lists = append(lists, rejoin)
+	}
+	result, err := n.Bootstrap(ctx, lists...)
+	js.noteSeeds(result)
 	now := time.Now()
 	if n.verifiedContacts() < 10 && len(d.Sources) > 0 && !now.Before(js.nextFetch) {
 		js.nextFetch = now.Add(6 * time.Hour)
@@ -175,7 +205,8 @@ func (n *Node) firstContact(ctx context.Context, d Discovery, js *joinState, cac
 		}
 		if len(fresh) > 0 {
 			js.fetched = fresh
-			_, e := n.Bootstrap(ctx, fresh...)
+			result, e := n.Bootstrap(ctx, fresh...)
+			js.noteSeeds(result)
 			err = errors.Join(err, e)
 			if n.verifiedContacts() > 0 {
 				err = nil

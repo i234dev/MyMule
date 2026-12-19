@@ -6,6 +6,8 @@ import (
 	"errors"
 	mathrand "math/rand/v2"
 	"net/netip"
+	"slices"
+	"sync"
 	"time"
 
 	"mymule/ed3k/internal/endpoint"
@@ -25,7 +27,14 @@ func (t *Table) touched(target ID, now time.Time) {
 	}
 }
 
-func (t *Table) report(c Contact, ok bool, now time.Time) {
+func (t *Table) report(c Contact, ok bool, now time.Time) { t.reportAt(c, ok, true, now) }
+
+// reportAt counts one attempt. A success resets the failed attempts; only
+// one that verifies (an answer on a connection this node dialled, or a
+// check dial's Hello) restarts the contact's 60 min (§10.2 Maintenance).
+func (t *Table) reportAt(c Contact, ok, verify bool, now time.Time) {
+	online := false
+	defer func() { t.wentOnline(online) }()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	i := t.find(c.ID)
@@ -34,9 +43,11 @@ func (t *Table) report(c Contact, ok bool, now time.Time) {
 			e := &t.entries[i]
 			e.failed = time.Time{}
 			e.pending = false
-			e.due = refreshAfter(now)
+			if verify {
+				e.due = refreshAfter(now)
+			}
 		}
-		t.activity(now)
+		online = t.activity(now)
 		return
 	}
 	if t.offline {
@@ -66,7 +77,28 @@ func (t *Table) report(c Contact, ok bool, now time.Time) {
 		e.due = now.Add(5 * time.Minute)
 		return
 	}
+	t.drop(i, now)
+}
+
+// maxDropped is how many contacts dropped for failed attempts a table
+// remembers for a rejoin (bootstrap.md §4.1, 200).
+const maxDropped = 200
+
+// drop removes a contact for failed attempts and remembers it, newest
+// first, as a rejoin candidate (bootstrap.md §4.1, review K11).
+func (t *Table) drop(i int, now time.Time) {
+	c := t.entries[i].contact
 	t.remove(i, now)
+	t.dropped = slices.DeleteFunc(t.dropped, func(old Contact) bool { return old == c })
+	t.dropped = slices.Insert(t.dropped, 0, c)
+	t.dropped = t.dropped[:min(len(t.dropped), maxDropped)]
+}
+
+// Dropped returns the contacts dropped for failed attempts, newest first.
+func (t *Table) Dropped() []Contact {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return slices.Clone(t.dropped)
 }
 
 func (t *Table) dueWork(now time.Time) ([]Contact, []ID) {
@@ -131,7 +163,9 @@ func (n *Node) Maintain(ctx context.Context, v6 bool, connect Connect) {
 		if v6 {
 			want = 2
 		}
-		n.ask(ctx, &wire.KadRequest{Target: n.config.ID[:], Want: want}, c, connect, true)
+		// The check is reconnected outbound, beside an inbound connection
+		// of the contact if one lives (§10.2 Maintenance, review K19).
+		_, _, _, _ = n.ask(transport.WithCheckDial(ctx), &wire.KadRequest{Target: n.config.ID[:], Want: want}, c, connect, true)
 	}
 	for _, target := range targets {
 		n.Lookup(ctx, &wire.KadRequest{Target: target[:]}, v6, nil, connect)
@@ -148,10 +182,14 @@ func busyClose(err error) bool {
 // neither counts nor resets; nor does a dial the local transport refused
 // because the peer is already connected in that family (the contact is
 // alive, the inbound connection just cannot be used from here).
-func (t *Table) outcome(ctx context.Context, c Contact, answer *wire.KadAnswer, err error) {
+//
+// dialled tells an answer on a connection this node opened, which verifies
+// the contact, from one on the contact's inbound connection, which only
+// resets its failed attempts (§10.2).
+func (t *Table) outcome(ctx context.Context, c Contact, answer *wire.KadAnswer, err error, dialled bool) {
 	var remote *protocol.RemoteError
 	if ctx.Err() == nil && !errors.As(err, &remote) && !errors.Is(err, transport.ErrPeerConnected) {
-		t.report(c, answer != nil, time.Now())
+		t.reportAt(c, answer != nil, dialled, time.Now())
 	}
 }
 
@@ -160,30 +198,42 @@ func (t *Table) Activity(source netip.AddrPort, now time.Time) {
 	if source.Addr().Is6() != t.ipv6 || !endpoint.Allowed(source, t.named) {
 		return
 	}
+	online := false
+	defer func() { t.wentOnline(online) }()
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.activity(now)
+	online = t.activity(now)
 }
 
-func (t *Table) activity(now time.Time) {
+// wentOnline calls OnOnline, outside t.mu, when offline ended.
+func (t *Table) wentOnline(online bool) {
+	if online && t.OnOnline != nil {
+		t.OnOnline()
+	}
+}
+
+// activity records liveness; it reports whether offline ended (§10.2).
+func (t *Table) activity(now time.Time) (online bool) {
 	if now.Before(t.lastReply) {
-		return
+		return false
 	}
 	t.checkOffline(now)
 	t.lastReply = now
 	clear(t.failedSites)
 	if t.offline {
 		t.offline = false
+		online = true
 		t.reschedule(now)
 	}
 	if t.held {
 		for i := len(t.entries) - 1; i >= 0; i-- {
 			if t.entries[i].pending {
-				t.remove(i, now)
+				t.drop(i, now)
 			}
 		}
 		t.held = false
 	}
+	return online
 }
 
 func (t *Table) checkOffline(now time.Time) bool {
@@ -208,4 +258,58 @@ func (t *Table) reschedule(now time.Time) {
 	for i := range t.refresh {
 		t.refresh[i] = now.Add(mathrand.N(5 * time.Minute))
 	}
+}
+
+// dialInChecks bounds the one-off outbound checks of contacts known only
+// from their inbound connection: one per node ID per hour, at most
+// maxDialInChecks remembered.
+type dialInChecks struct {
+	mu sync.Mutex
+	at map[ID]time.Time
+}
+
+const (
+	maxDialInChecks  = 1024
+	dialInCheckAgain = time.Hour
+)
+
+// verifyDialledIn opens the outbound check of §10.2 Contacts that dialled
+// in beside the contact's inbound connection (transport.WithCheckDial); a
+// Hello there saying ROUTER and nat = 1 inserts it (ObserveOutbound). The
+// check runs in background and is never closed on this node's account.
+func (n *Node) verifyDialledIn(ctx context.Context, c Contact, connect Connect) {
+	x := &n.dialIn
+	now := time.Now()
+	x.mu.Lock()
+	if x.at == nil {
+		x.at = make(map[ID]time.Time)
+	}
+	if last, found := x.at[c.ID]; found && now.Sub(last) < dialInCheckAgain {
+		x.mu.Unlock()
+		return
+	}
+	if len(x.at) >= maxDialInChecks {
+		for id, last := range x.at {
+			if now.Sub(last) >= dialInCheckAgain {
+				delete(x.at, id)
+			}
+		}
+	}
+	if len(x.at) >= maxDialInChecks {
+		x.mu.Unlock()
+		return
+	}
+	x.at[c.ID] = now
+	x.mu.Unlock()
+	go func() {
+		check, cancel := context.WithTimeout(transport.WithCheckDial(context.WithoutCancel(ctx)), 10*time.Second)
+		defer cancel()
+		session, release, err := connect(check, c)
+		if release != nil {
+			defer release()
+		}
+		if err == nil && session != nil && session.Initiated() && session.PeerNodeID() == c.ID {
+			n.Table(c.Endpoint.Addr().Is6()).ObserveOutbound(session, time.Now())
+		}
+	}()
 }

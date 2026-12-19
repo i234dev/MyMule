@@ -176,17 +176,21 @@ func closestAnswers(candidates []*candidate, n, block int, table *Table, kind wi
 }
 
 func (n *Node) query(ctx context.Context, r *wire.KadRequest, c Contact, connect Connect) (result *wire.KadAnswer, isRouter bool, found []Contact) {
-	return n.ask(ctx, r, c, connect, false)
+	result, isRouter, found, _ = n.ask(ctx, r, c, connect, false)
+	return result, isRouter, found
 }
 
 // ask sends one KadRequest. A check dial of a table contact (§10.2
 // Maintenance) is verified by its Hello saying ROUTER and nat = 1 even if the
 // request then fails, and a check dial closed with BUSY is no failed attempt.
-func (n *Node) ask(ctx context.Context, r *wire.KadRequest, c Contact, connect Connect, check bool) (result *wire.KadAnswer, isRouter bool, found []Contact) {
+// An Error answer comes back as answerErr, a *protocol.RemoteError (review
+// K17).
+func (n *Node) ask(ctx context.Context, r *wire.KadRequest, c Contact, connect Connect, check bool) (result *wire.KadAnswer, isRouter bool, found []Contact, answerErr error) {
 	attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	session, release, err := connect(attempt, c)
-	penalty, verified := false, false
+	penalty, verified, dialled := false, false, true
+	var remote *protocol.RemoteError
 	defer func() {
 		table := n.Table(c.Endpoint.Addr().Is6())
 		switch {
@@ -194,25 +198,33 @@ func (n *Node) ask(ctx context.Context, r *wire.KadRequest, c Contact, connect C
 			table.report(c, true, time.Now())
 		case check && busyClose(err):
 		case penalty:
-			table.outcome(ctx, c, nil, err)
+			table.outcome(ctx, c, nil, err, dialled)
 		default:
-			table.outcome(ctx, c, result, err)
+			table.outcome(ctx, c, result, err, dialled)
 		}
 	}()
 	if release != nil {
 		defer release()
 	}
 	if err != nil || session == nil || session.PeerNodeID() != c.ID {
-		return nil, false, nil
+		return nil, false, nil, nil
 	}
 	observed, err := endpoint.UDP(session.RemoteAddr())
 	if err != nil || observed != c.Endpoint {
-		return nil, false, nil
+		return nil, false, nil, nil
 	}
 	table := n.Table(observed.Addr().Is6())
 	if session.Initiated() {
 		table.ObserveOutbound(session, time.Now())
 		verified = check && routerHello(session)
+	} else {
+		// The contact's own connection carries the request (§4.6). A
+		// ROUTER known only from it gets the one-off outbound check that
+		// can insert it (§10.2 Contacts that dialled in).
+		dialled = false
+		if routerHello(session) && !table.holds(c.ID) {
+			n.verifyDialledIn(ctx, c, connect)
+		}
 	}
 	reply := new(wire.KadAnswer)
 	var signed signedEncodings
@@ -227,8 +239,11 @@ func (n *Node) ask(ctx context.Context, r *wire.KadRequest, c Contact, connect C
 		}
 		return nil
 	})
+	if errors.As(err, &remote) {
+		return nil, false, nil, remote
+	}
 	if err != nil {
-		return nil, false, nil
+		return nil, false, nil, nil
 	}
 	target := ID(r.Target)
 	from := RoutingID(c.ID, observed.Addr(), n.config.Named)
@@ -236,7 +251,7 @@ func (n *Node) ask(ctx context.Context, r *wire.KadRequest, c Contact, connect C
 	for i, raw := range [][]byte{reply.Nodes4, reply.Nodes6} {
 		candidates, over, err := decodeAnswerContacts(raw, i == 1, n.config.Named)
 		if err != nil {
-			return nil, false, nil
+			return nil, false, nil, nil
 		}
 		penalty = penalty || over
 		if r.Want&(1<<i) == 0 {
@@ -259,10 +274,10 @@ func (n *Node) ask(ctx context.Context, r *wire.KadRequest, c Contact, connect C
 	if !reply.Responsible {
 		reply = &wire.KadAnswer{}
 	} else if err := n.checkResults(r, reply, signed); err != nil {
-		return nil, false, nil
+		return nil, false, nil, nil
 	}
 	hello := session.PeerHello()
-	return reply, hello.Caps&1 != 0 && hello.Nat == 1, contacts
+	return reply, hello.Caps&1 != 0 && hello.Nat == 1, contacts, nil
 }
 
 func (n *Node) checkResults(request *wire.KadRequest, reply *wire.KadAnswer, raw signedEncodings) error {
@@ -313,19 +328,29 @@ func (n *Node) checkResults(request *wire.KadRequest, reply *wire.KadAnswer, raw
 // validated like a Kad reply and never confer routing eligibility. Dials obey
 // the §11 redial back-off: a failed dial, or a connection that lasted less
 // than 60 s, delays the next dial 30 s, doubling to 10 min (review K3).
+//
+// The index node's answer is judged by §11 (review K17): Error{DENIED} is a
+// failed try; Error{BUSY} keeps the index node in use but holds requests to
+// it until retry_after, 60 s without one; a KadAnswer with responsible =
+// false is ErrIndexNotResponsible, no failed try.
 func (n *Node) QueryIndex(ctx context.Context, r *wire.KadRequest, c Contact, connect Connect) (*wire.KadAnswer, error) {
 	if r == nil || connect == nil || validateRequest(r) != nil {
 		return nil, protocol.ErrMalformed
 	}
 	x := &n.indexes
 	x.mu.Lock()
-	if !x.usable(c.ID, time.Now()) {
+	now := time.Now()
+	if !x.usable(c.ID, now) {
 		x.mu.Unlock()
 		return nil, ErrIndexBackoff
 	}
+	if until := x.dial(c.ID).busy; now.Before(until) {
+		x.mu.Unlock()
+		return nil, &IndexBusyError{Until: until}
+	}
 	x.mu.Unlock()
 	var failure error
-	answer, _, _ := n.query(ctx, r, c, func(ctx context.Context, c Contact) (*protocol.Session, func(), error) {
+	answer, _, _, err := n.ask(ctx, r, c, func(ctx context.Context, c Contact) (*protocol.Session, func(), error) {
 		session, release, err := connect(ctx, c)
 		if err == nil && (session == nil || session.PeerHello().Caps&4 == 0) {
 			err = protocol.ErrUnsupported
@@ -339,20 +364,50 @@ func (n *Node) QueryIndex(ctx context.Context, r *wire.KadRequest, c Contact, co
 		x.mu.Unlock()
 		failure = err
 		return session, release, err
-	})
+	}, false)
 	if failure != nil {
 		return nil, failure
 	}
-	if answer == nil || !answer.Responsible {
+	var remote *protocol.RemoteError
+	if errors.As(err, &remote) {
+		x.mu.Lock()
+		defer x.mu.Unlock()
+		now := time.Now()
+		switch remote.Code {
+		case wire.Error_DENIED:
+			x.failed(c.ID, now)
+			x.retryAfter(c.ID, now.Add(remote.RetryAfter))
+		case wire.Error_BUSY:
+			d := x.dial(c.ID)
+			d.busy = later(d.busy, now.Add(remote.RetryDelay(0)))
+		default:
+			x.retryAfter(c.ID, now.Add(remote.RetryAfter))
+		}
+		return nil, remote
+	}
+	if answer == nil {
+		// No valid answer on a working connection: as unreachable.
+		if ctx.Err() == nil {
+			x.mu.Lock()
+			x.failed(c.ID, time.Now())
+			x.mu.Unlock()
+		}
 		return nil, errors.New("ed3k: index did not answer")
+	}
+	if !answer.Responsible {
+		return nil, ErrIndexNotResponsible
 	}
 	return answer, nil
 }
 
-// IndexRetryAfter records an index node's retry_after (§5.6): no request to
-// it before then; a longer wait than the redial back-off wins.
-func (n *Node) IndexRetryAfter(id ID, until time.Time) {
-	n.indexes.mu.Lock()
-	defer n.indexes.mu.Unlock()
-	n.indexes.retryAfter(id, until)
+// ErrIndexNotResponsible reports a KadAnswer with responsible = false from
+// an index node: a kind it does not store, which goes to Kad (§11 Kad duty).
+var ErrIndexNotResponsible = errors.New("ed3k: index node does not store this kind")
+
+// IndexBusyError reports an index node that answered Error{BUSY}: it stays
+// in use, and the request is repeated from Until on (§11).
+type IndexBusyError struct{ Until time.Time }
+
+func (e *IndexBusyError) Error() string {
+	return "ed3k: index node busy until " + e.Until.Format(time.RFC3339)
 }

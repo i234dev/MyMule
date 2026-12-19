@@ -1,6 +1,6 @@
 # ed3k en MyMule · Cómo retomar la revisión
 
-**13 de diciembre de 2026 · Esperando la respuesta de ModderMule en Reddit.**
+**19 de diciembre de 2026 · Rondas 1 y 2 del autor y revisión interna arreglados; pendiente de responderle en el issue #4 de ed3k-spec.**
 El autor de eMuleQt pidió revisar el código antes de distribuir binarios.
 La implementación está disponible para su revisión. Todavía no consta su visto bueno.
 
@@ -89,6 +89,8 @@ los flujos manuales de ed3k. No lanzar una publicación desde esta rama.
 |---|---|---|
 | 13/12/2026 | `db2ad72` | Código fuente disponible en GitHub. A la espera del autor. |
 | 17/12/2026 | `2ec3094` → `HEAD` | Revisión del autor: ~60 hallazgos (F1 y X1 graves). Todos atendidos salvo X14, N1 parcial (bloqueado por S-K1) y N9 sin la señal offline de Kad. La spec pasa a `4e1f73e`. |
+| 19/12/2026 | `db9abef` → `ae13a0e` | Segunda revisión del autor (issue #4 de ed3k-spec): T10 (grave), T11, K17, K19, X16, N16, K18 y unos 30 menores. Todos atendidos. La spec pasa a `68fb333`. |
+| 19/12/2026 | `ae13a0e` → `7fbcefd` | Revisión interna con 5 agentes antes de contestar: 4 graves (W1 Hello en conexión perdedora, X30 slot en subidas lentas, K23 y K24 cuotas y reparto del índice) y unos 10 medios. Todos arreglados con tests. Falta confirmar el CI 50495758643 y responder al autor. |
 
 ---
 

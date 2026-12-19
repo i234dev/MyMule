@@ -3,7 +3,6 @@ package node
 import (
 	"bytes"
 	"context"
-	"errors"
 	"net"
 	"net/netip"
 	"runtime"
@@ -206,36 +205,23 @@ func TestReserveOnRelayConnectionListed(t *testing.T) {
 				t.Fatal("no inbound session at the leaf")
 			}
 			// With the higher ID the leaf's check dial loses the §4.6 tie
-			// to the relay's connection before its Hello. It verifies once
-			// protocol.Dial finishes the Hello there (review W1); until
-			// then the slot is held, unlisted, and retried later.
-			reserve := func() error {
-				err := leaf.ReserveRelay(ctx, relayAddr)
-				if errors.Is(err, errRelayUnverified) && !leafLower {
-					return nil
-				}
-				return err
-			}
-			if err := reserve(); err != nil {
+			// to the relay's connection; protocol.Dial still finishes its
+			// Hello there (review W1), so the relay is verified either way.
+			if err := leaf.ReserveRelay(ctx, relayAddr); err != nil {
 				t.Fatal(err)
 			}
-			verified := leaf.ReserveRelay(ctx, relayAddr) == nil
 			time.Sleep(100 * time.Millisecond)
 			base := runtime.NumGoroutine()
 			for range 50 {
-				if err := reserve(); err != nil {
+				if err := leaf.ReserveRelay(ctx, relayAddr); err != nil {
 					t.Fatal(err)
 				}
 			}
 			if len(leaf.relays.Sessions(relayAddr.ID)) == 0 {
 				t.Fatal("no reservation held")
 			}
-			r4, _ := listRelays(leaf.heldRelays(), true, false)
-			if verified && (len(r4) != 1 || r4[0] != relayAddr) || !verified && len(r4) != 0 {
-				t.Fatalf("relay listing %v, verified %v", r4, verified)
-			}
-			if !verified {
-				t.Log("check dial beside the relay's connection failed (review W1): relay not listed")
+			if r4, _ := listRelays(leaf.heldRelays(), true, false); len(r4) != 1 || r4[0] != relayAddr {
+				t.Fatalf("relay listing %v", r4)
 			}
 			if grown := runtime.NumGoroutine() - base; grown >= 20 {
 				t.Fatalf("goroutines grew by %d over 50 ReserveRelay calls", grown)

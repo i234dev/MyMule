@@ -41,26 +41,30 @@ type Table struct {
 	retired     map[netip.Prefix]retiredHost
 	adopted     bool
 	learned     map[ID]learnedContact
+	dialedIn    map[ID]time.Time // first learned from a connection it opened (§10.2)
 	// OnOnline, if set, is called (outside the table's lock) when the
 	// family leaves offline (§10.2 Own network down). Set it before use.
 	OnOnline func()
 }
 
-// learnedContact remembers how a node ID was first learned: from a
-// connection it opened (dialled-in, §10.2) or otherwise.
+// learnedContact remembers that a node ID was first learned otherwise than
+// from a connection it opened: from an answer or a seed list.
 type learnedContact struct {
-	dialedIn bool
-	at       time.Time
+	at time.Time
 }
 
 const (
 	maxLearned  = 8192
 	learnedLife = 6 * time.Hour
+	// Dialled-in marks are kept without a time limit, apart from answers'
+	// sightings (review K2): only completed inbound handshakes add one, so
+	// only another dial-in can push the oldest out once this many are held.
+	maxDialedIn = 1 << 16
 )
 
 // NewTable creates a routing table for one family, initially based on the node ID.
 func NewTable(id ID, ipv6, named bool) *Table {
-	return &Table{lastReply: time.Now(), failedSites: make(map[netip.Prefix]bool), id: id, self: id, ipv6: ipv6, named: named, retired: make(map[netip.Prefix]retiredHost), learned: make(map[ID]learnedContact)}
+	return &Table{lastReply: time.Now(), failedSites: make(map[netip.Prefix]bool), id: id, self: id, ipv6: ipv6, named: named, retired: make(map[netip.Prefix]retiredHost), learned: make(map[ID]learnedContact), dialedIn: make(map[ID]time.Time)}
 }
 
 // SetAddress re-buckets contacts after adopting an address in this family.
@@ -95,9 +99,28 @@ func (t *Table) Own() (ID, bool) {
 }
 
 // learn records how a node ID was first learned. Later sightings do not
-// change it: a contact first named by an answer stays not dialled-in.
+// change it: a contact first named by an answer stays not dialled-in, and a
+// dialled-in mark is never undone by a later answer (review K2).
 func (t *Table) learn(id ID, dialedIn bool, now time.Time) {
+	if _, marked := t.dialedIn[id]; marked {
+		return
+	}
 	if old, found := t.learned[id]; found && now.Sub(old.at) < learnedLife {
+		return
+	}
+	if dialedIn {
+		delete(t.learned, id)
+		if len(t.dialedIn) >= maxDialedIn {
+			var oldest ID
+			var at time.Time
+			for k, v := range t.dialedIn {
+				if at.IsZero() || v.Before(at) {
+					oldest, at = k, v
+				}
+			}
+			delete(t.dialedIn, oldest)
+		}
+		t.dialedIn[id] = now
 		return
 	}
 	if len(t.learned) >= maxLearned {
@@ -114,7 +137,7 @@ func (t *Table) learn(id ID, dialedIn bool, now time.Time) {
 			delete(t.learned, oldest)
 		}
 	}
-	t.learned[id] = learnedContact{dialedIn, now}
+	t.learned[id] = learnedContact{now}
 }
 
 // Learned records node IDs this node learned from answers or seed lists.
@@ -191,8 +214,7 @@ func (t *Table) ObserveOutbound(session *protocol.Session, now time.Time) bool {
 			return false
 		}
 	}
-	learned, found := t.learned[id]
-	dialedIn := found && learned.dialedIn && now.Sub(learned.at) < learnedLife
+	_, dialedIn := t.dialedIn[id]
 	entry := tableEntry{due: refreshAfter(now), contact: Contact{id, ep}, dialedIn: dialedIn}
 	if i < 0 {
 		return t.insert(entry)

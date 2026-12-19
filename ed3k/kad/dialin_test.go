@@ -186,3 +186,29 @@ func TestCheckDialHelloVerifies(t *testing.T) {
 		}
 	}
 }
+
+// Review K2: the dialled-in mark outlives 6 h and a flood of node IDs
+// learned from answers.
+func TestDialledInMarkKept(t *testing.T) {
+	router := &wire.Hello{Caps: 1, Nat: 1}
+	self := newPeerSide(t, router)
+	table := NewTable(self.key.NodeID(), false, true)
+	now := time.Now()
+	in := newPeerSide(t, router)
+	inbound := dialIn(t, in, self, router)
+	table.ObserveInbound(inbound, now)
+	inbound.Close()
+	later := now.Add(7 * time.Hour)
+	var flood []Contact
+	for i := range maxLearned + 10 {
+		flood = append(flood, Contact{ID: ID{0xff, byte(i), byte(i >> 8)}})
+	}
+	table.Learned(flood, later)
+	table.Learned([]Contact{in.contact}, later)
+	if !table.ObserveOutbound(dialOut(t, self, in), later) {
+		t.Fatal("verified contact not inserted")
+	}
+	if e, ok := entryOf(table, in.contact.ID); !ok || !e.dialedIn {
+		t.Fatal("dial-in mark forgotten")
+	}
+}

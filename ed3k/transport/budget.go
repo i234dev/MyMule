@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"mymule/ed3k/identity"
@@ -83,7 +84,9 @@ func (g *streamGate) context() context.Context {
 }
 
 type connectionLink struct {
+	budget   *connectionBudget
 	conn     *quic.Conn
+	handle   atomic.Pointer[Conn] // set once Dial or Accept hands it out
 	peer     peerFamily
 	incoming bool
 	opened   time.Time
@@ -367,7 +370,7 @@ func (b *connectionBudget) connect(qc *quic.Conn, id [identity.NodeIDSize]byte, 
 		return nil, ErrPeerConnected
 	}
 
-	link := &connectionLink{conn: qc, peer: peer, incoming: incoming, opened: now, lost: make(chan struct{})}
+	link := &connectionLink{budget: b, conn: qc, peer: peer, incoming: incoming, opened: now, lost: make(chan struct{})}
 	link.open.start(qc.Context())
 	link.accept.start(qc.Context())
 	b.live[qc] = link
@@ -429,6 +432,30 @@ func (b *connectionBudget) lookup(qc *quic.Conn) *connectionLink {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.live[qc]
+}
+
+// current returns the handed-out connection new exchanges with the peer go
+// on in its family: the kept one, whichever side opened it.
+func (b *connectionBudget) current(peer peerFamily) *Conn {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if link := alive(b.primary[peer]); link != nil {
+		return link.handle.Load()
+	}
+	return nil
+}
+
+// PeerConn returns the connection this transport keeps with the peer in one
+// address family, whichever side opened it (§4.6: it carries the requests of
+// both sides), once Dial or Listener.Accept has handed it out. It is never
+// a losing duplicate, except one serving again because the kept connection
+// closed first. Nil when there is none, when it is still in the accept
+// queue, or without a connection budget (plain interop transports).
+func (t *Transport) PeerConn(id [identity.NodeIDSize]byte, ipv4 bool) *Conn {
+	if t.budget == nil {
+		return nil
+	}
+	return t.budget.current(peerFamily{id, ipv4})
 }
 
 // drain closes a losing duplicate with CLOSED once no exchange is open on

@@ -192,5 +192,7 @@ func exchangeHello(ctx context.Context, conn *transport.Conn, template *wire.Hel
 	// The peer's Hello is already available. Finish the stream independently
 	// of the others, using the existing deadline if its FIN is still in flight.
 	go finishRead(stream)
-	return &Session{conn: conn, peer: peer, initiated: initiator, bodies: bodies}, nil
+	session := &Session{conn: conn, peer: peer, initiated: initiator, bodies: bodies}
+	conn.Attach(session) // found by PeerSession and Kept
+	return session, nil
 }

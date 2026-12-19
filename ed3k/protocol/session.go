@@ -68,6 +68,73 @@ func (s *Session) Ping() { s.conn.Ping() }
 // Close ends the connection with CLOSED.
 func (s *Session) Close() error { return s.conn.Close(transport.CodeClosed, "") }
 
+// Superseded is closed once this session's connection lost to a duplicate
+// in its family (§4.6): see transport.Conn.Superseded. The node that opened
+// a file stream or another exchange meant to stay open here opens it anew
+// on Kept at once; a leaf repeats its Relay{reserve} there. Nil channel (never
+// closed) for a connection outside the budget.
+func (s *Session) Superseded() <-chan struct{} { return s.conn.Superseded() }
+
+// ErrNotSuperseded is returned by Kept for a session that has not lost.
+var ErrNotSuperseded = errors.New("ed3k: session has not lost to a duplicate")
+
+// keptPoll is how often Kept looks for the kept session's Hello.
+const keptPoll = 20 * time.Millisecond
+
+// Kept waits until the session on the connection kept in place of this one
+// (§4.6) has exchanged Hello, and returns it. It fails with
+// ErrNotSuperseded while this session has not lost, with
+// transport.ErrConnectionDraining once neither connection is usable for
+// the move (this one closed, or the kept one closed and this one serves
+// again: go on here), or with ctx's cause.
+func (s *Session) Kept(ctx context.Context) (*Session, error) {
+	lost := s.conn.Superseded()
+	if lost == nil {
+		return nil, ErrNotSuperseded
+	}
+	select {
+	case <-lost:
+	default:
+		return nil, ErrNotSuperseded
+	}
+	ticker := time.NewTicker(keptPoll)
+	defer ticker.Stop()
+	for {
+		if kept := s.conn.Kept(); kept != nil {
+			if session, _ := kept.Attached().(*Session); session != nil && session.Context().Err() == nil {
+				return session, nil
+			}
+		} else if s.conn.Current() || s.conn.Context().Err() != nil {
+			return nil, transport.ErrConnectionDraining
+		}
+		select {
+		case <-ctx.Done():
+			return nil, context.Cause(ctx)
+		case <-ticker.C:
+		}
+	}
+}
+
+// Current reports whether this session's connection is the one kept with
+// the peer in its family (see transport.Conn.Current).
+func (s *Session) Current() bool { return s.conn.Current() }
+
+// PeerSession returns the live session on the connection t keeps with the
+// peer in one address family, whichever side opened it (§4.6, §10.2: a
+// KadRequest goes over an inbound connection too). Nil when there is none or
+// its Hello exchange has not finished.
+func PeerSession(t *transport.Transport, id [identity.NodeIDSize]byte, ipv4 bool) *Session {
+	conn := t.PeerConn(id, ipv4)
+	if conn == nil {
+		return nil
+	}
+	session, _ := conn.Attached().(*Session)
+	if session == nil || session.Context().Err() != nil {
+		return nil
+	}
+	return session
+}
+
 // RemoteError is an Error answer from the peer (§5.6).
 type RemoteError struct {
 	Code       wire.Error_Code

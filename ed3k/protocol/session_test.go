@@ -391,3 +391,76 @@ func TestDialRejectsNonHelloAnswer(t *testing.T) {
 	}
 	requireCloseCode(t, ctx, conn, transport.CodeProtocol)
 }
+
+// Review T11 and K19: PeerSession finds the session on the kept connection in
+// either direction, and a session that lost to a duplicate (§4.6) names the
+// kept one through Kept.
+func TestPeerSessionAndKept(t *testing.T) {
+	ctx := testContext(t)
+	newKeyed := func(key *identity.NodeKey) *transport.Transport {
+		pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = pc.Close() })
+		tr, err := transport.NewTransport(pc, key, transport.Config{NetworkName: "protocol-tests"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = tr.Close() })
+		return tr
+	}
+	lowerKey, _ := identity.GenerateNodeKey()
+	higherKey, _ := identity.GenerateNodeKey()
+	lowerID, higherID := lowerKey.NodeID(), higherKey.NodeID()
+	if bytes.Compare(lowerID[:], higherID[:]) > 0 {
+		lowerKey, higherKey, lowerID, higherID = higherKey, lowerKey, higherID, lowerID
+	}
+	higher := newKeyed(higherKey)
+	l := testListener(t, higher)
+	accepted := make(chan *Session, 2)
+	go func() {
+		for {
+			s, err := l.Accept(ctx)
+			if err != nil {
+				return
+			}
+			accepted <- s
+		}
+	}()
+	lower := newKeyed(lowerKey)
+	lowerLn := testListener(t, lower)
+	old, err := Dial(ctx, higher, lowerLn.Addr().(*net.UDPAddr), lowerID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if PeerSession(higher, lowerID, true) != old {
+		t.Fatal("PeerSession misses the outbound session")
+	}
+	if _, err := old.Kept(ctx); !errors.Is(err, ErrNotSuperseded) {
+		t.Fatalf("Kept before losing: %v", err)
+	}
+	// The lower node restarts and dials: the tie rule keeps its connection.
+	restarted := newKeyed(lowerKey)
+	fresh, err := Dial(ctx, restarted, l.Addr().(*net.UDPAddr), higherID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inbound := <-accepted
+	kept, err := old.Kept(ctx)
+	if err != nil || kept != inbound {
+		t.Fatalf("Kept: %v", err)
+	}
+	if old.Current() || !inbound.Current() {
+		t.Fatal("Current")
+	}
+	if PeerSession(higher, lowerID, true) != inbound || PeerSession(higher, lowerID, false) != nil {
+		t.Fatal("PeerSession misses the inbound session")
+	}
+	select {
+	case <-old.Superseded():
+	default:
+		t.Fatal("Superseded not closed")
+	}
+	_ = fresh
+}

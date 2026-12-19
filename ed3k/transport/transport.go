@@ -234,11 +234,13 @@ func (l *Listener) Accept(ctx context.Context) (*Conn, error) {
 			continue // OnRejected fires: a.accepted is still false
 		}
 		c.named = l.t.cfg.NetworkName != ""
+		c.incoming = true
 		if l.t.budget != nil {
 			c.link = l.t.budget.lookup(qc)
 			if c.link == nil {
 				continue // It closed while waiting in the accept queue.
 			}
+			c.link.handle.Store(c)
 		}
 		if a != nil {
 			a.accepted.Store(true)
@@ -349,6 +351,7 @@ func (t *Transport) dialTLS(ctx context.Context, addr *net.UDPAddr, expected [id
 			qc.CloseWithError(code, "")
 			return nil, err
 		}
+		c.link.handle.Store(c)
 	}
 	return c, nil
 }

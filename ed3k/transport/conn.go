@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"net"
+	"sync/atomic"
 	"time"
 
 	"mymule/ed3k/identity"
@@ -25,7 +26,11 @@ type Conn struct {
 	link        *connectionLink
 	handshakeAt time.Time
 	named       bool
+	incoming    bool
+	attached    atomic.Value // attachment
 }
+
+type attachment struct{ v any }
 
 // newConn wraps a QUIC connection once its handshake completed; only then is
 // the peer key read (rule 9).
@@ -65,6 +70,52 @@ func (c *Conn) Superseded() <-chan struct{} {
 		return nil
 	}
 	return c.link.lost
+}
+
+// Kept returns, once this connection lost to a duplicate (Superseded is
+// closed), the connection kept for the same peer and address family, for the
+// opener of a file stream or other long exchange to open it anew there. It
+// returns nil while this connection has not lost, when the kept connection
+// closed (this one then serves again), or while the kept one is still
+// waiting in the accept queue: callers retry shortly. The result never
+// equals c.
+func (c *Conn) Kept() *Conn {
+	if c.link == nil {
+		return nil
+	}
+	select {
+	case <-c.link.lost:
+	default:
+		return nil
+	}
+	if kept := c.link.budget.current(c.link.peer); kept != c {
+		return kept
+	}
+	return nil
+}
+
+// Current reports whether c is, now, the connection kept with its peer in
+// its family: the one new exchanges go on. A losing duplicate is not, unless
+// it serves again because the kept one closed first. A closed connection is
+// not; one outside the budget always is while open.
+func (c *Conn) Current() bool {
+	if c.qc.Context().Err() != nil {
+		return false
+	}
+	return c.link == nil || c.link.budget.current(c.link.peer) == c
+}
+
+// Incoming reports whether the peer opened this connection.
+func (c *Conn) Incoming() bool { return c.incoming }
+
+// Attach stores one value with the connection, e.g. the session built on it,
+// for whoever finds the connection through Transport.PeerConn or Kept.
+func (c *Conn) Attach(v any) { c.attached.Store(attachment{v}) }
+
+// Attached returns the value given to Attach, or nil.
+func (c *Conn) Attached() any {
+	a, _ := c.attached.Load().(attachment)
+	return a.v
 }
 
 // HandshakeTime returns when the authenticated QUIC handshake completed.

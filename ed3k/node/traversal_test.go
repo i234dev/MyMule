@@ -159,3 +159,25 @@ func TestUnaskedConnectionsMakeOpen(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// Review N20, §9.5 step 4: the obfuscation layer tells the dialler that a
+// QUIC packet of the dialled peer arrived from its address.
+func TestDialAnsweredSignal(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	client, _ := testNode(t, false)
+	_, server := testNode(t, false)
+	before := time.Now()
+	if client.socket.dialAnswered(server.Endpoint, server.ID, before) {
+		t.Fatal("answered before any dial")
+	}
+	if _, err := client.Connect(ctx, server); err != nil {
+		t.Fatal(err)
+	}
+	if !client.socket.dialAnswered(server.Endpoint, server.ID, before) {
+		t.Fatal("no packet of the dialled peer seen")
+	}
+	if client.socket.dialAnswered(server.Endpoint, kad.ID{1}, before) {
+		t.Fatal("packet counted for another peer")
+	}
+}

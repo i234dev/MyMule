@@ -82,7 +82,7 @@ func Start(pc net.PacketConn, key *identity.NodeKey, config Config) (*Node, erro
 		return nil, errors.New("ed3k node: nil UDP socket")
 	}
 	config.Indexes = append([]kad.Contact(nil), config.Indexes...)
-	socket := &trackedSocket{PacketConn: pc, sent: make(map[netip.Prefix]time.Time)}
+	socket := &trackedSocket{PacketConn: pc, sent: make(map[netip.Prefix]time.Time), named: config.NetworkName != ""}
 	tr, err := transport.NewTransport(socket, key, transport.Config{LegacyUDP: config.LegacyUDP, NetworkName: config.NetworkName, Index: config.Index, KnownIndex: func(id kad.ID) bool {
 		return slices.ContainsFunc(config.Indexes, func(c kad.Contact) bool { return c.ID == id })
 	}})

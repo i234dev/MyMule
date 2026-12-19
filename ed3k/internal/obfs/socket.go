@@ -233,6 +233,14 @@ func (s *Socket) complete(source netip.AddrPort, id [identity.ObfIDSize]byte, di
 	}); ok {
 		listener.Unmasked(source, now)
 	}
+	// A datagram under a dial's key (§4.5 step 1) is a QUIC packet from the
+	// dialled peer, never a PROBE: §9.5 step 4 restarts a punch dial only
+	// while none arrived.
+	if listener, ok := s.PacketConn.(interface {
+		DialAnswered(netip.AddrPort, [identity.ObfIDSize]byte, time.Time)
+	}); ok && direction == fromAcceptor {
+		listener.DialAnswered(source, id, now)
+	}
 	switch k {
 	case fragment:
 		return s.incoming.add(fragmentKey{source, id, direction, body[0]}, int(body[1]>>4), int(body[1]&15), body[2:], n, now)

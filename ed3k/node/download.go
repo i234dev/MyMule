@@ -75,7 +75,8 @@ type sourcePeer struct {
 }
 
 // sourcePeers groups direct endpoints and relay routes by node ID, in the
-// order found, among the first 48 contacts.
+// order found, among the first 48 contacts; at most relaysPerPeer relays
+// each.
 func sourcePeers(self kad.ID, contacts []kad.Contact, routes []relayRoute) []*sourcePeer {
 	var out []*sourcePeer
 	byID := map[kad.ID]*sourcePeer{}
@@ -100,7 +101,9 @@ func sourcePeers(self kad.ID, contacts []kad.Contact, routes []relayRoute) []*so
 		if r.target == self {
 			continue
 		}
-		if p := get(r.target); !slices.Contains(p.relays, r.via) {
+		// Relays of one peer merged over its records stay bounded: a
+		// forged record cannot add Punches to every try (review N22).
+		if p := get(r.target); len(p.relays) < relaysPerPeer && !slices.Contains(p.relays, r.via) {
 			p.relays = append(p.relays, r.via)
 		}
 	}

@@ -61,7 +61,7 @@ func TestRejectUnsafeSeed(t *testing.T) {
 	}
 	ip := netip.MustParseAddr("127.0.0.1")
 	n.socket.mu.Lock()
-	n.socket.sent[host(ip)] = time.Now()
+	n.socket.sent[n.socket.host(ip)] = time.Now()
 	n.socket.mu.Unlock()
 	if n.socket.fresh(ip, time.Now()) {
 		t.Fatal("outbound NAT mapping used as evidence")

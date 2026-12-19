@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"mymule/ed3k/identity"
 	"mymule/ed3k/internal/endpoint"
 	"mymule/ed3k/kad"
 	"mymule/ed3k/nat"
@@ -25,19 +26,26 @@ type trackedSocket struct {
 	unasked   map[netip.Prefix]time.Time // first datagram from a host we had not sent to in 60 min
 	saturated time.Time
 	routing   *kad.Node
+	named     bool                  // named network: a private IPv6 address is its own host (§9.2)
+	answers   map[dialKey]time.Time // last QUIC packet per dialled address and peer
 }
 
-func host(ip netip.Addr) netip.Prefix {
+// host is the host address of ip (IPv4 /32, IPv6 /64); in a named network
+// a private address is its own host (§9.2, review N25).
+func (s *trackedSocket) host(ip netip.Addr) netip.Prefix {
 	bits := 32
 	if ip.Is6() {
 		bits = 64
+		if s.named && endpoint.Private(ip) {
+			bits = 128
+		}
 	}
 	return netip.PrefixFrom(ip, bits).Masked()
 }
 
 func (s *trackedSocket) WriteTo(data []byte, addr net.Addr) (int, error) {
 	if ep, err := endpoint.UDP(addr); err == nil {
-		key := host(ep.Addr())
+		key := s.host(ep.Addr())
 		s.mu.Lock()
 		now := time.Now()
 		if _, exists := s.sent[key]; exists || len(s.sent) < 32768 {
@@ -60,7 +68,7 @@ func (s *trackedSocket) WriteTo(data []byte, addr net.Addr) (int, error) {
 func (s *trackedSocket) fresh(ip netip.Addr, now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return !now.Before(s.saturated) && now.Sub(s.sent[host(ip)]) > time.Hour
+	return !now.Before(s.saturated) && now.Sub(s.sent[s.host(ip)]) > time.Hour
 }
 
 type probeSchedule struct {
@@ -176,8 +184,8 @@ func (n *Node) noteInbound(s *protocol.Session) {
 func (s *trackedSocket) wasUnasked(ip netip.Addr, now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	at, ok := s.unasked[host(ip)]
-	delete(s.unasked, host(ip))
+	at, ok := s.unasked[s.host(ip)]
+	delete(s.unasked, s.host(ip))
 	return ok && now.Sub(at) <= time.Minute && !now.Before(s.saturated)
 }
 
@@ -241,7 +249,7 @@ func (s *trackedSocket) SetWriteBuffer(size int) error {
 
 func (s *trackedSocket) Unmasked(source netip.AddrPort, now time.Time) {
 	s.routing.Table(source.Addr().Is6()).Activity(source, now)
-	key := host(source.Addr())
+	key := s.host(source.Addr())
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if last, ok := s.sent[key]; ok && now.Sub(last) <= time.Hour {
@@ -263,4 +271,39 @@ func (s *trackedSocket) Unmasked(source netip.AddrPort, now time.Time) {
 	if _, ok := s.unasked[key]; !ok {
 		s.unasked[key] = now
 	}
+}
+
+type dialKey struct {
+	source netip.AddrPort
+	peer   [identity.ObfIDSize]byte
+}
+
+// DialAnswered is called by the obfuscation layer for every datagram under
+// a dial's key (§4.5 step 1): a QUIC packet of that peer, never a PROBE.
+func (s *trackedSocket) DialAnswered(source netip.AddrPort, peer [identity.ObfIDSize]byte, now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.answers == nil {
+		s.answers = make(map[dialKey]time.Time)
+	}
+	key := dialKey{source, peer}
+	if _, ok := s.answers[key]; !ok && len(s.answers) >= 4096 {
+		for k, at := range s.answers {
+			if now.Sub(at) > time.Minute {
+				delete(s.answers, k)
+			}
+		}
+		if len(s.answers) >= 4096 {
+			clear(s.answers) // a lost entry only lets a dial restart
+		}
+	}
+	s.answers[key] = now
+}
+
+// dialAnswered reports that a QUIC packet of peer arrived from ep since.
+func (s *trackedSocket) dialAnswered(ep netip.AddrPort, peer kad.ID, since time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	at, ok := s.answers[dialKey{ep, identity.ObfID(peer)}]
+	return ok && !at.Before(since)
 }

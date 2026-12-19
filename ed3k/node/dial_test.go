@@ -24,7 +24,6 @@ var testTiming = dialTiming{
 	relayDial:   time.Second,
 	answerWait:  400 * time.Millisecond,
 	probeWindow: 300 * time.Millisecond,
-	restartAge:  50 * time.Millisecond,
 	tries:       3,
 	mark:        30 * time.Minute,
 }
@@ -46,6 +45,7 @@ type fakeNet struct {
 	punches []punchCall
 	answer  func(relay kad.Contact, nonce uint64) ([]netip.AddrPort, error)
 	probes  map[uint64]chan transport.Probe
+	shared  map[netip.AddrPort]bool // dials that reuse another caller's session
 }
 
 type punchCall struct {
@@ -55,23 +55,24 @@ type punchCall struct {
 }
 
 func newFakeNet() *fakeNet {
-	return &fakeNet{start: time.Now(), succeed: map[netip.AddrPort]time.Duration{}, probes: map[uint64]chan transport.Probe{}}
+	return &fakeNet{start: time.Now(), succeed: map[netip.AddrPort]time.Duration{}, probes: map[uint64]chan transport.Probe{}, shared: map[netip.AddrPort]bool{}}
 }
 
 func (f *fakeNet) dialer() *dialer {
 	book := &traversal{timing: testTiming, marks: map[kad.ID]punchMark{}, retryAfter: map[[2]kad.ID]time.Time{}}
 	return &dialer{
 		timing: testTiming,
-		dial: func(ctx context.Context, c kad.Contact) (*protocol.Session, error) {
+		dial: func(ctx context.Context, c kad.Contact) (*protocol.Session, bool, error) {
 			e := &dialEvent{ep: c.Endpoint, at: time.Now()}
 			f.mu.Lock()
 			f.events = append(f.events, e)
 			delay, ok := f.succeed[c.Endpoint]
+			owned := !f.shared[c.Endpoint]
 			f.mu.Unlock()
 			if ok {
 				select {
 				case <-time.After(delay):
-					return &protocol.Session{}, nil
+					return &protocol.Session{}, owned, nil
 				case <-ctx.Done():
 				}
 			} else {
@@ -80,7 +81,7 @@ func (f *fakeNet) dialer() *dialer {
 			f.mu.Lock()
 			e.cancelled = time.Now()
 			f.mu.Unlock()
-			return nil, ctx.Err()
+			return nil, false, ctx.Err()
 		},
 		punch: func(ctx context.Context, relay kad.Contact, target kad.ID, nonce uint64) ([]netip.AddrPort, error) {
 			f.mu.Lock()
@@ -266,22 +267,70 @@ func TestPunchBusyAndTries(t *testing.T) {
 }
 
 // §9.5 step 4: an attempt already dialling an answer address restarts when
-// the answer arrives, so its Initials fall into T's PROBE window.
+// the answer arrives only if no QUIC packet of T arrived on it, whatever its
+// age (review N20).
 func TestPunchRestartsStaleAttempt(t *testing.T) {
+	for _, answered := range []bool{false, true} {
+		f := newFakeNet()
+		f.answer = func(kad.Contact, uint64) ([]netip.AddrPort, error) {
+			f.mu.Lock()
+			f.succeed[ep4a] = 0
+			f.mu.Unlock()
+			return []netip.AddrPort{ep4a}, nil
+		}
+		d := f.dialer()
+		d.timing.relayAfter = 10 * time.Millisecond // a young attempt
+		d.timing.answerWait = 100 * time.Millisecond
+		d.timing.tries = 1
+		d.answered = func(ep netip.AddrPort, id kad.ID, since time.Time) bool {
+			return answered && ep == ep4a && id == peer
+		}
+		_, err := d.connect(t.Context(), peer, []netip.AddrPort{ep4a}, []kad.Contact{relA})
+		f.mu.Lock()
+		dials, cancelled := len(f.events), !f.events[0].cancelled.IsZero()
+		f.mu.Unlock()
+		switch {
+		case !answered && (err != nil || dials < 2 || !cancelled):
+			t.Fatalf("attempt with no packet from T not restarted: %d dials, %v", dials, err)
+		case answered && dials != 1:
+			t.Fatalf("progressing attempt restarted: %d dials", dials)
+		}
+	}
+}
+
+// Review N16, §9.5 step 5 All relays skipped: when every relay of T has an
+// active (R, T) retry_after, no try takes place and T gets no 30 min mark.
+func TestPunchAllRelaysSkipped(t *testing.T) {
 	f := newFakeNet()
 	f.answer = func(kad.Contact, uint64) ([]netip.AddrPort, error) {
-		f.mu.Lock()
-		f.succeed[ep4a] = 0
-		f.mu.Unlock()
-		return []netip.AddrPort{ep4a}, nil
+		return nil, &protocol.RemoteError{Code: wire.Error_BUSY, RetryAfter: time.Hour}
 	}
-	if _, err := f.dialer().connect(t.Context(), peer, []netip.AddrPort{ep4a}, []kad.Contact{relA}); err != nil {
-		t.Fatal(err)
+	d := f.dialer()
+	_, err := d.connect(t.Context(), peer, nil, []kad.Contact{relA, relB})
+	var remote *protocol.RemoteError
+	if errors.Is(err, ErrUnreachable) || !errors.As(err, &remote) || remote.Code != wire.Error_BUSY || remote.RetryAfter < 59*time.Minute {
+		t.Fatalf("all relays BUSY: %v", err)
 	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if len(f.events) != 2 || f.events[0].cancelled.IsZero() {
-		t.Fatalf("stale attempt not restarted: %d dials", len(f.events))
+	if len(f.punches) != 2 {
+		t.Fatalf("%d punches, want one per relay", len(f.punches))
+	}
+	if d.book.marked(peer, 0, time.Now()) {
+		t.Fatal("T marked unreachable after its relays were all skipped")
+	}
+}
+
+// Review N22: at most 4 relays are asked per try.
+func TestPunchRelaysPerTry(t *testing.T) {
+	f := newFakeNet()
+	d := f.dialer()
+	d.timing.tries = 1
+	var relays []kad.Contact
+	for i := range 8 {
+		relays = append(relays, kad.Contact{ID: kad.ID{0xc0, byte(i)}, Endpoint: netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 2, byte(i + 1)}), 1)})
+	}
+	d.connect(t.Context(), peer, nil, relays)
+	if len(f.punches) != relaysPerTry {
+		t.Fatalf("%d relays asked in one try", len(f.punches))
 	}
 }
 
@@ -290,10 +339,23 @@ func TestDialClosesSecondWinner(t *testing.T) {
 	f := newFakeNet()
 	d := f.dialer()
 	r := d.newRace(t.Context(), peer)
-	first, second := &protocol.Session{}, &protocol.Session{}
-	r.win(first)
-	r.win(second)
+	first, second, shared := &protocol.Session{}, &protocol.Session{}, &protocol.Session{}
+	r.win(first, true)
+	r.win(second, true)
+	r.win(shared, false) // review N21: reused through Connect, not the race's
 	if got := <-r.won; got != first || len(f.dropped) != 1 || f.dropped[0] != second {
-		t.Fatal("second handshake not closed")
+		t.Fatal("second handshake not closed, or a shared session closed")
+	}
+}
+
+// Review N22: relays of one peer merged over several records stay bounded.
+func TestSourcePeersBoundRelays(t *testing.T) {
+	var routes []relayRoute
+	for i := range 48 {
+		routes = append(routes, relayRoute{target: peer, via: kad.Contact{ID: kad.ID{0xd0, byte(i)}, Endpoint: netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 3, byte(i + 1)}), 1)}})
+	}
+	peers := sourcePeers(kad.ID{1}, nil, routes)
+	if len(peers) != 1 || len(peers[0].relays) != relaysPerPeer {
+		t.Fatalf("merged relays: %d", len(peers[0].relays))
 	}
 }

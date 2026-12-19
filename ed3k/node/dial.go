@@ -30,7 +30,6 @@ type dialTiming struct {
 	relayDial   time.Duration // connecting to one relay
 	answerWait  time.Duration // try failed without handshake after the relay's answer (§9.5 step 5)
 	probeWindow time.Duration // a PROBE counts until this long after the answer (§9.5 step 4)
-	restartAge  time.Duration // an attempt to an answer address older than this restarts (§9.5 step 4)
 	tries       int
 	mark        time.Duration
 }
@@ -42,7 +41,6 @@ var defaultTiming = dialTiming{
 	relayDial:   5 * time.Second,
 	answerWait:  8 * time.Second,
 	probeWindow: 5 * time.Second,
-	restartAge:  time.Second,
 	tries:       3,
 	mark:        30 * time.Minute,
 }
@@ -126,23 +124,54 @@ func (t *traversal) busy(relay, target kad.ID, wait time.Duration, now time.Time
 	t.retryAfter[[2]kad.ID{relay, target}] = now.Add(min(max(wait, time.Second), time.Hour))
 }
 
+// skippedUntil returns when the first active (R, T) retry_after of relays
+// ends, zero if one of them has none.
+func (t *traversal) skippedUntil(relays []kad.Contact, target kad.ID, now time.Time) time.Time {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var first time.Time
+	for _, r := range relays {
+		until, ok := t.retryAfter[[2]kad.ID{r.ID, target}]
+		if !ok || !now.Before(until) {
+			return time.Time{}
+		}
+		if first.IsZero() || until.Before(first) {
+			first = until
+		}
+	}
+	return first
+}
+
+// Relays asked per try at most, and relays of one peer kept from its
+// records (review N22): a Peer record lists at most 2 per family (§9.4),
+// so forged records cannot multiply the Punches of one try.
+const (
+	relaysPerTry  = 4
+	relaysPerPeer = 4
+)
+
 // dialer runs the dial race of §8.3 and the punch tries of §9.5 over
 // injected operations, so the timing can be tested without a network.
 type dialer struct {
 	timing dialTiming
-	dial   func(context.Context, kad.Contact) (*protocol.Session, error)
+	// dial connects to one address; owned reports that this call opened
+	// the session rather than reusing one another caller holds.
+	dial   func(context.Context, kad.Contact) (s *protocol.Session, owned bool, err error)
 	punch  func(ctx context.Context, relay kad.Contact, target kad.ID, nonce uint64) ([]netip.AddrPort, error)
 	expect func(nonce uint64) (<-chan transport.Probe, func(), bool)
 	drop   func(*protocol.Session)
-	named  bool
-	book   *traversal
-	own    func() uint64
+	// answered reports that a QUIC packet of peer arrived from ep since
+	// (§9.5 step 4); nil: none known.
+	answered func(ep netip.AddrPort, peer kad.ID, since time.Time) bool
+	named    bool
+	book     *traversal
+	own      func() uint64
 }
 
 func (n *Node) dialer() *dialer {
 	return &dialer{
 		timing: n.traversal.timing,
-		dial:   n.Connect,
+		dial:   n.dialOwned,
 		punch: func(ctx context.Context, relay kad.Contact, target kad.ID, nonce uint64) ([]netip.AddrPort, error) {
 			connect, cancel := context.WithTimeout(ctx, n.traversal.timing.relayDial)
 			s, err := n.Connect(connect, relay)
@@ -152,12 +181,40 @@ func (n *Node) dialer() *dialer {
 			}
 			return n.relays.Punch(ctx, s, target, nonce)
 		},
-		expect: func(nonce uint64) (<-chan transport.Probe, func(), bool) { return n.traversal.inbox.Expect(nonce, 8) },
-		drop:   func(s *protocol.Session) { s.Close() },
-		named:  n.config.NetworkName != "",
-		book:   &n.traversal,
-		own:    n.ownAddress,
+		expect:   func(nonce uint64) (<-chan transport.Probe, func(), bool) { return n.traversal.inbox.Expect(nonce, 8) },
+		drop:     n.dropLoser,
+		answered: n.socket.dialAnswered,
+		named:    n.config.NetworkName != "",
+		book:     &n.traversal,
+		own:      n.ownAddress,
 	}
+}
+
+// dialOwned is Connect for the dial race. A session Connect reuses (live,
+// or a dial already pending for that address, e.g. of a lookup or a PROBE
+// source) is not owned: the race never closes it (review N21).
+func (n *Node) dialOwned(ctx context.Context, c kad.Contact) (*protocol.Session, bool, error) {
+	n.mu.Lock()
+	shared := n.pending[c] != nil
+	if s := n.live[c]; s != nil && s.Context().Err() == nil {
+		shared = true
+	}
+	n.mu.Unlock()
+	s, err := n.Connect(ctx, c)
+	return s, !shared, err
+}
+
+// dropLoser closes a race loser the race opened itself (§8.3). It leaves
+// the live map first, so no later Connect hands it out.
+func (n *Node) dropLoser(s *protocol.Session) {
+	n.mu.Lock()
+	for c, live := range n.live {
+		if live == s {
+			delete(n.live, c)
+		}
+	}
+	n.mu.Unlock()
+	s.Close()
 }
 
 // ownAddress changes whenever the local address or the adopted endpoint
@@ -216,7 +273,7 @@ func (d *dialer) connect(ctx context.Context, id kad.ID, eps []netip.AddrPort, r
 	}
 	var last []kad.Contact
 	var errs []error
-	for try := 0; try < max(1, d.timing.tries); try++ {
+	for counted := 0; counted < max(1, d.timing.tries); {
 		order := preferUnasked(relays, last)
 		s, out := d.try(ctx, id, eps, order)
 		if s != nil {
@@ -226,9 +283,22 @@ func (d *dialer) connect(ctx context.Context, id kad.ID, eps []netip.AddrPort, r
 		if ctx.Err() != nil {
 			return nil, context.Cause(ctx)
 		}
-		if len(relays) == 0 || len(out.asked) == 0 {
+		if len(relays) == 0 {
 			break
 		}
+		if len(out.asked) == 0 {
+			// §9.5 step 5 All relays skipped: every relay has an active
+			// (R, T) retry_after. No try took place and T gets no mark;
+			// it is given up for now, tries counted before stay counted.
+			busy := &protocol.RemoteError{Code: wire.Error_BUSY}
+			if d.book != nil {
+				if until := d.book.skippedUntil(relays, id, time.Now()); !until.IsZero() {
+					busy.RetryAfter = time.Until(until)
+				}
+			}
+			return nil, errors.Join(append(errs, busy)...)
+		}
+		counted++
 		if out.declined == len(relays) {
 			d.markUnreachable(id)
 			return nil, errors.Join(append(errs, nat.ErrDeclined, ErrUnreachable)...)
@@ -317,10 +387,11 @@ func (r *race) start(ep netip.AddrPort, delay time.Duration) {
 	r.launchLocked(ep, delay, nil)
 }
 
-// restart dials an answer address anew unless its running attempt is
-// younger than restartAge: QUIC packets from the peer would have completed
-// a younger one within its first round trips, so an older one likely got
-// none and its Initials back off past the peer's 5 s of PROBEs (§9.5 step 4).
+// restart dials an answer address anew unless a QUIC packet of the peer
+// already arrived on the running attempt (§9.5 step 4): its Initials then
+// fall into T's 5 s of PROBEs without killing a progressing handshake. The
+// obfuscation layer tells, by a datagram under the dial's key; the
+// attempt's age is no sign (review N20).
 func (r *race) restart(ep netip.AddrPort) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -333,7 +404,7 @@ func (r *race) restart(ep netip.AddrPort) {
 		case <-old.done:
 			old = nil
 		default:
-			if time.Since(old.started) < r.d.timing.restartAge {
+			if r.d.answered != nil && r.d.answered(ep, r.id, old.started) {
 				return
 			}
 			old.cancel()
@@ -364,7 +435,7 @@ func (r *race) launchLocked(ep netip.AddrPort, delay time.Duration, previous *at
 			}
 		}
 		dial, stop := context.WithTimeout(ctx, r.d.timing.direct)
-		s, err := r.d.dial(dial, kad.Contact{ID: r.id, Endpoint: ep})
+		s, owned, err := r.d.dial(dial, kad.Contact{ID: r.id, Endpoint: ep})
 		stop()
 		if err != nil {
 			r.mu.Lock()
@@ -374,11 +445,14 @@ func (r *race) launchLocked(ep netip.AddrPort, delay time.Duration, previous *at
 			r.mu.Unlock()
 			return
 		}
-		r.win(s)
+		r.win(s, owned)
 	}()
 }
 
-func (r *race) win(s *protocol.Session) {
+// win keeps the first session; a later one is closed with CLOSED (§8.3)
+// only when the race opened it: one shared through Connect with a lookup
+// or another dial stays (review N21).
+func (r *race) win(s *protocol.Session, owned bool) {
 	r.mu.Lock()
 	if r.winner == nil {
 		r.winner = s
@@ -389,7 +463,7 @@ func (r *race) win(s *protocol.Session) {
 	}
 	first := r.winner
 	r.mu.Unlock()
-	if s != first && r.d.drop != nil {
+	if s != first && owned && r.d.drop != nil {
 		r.d.drop(s)
 	}
 }
@@ -445,6 +519,9 @@ func (d *dialer) try(ctx context.Context, id kad.ID, eps []netip.AddrPort, relay
 		}
 	}
 	for _, relay := range relays {
+		if len(out.asked) >= relaysPerTry {
+			break
+		}
 		if d.book != nil && d.book.skip(relay.ID, id, time.Now()) {
 			continue
 		}

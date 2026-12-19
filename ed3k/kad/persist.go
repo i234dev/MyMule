@@ -94,12 +94,20 @@ func (n *Node) LoadIndex(file checkpoint.File, now time.Time) error {
 		return err
 	}
 	capacity := n.records.capacity
-	if len(state.Records) > capacity || len(state.Spill) > capacity || len(state.Quota) > 2*capacity {
+	// The authenticated snapshot can predate a lower memory limit.
+	// Keep the format bounds independent of the current admission limit.
+	limit := max(capacity, maxStoreRecords)
+	if len(state.Records) > limit || len(state.Spill) > limit || len(state.Quota) > 2*limit {
 		return checkpoint.ErrInvalid
 	}
-	tmp := NewNode(n.config)
+	cfg := n.config
+	cfg.MaxRecords = capacity
+	tmp := NewNode(cfg)
 	tmp.records.secret, tmp.records.rotate = n.records.secret, n.records.rotate
 	for _, r := range state.Records {
+		if tmp.records.count >= capacity {
+			break
+		}
 		if !r.Expires.After(now) || !r.Host.IsValid() {
 			continue
 		}
@@ -150,6 +158,9 @@ func (n *Node) LoadIndex(file checkpoint.File, now time.Time) error {
 	}
 	n.records.spill = make(map[recordTarget]time.Time)
 	for _, x := range state.Spill {
+		if len(n.records.spill) >= capacity {
+			break
+		}
 		if now.Before(x.Until) {
 			n.records.spill[recordTarget{x.Target, x.Kind}] = x.Until
 		}

@@ -174,3 +174,44 @@ func TestIndexRestartKeepsHoldEnds(t *testing.T) {
 		t.Fatal("holds not counted for their host", n.records.usage)
 	}
 }
+
+func TestIndexRestartWithSmallerCapacity(t *testing.T) {
+	key, err := identity.GenerateNodeKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := checkpoint.File{Key: key, Network: "test", Purpose: "index", Path: filepath.Join(t.TempDir(), "index")}
+	now := time.Now().Truncate(time.Second)
+	n := NewNode(Config{Index: true, MaxRecords: 32})
+	for i := range 3 {
+		ip := netip.AddrFrom4([4]byte{8, byte(i + 1), 8, 8})
+		p := &wire.Peer{Id: make([]byte, 16), Ep4: []byte{8, byte(i + 1), 8, 8, 1, 1}}
+		target := recordTarget{ID{byte(i + 1)}, wire.Kind_SOURCE}
+		if result := n.records.putSource(target, p, "test", ip, now); result != wire.StoreResult_STORED {
+			t.Fatal(result)
+		}
+	}
+	for i := range 5 {
+		target := recordTarget{ID{byte(i + 1)}, wire.Kind_KEYWORD}
+		n.records.spill[target] = now.Add(4 * time.Hour)
+		n.records.charge(target, quotaKey{pub: [32]byte{byte(i + 1)}}, now.Add(4*time.Hour), groups(netip.AddrFrom4([4]byte{9, byte(i + 1), 1, 1})))
+	}
+	if err := n.SaveIndex(file, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		age  time.Duration
+		want int
+	}{{6 * time.Hour, 0}, {time.Hour, 2}} {
+		smaller := NewNode(Config{Index: true, MaxRecords: 2})
+		if err := smaller.LoadIndex(file, now.Add(test.age)); err != nil || smaller.records.count != test.want {
+			t.Errorf("after %v got %d records, want %d, error %v", test.age, smaller.records.count, test.want, err)
+		}
+		if got := len(smaller.records.spill); got != test.want {
+			t.Errorf("restored %d spill markers, want %d", got, test.want)
+		}
+		if got := smaller.records.ledgerCount; got != 2*test.want {
+			t.Errorf("restored %d holds, want %d", got, 2*test.want)
+		}
+	}
+}

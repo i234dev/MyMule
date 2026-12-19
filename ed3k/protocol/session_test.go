@@ -125,7 +125,7 @@ func TestSessionHelloAndRequest(t *testing.T) {
 	client, clientKey := testTransport(t)
 	listener := testListener(t, server)
 	clientSession, err := Dial(ctx, client, listener.Addr().(*net.UDPAddr), serverKey.NodeID(),
-		&wire.Hello{Agent: "test client", Ep4: []byte{192, 0, 2, 1, 0x80, 0x01}, Caps: 1<<6 | 1<<62, Nat: 9, Dict: 5})
+		&wire.Hello{Agent: "test client", Ep4: []byte{192, 0, 1, 7, 0x80, 0x01}, Caps: 1<<6 | 1<<62, Nat: 9, Dict: 5})
 	if err != nil {
 		t.Fatal(err)
 	}

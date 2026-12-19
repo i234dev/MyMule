@@ -87,8 +87,8 @@ func observedEndpoint(conn *transport.Conn) ([]byte, error) {
 
 // readHello decodes the peer's Hello. observed is the peer's endpoint as
 // this node sees it, so its length is the connection's family. An endpoint
-// field of the right length that is not acceptable, and an observed of the
-// other family, read as absent; the Hello stands (§5.5, review F3/F11).
+// field of the right length that is not acceptable as sent, and an observed
+// of the other family, read as absent; the Hello stands (§5.5, review F3/F11).
 func readHello(frame Frame, observed []byte, named bool) (*wire.Hello, error) {
 	if frame.Type != TypeHello {
 		return nil, ErrMalformed
@@ -103,18 +103,23 @@ func readHello(frame Frame, observed []byte, named bool) (*wire.Hello, error) {
 	if len(hello.Observed) != len(observed) || !acceptable(hello.Observed, named) {
 		hello.Observed = nil
 	}
-	// In the connection's family the address is the observed one, whatever
-	// Hello says (§5.5): only the port and the observed address are judged.
+	// Acceptability is checked first, on address and port as sent: one read
+	// as absent stays absent (§5.5, spec 68fb333). Then, in the connection's
+	// family, the address is the observed one, whatever Hello says; an
+	// observed address this network cannot use leaves nothing to advertise.
 	sameFamily, otherFamily := &hello.Ep6, &hello.Ep4
 	if len(observed) == 6 {
 		sameFamily, otherFamily = &hello.Ep4, &hello.Ep6
 	}
-	if len(*sameFamily) != 0 {
-		copy(*sameFamily, observed[:len(observed)-2])
-	}
 	for _, ep := range []*[]byte{sameFamily, otherFamily} {
 		if !acceptable(*ep, named) {
 			*ep = nil
+		}
+	}
+	if len(*sameFamily) != 0 {
+		copy(*sameFamily, observed[:len(observed)-2])
+		if !acceptable(*sameFamily, named) {
+			*sameFamily = nil
 		}
 	}
 	return hello, nil

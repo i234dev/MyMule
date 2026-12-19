@@ -102,7 +102,7 @@ func (u *Uploader) attach(o *owner, addr netip.AddrPort, brief bool, want uint32
 	}
 	if want > 0 {
 		u.mu.Lock()
-		status.Sources = u.pickSourcesLocked(o.id, want, now)
+		status.Sources, _ = u.pickSourcesLocked(o.id, want, now)
 		u.mu.Unlock()
 	}
 	_ = o.stream.SetWriteDeadline(time.Now().Add(30 * time.Second))

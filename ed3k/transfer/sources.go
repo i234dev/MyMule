@@ -74,14 +74,15 @@ func (u *Uploader) recordSourceLocked(o *owner, observed netip.AddrPort, now tim
 	table[o.id.peer] = sourceRecord{peer: p, at: now}
 }
 
-// pickSourcesLocked returns the sources for a request, or nil when the
-// downloader asked less than 10 min ago. Calling it counts as an answer.
-func (u *Uploader) pickSourcesLocked(id uploadID, want uint32, now time.Time) []*wire.Peer {
+// pickSourcesLocked returns the sources for a request; ok is false when the
+// downloader asked less than 10 min ago, or too many asked. Calling it
+// counts as an answer.
+func (u *Uploader) pickSourcesLocked(id uploadID, want uint32, now time.Time) (_ []*wire.Peer, ok bool) {
 	if u.sourcesSent == nil {
 		u.sourcesSent = make(map[nodeID]time.Time)
 	}
-	if last, ok := u.sourcesSent[id.peer]; ok && now.Sub(last) < sourceInterval {
-		return nil
+	if last, asked := u.sourcesSent[id.peer]; asked && now.Sub(last) < sourceInterval {
+		return nil, false
 	}
 	if len(u.sourcesSent) >= 8192 {
 		for peer, at := range u.sourcesSent {
@@ -90,7 +91,7 @@ func (u *Uploader) pickSourcesLocked(id uploadID, want uint32, now time.Time) []
 			}
 		}
 		if len(u.sourcesSent) >= 8192 {
-			return nil
+			return nil, false
 		}
 	}
 	u.sourcesSent[id.peer] = now
@@ -105,20 +106,18 @@ func (u *Uploader) pickSourcesLocked(id uploadID, want uint32, now time.Time) []
 		}
 		out = append(out, proto.CloneOf(r.peer))
 	}
-	return out
+	return out, true
 }
 
 // answerSources answers a later FileRequest asking for sources. Within the
 // 10 min limit the request is not answered (§12.1).
 func (u *Uploader) answerSources(stream *transport.Stream, id uploadID, want uint32, now time.Time) error {
 	u.mu.Lock()
-	_, asked := u.sourcesSent[id.peer]
-	last := u.sourcesSent[id.peer]
-	if asked && now.Sub(last) < sourceInterval {
-		u.mu.Unlock()
+	sources, ok := u.pickSourcesLocked(id, want, now)
+	u.mu.Unlock()
+	if !ok {
 		return nil
 	}
-	sources := u.pickSourcesLocked(id, want, now)
-	u.mu.Unlock()
+	_ = stream.SetWriteDeadline(time.Now().Add(writeWait))
 	return protocol.WriteFrame(stream, &wire.FileStatus{Sources: sources}, true)
 }

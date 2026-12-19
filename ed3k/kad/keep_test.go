@@ -88,28 +88,35 @@ func TestKeywordSameSiteAndShortExpires(t *testing.T) {
 	}
 	put(4, 2, 7*24*time.Hour, false)
 	put(5, 3, 7*24*time.Hour, false)
-	// Fill to three, then a forwarded Store that would displace is REJECTED
-	// when it ranks better; otherwise not kept and answered STORED.
-	for site := 4; site < 40; site++ {
-		worst := [32]byte{}
-		for _, r := range n.records.set(target, now) {
-			if rank := n.records.keepRank(target.target, r.root, r.site); bytes.Compare(rank[:], worst[:]) > 0 {
-				worst = rank
-			}
-		}
-		rank := n.records.keepRank(target.target, [32]byte(bytes.Repeat([]byte{1}, 32)), groups(siteAddr(site)).site)
-		got := put(byte(site+10), site, 7*24*time.Hour, true)
-		if bytes.Compare(rank[:], worst[:]) < 0 {
-			if got != wire.StoreResult_REJECTED {
-				t.Fatalf("forwarded displacement answered %v", got)
-			}
-			return
-		}
-		if got != wire.StoreResult_STORED {
-			t.Fatalf("unkept forwarded record answered %v", got)
+	// Filled to three. A forwarded Store never displaces another publisher's
+	// record of another site and adds no site: REJECTED whether it ranks
+	// better or gets no place (§10.8, 68fb333). A plain one without a place
+	// is answered STORED.
+	worst := [32]byte{}
+	for _, r := range n.records.set(target, now) {
+		if rank := n.records.keepRank(target.target, r.root, r.site); bytes.Compare(rank[:], worst[:]) > 0 {
+			worst = rank
 		}
 	}
-	t.Fatal("no better-ranked site found")
+	root := [32]byte(bytes.Repeat([]byte{1}, 32))
+	var better, worse netip.Addr
+	for i := 0; i < 1<<16 && (!better.IsValid() || !worse.IsValid()); i++ {
+		ip := netip.AddrFrom4([4]byte{9, byte(i >> 8), byte(i), 1})
+		rank := n.records.keepRank(target.target, root, groups(ip).site)
+		if bytes.Compare(rank[:], worst[:]) < 0 {
+			better = ip
+		} else {
+			worse = ip
+		}
+	}
+	for i, ip := range []netip.Addr{better, worse} {
+		if got := n.records.putSigned(target, [32]byte{byte(20 + i)}, ip, &wire.Signed{}, keywordRecord(1, now.Add(7*24*time.Hour)), 0, true, now); got != wire.StoreResult_REJECTED {
+			t.Fatalf("forwarded record %d answered %v", i, got)
+		}
+	}
+	if got := n.records.putSigned(target, [32]byte{30}, worse, &wire.Signed{}, keywordRecord(1, now.Add(7*24*time.Hour)), 0, false, now); got != wire.StoreResult_STORED || len(n.records.set(target, now)) != 3 {
+		t.Fatalf("unkept record answered %v", got)
+	}
 }
 
 // Review K7: a short expires does not give a publisher's quota back early.
@@ -135,5 +142,51 @@ func TestKeywordQuotaOutlivesShortExpires(t *testing.T) {
 	extra.Expires = uint64(afterHalf.Add(25 * time.Hour).Unix())
 	if r := n.records.putSigned(target, pub, ip, &wire.Signed{}, extra, 0, false, afterHalf); r != wire.StoreResult_STORED {
 		t.Fatalf("quota after half a lifetime: %v", r)
+	}
+}
+
+func fillKeyQuota(t *testing.T, n *Node, target recordTarget, pub [32]byte, ip netip.Addr, expires time.Duration, now time.Time) {
+	t.Helper()
+	for i := range keywordFilesPerKey {
+		body := &wire.Record{Expires: uint64(now.Add(expires).Unix()), File: &wire.FileInfo{Name: "example", Root: []byte{byte(i), byte(i >> 8), 30: 0, 31: 0}, Size: 1}}
+		if r := n.records.putSigned(target, pub, ip, &wire.Signed{}, body, 0, false, now); r != wire.StoreResult_STORED {
+			t.Fatal(i, r)
+		}
+	}
+}
+
+// Review K16: a publisher at its limit re-storing a file that still counts
+// for it (its record expired) adds no file and is not REJECTED.
+func TestKeywordQuotaRestoreCountedFile(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	target := recordTarget{KeywordTarget("example", 0), wire.Kind_KEYWORD}
+	n := NewNode(Config{Index: true})
+	pub, ip := [32]byte{9}, netip.MustParseAddr("8.8.8.8")
+	fillKeyQuota(t, n, target, pub, ip, 25*time.Hour, now)
+	later := now.Add(26 * time.Hour)
+	again := &wire.Record{Expires: uint64(later.Add(25 * time.Hour).Unix()), File: &wire.FileInfo{Name: "example", Root: make([]byte, 32), Size: 1}}
+	if r := n.records.putSigned(target, pub, ip, &wire.Signed{}, again, 0, false, later); r != wire.StoreResult_STORED {
+		t.Fatalf("re-store of a counted file: %v", r)
+	}
+}
+
+// Review K22: the per-key limit is checked before rule 2 or 3 answers a
+// record that gets no place STORED (§10.8).
+func TestKeywordLimitBeforeNoPlace(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	target := recordTarget{KeywordTarget("example", 0), wire.Kind_KEYWORD}
+	n := NewNode(Config{Index: true})
+	pub, ip := [32]byte{9}, netip.MustParseAddr("8.8.8.8")
+	fillKeyQuota(t, n, target, pub, ip, 7*24*time.Hour, now)
+	// Another publisher of the same site holds file F for long.
+	f := &wire.Record{Expires: uint64(now.Add(7 * 24 * time.Hour).Unix()), File: &wire.FileInfo{Name: "example", Root: bytes.Repeat([]byte{0xee}, 32), Size: 1}}
+	if r := n.records.putSigned(target, [32]byte{1}, ip, &wire.Signed{}, f, 0, false, now); r != wire.StoreResult_STORED {
+		t.Fatal(r)
+	}
+	// pub, at its limit, sends F with a short expires: rule 2 would give it
+	// no place, but the limit comes first.
+	short := &wire.Record{Expires: uint64(now.Add(25 * time.Hour).Unix()), File: f.File}
+	if r := n.records.putSigned(target, pub, ip, &wire.Signed{}, short, 0, false, now); r != wire.StoreResult_REJECTED {
+		t.Fatalf("over the key limit without a place answered %v", r)
 	}
 }

@@ -178,7 +178,9 @@ func (s *recordStore) putSigned(target recordTarget, pub [32]byte, ip netip.Addr
 
 // placeKeyword applies the per-file places of §10.8: at most keepPerFile
 // records of one file, chosen by the node-local site rank, never by how often
-// a site renews. A record that wins no place is still answered STORED.
+// a site renews. The per-publisher-key and per-site limits are checked first,
+// also for a record that then gets no place (review K22); a record that wins
+// no place is answered STORED, or REJECTED when stored with signer.
 func (s *recordStore) placeKeyword(target recordTarget, key recordKey, record storedRecord, set map[recordKey]storedRecord, now time.Time) wire.StoreResult {
 	s.rotateSecret(now)
 	remaining := record.expires.Sub(now)
@@ -198,42 +200,43 @@ func (s *recordStore) placeKeyword(target recordTarget, key recordKey, record st
 			continue
 		}
 		kept++
-		if r.site == record.site && (sameSite == nil || r.expires.Before(set[*sameSite].expires)) {
+		// Two of one site rank alike; the one stored longest ago goes (rule 2).
+		if r.site == record.site && (sameSite == nil || r.stored.Before(set[*sameSite].stored)) {
 			sameSite = &other
 		}
 		if worst == nil || worse(r.site, set[*worst].site) {
 			worst = &other
 		}
 	}
-	old, held := set[key]
-	var victim *recordKey
-	addsKey, addsSite := false, false
-	switch {
-	case held: // rule 1
-		addsSite = old.site != record.site
-	case sameSite != nil: // rule 2
-		if !mayEvict(set[*sameSite]) {
-			return wire.StoreResult_STORED
-		}
-		victim, addsKey = sameSite, true
-	case kept < keepPerFile: // rule 3, free place
-		addsKey, addsSite = true, true
-	default: // rule 3, ranked place
-		w := set[*worst]
-		if !worse(w.site, record.site) || !mayEvict(w) {
-			return wire.StoreResult_STORED
-		}
-		if record.forwarded && w.pub != key.pub {
-			return wire.StoreResult_REJECTED
-		}
-		victim, addsKey, addsSite = worst, true, true
-	}
-	if addsKey && s.quotaCount(target, set, func(r storedRecord) bool { return r.pub == key.pub }, quotaKey{pub: key.pub}, now) >= keywordFilesPerKey ||
-		addsSite && s.quotaCount(target, set, func(r storedRecord) bool { return r.site == record.site }, quotaKey{site: record.site}, now) >= keywordFilesPerSite {
+	// A file already counted for the key or the site adds nothing to it, so
+	// re-storing one never meets the limit (review K16).
+	if over(s.quotaFiles(target, set, func(r storedRecord) bool { return r.pub == key.pub }, quotaKey{pub: key.pub}, now), key.root, keywordFilesPerKey) ||
+		over(s.quotaFiles(target, set, func(r storedRecord) bool { return r.site == record.site }, quotaKey{site: record.site}, now), key.root, keywordFilesPerSite) {
 		return wire.StoreResult_REJECTED
 	}
+	_, held := set[key]
 	if kept == 0 && !held && len(files) >= levelSize {
 		return s.full(target, now)
+	}
+	noPlace := wire.StoreResult_STORED
+	if record.forwarded {
+		noPlace = wire.StoreResult_REJECTED // signer adds no site (§10.8)
+	}
+	var victim *recordKey
+	switch {
+	case held: // rule 1
+	case sameSite != nil: // rule 2
+		if !mayEvict(set[*sameSite]) {
+			return noPlace
+		}
+		victim = sameSite
+	case kept < keepPerFile: // rule 3, free place
+	default: // rule 3, ranked place
+		w := set[*worst]
+		if !worse(w.site, record.site) || !mayEvict(w) || record.forwarded && w.pub != key.pub {
+			return noPlace
+		}
+		victim = worst
 	}
 	if s.ledgerCount >= maxLedgerEntries {
 		s.pruneLedgers(now)
@@ -278,10 +281,10 @@ type quotaKey struct {
 	root [32]byte
 }
 
-// quotaCount counts the files under target that count for one publisher key
+// quotaFiles returns the files under target that count for one publisher key
 // or site: those with a kept record of it, and those it stored less than half
 // a lifetime ago, so short expires cannot recycle the quota (§10.8).
-func (s *recordStore) quotaCount(target recordTarget, set map[recordKey]storedRecord, match func(storedRecord) bool, who quotaKey, now time.Time) int {
+func (s *recordStore) quotaFiles(target recordTarget, set map[recordKey]storedRecord, match func(storedRecord) bool, who quotaKey, now time.Time) map[[32]byte]bool {
 	files := make(map[[32]byte]bool)
 	for _, r := range set {
 		if match(r) {
@@ -293,7 +296,12 @@ func (s *recordStore) quotaCount(target recordTarget, set map[recordKey]storedRe
 			files[k.root] = true
 		}
 	}
-	return len(files)
+	return files
+}
+
+// over reports a record for root that would add a file beyond limit.
+func over(files map[[32]byte]bool, root [32]byte, limit int) bool {
+	return !files[root] && len(files) >= limit
 }
 
 func (s *recordStore) charge(target recordTarget, k quotaKey, now time.Time) {

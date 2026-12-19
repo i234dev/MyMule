@@ -14,6 +14,7 @@ import (
 	"mymule/ed3k/identity"
 	"mymule/ed3k/internal/endpoint"
 	"mymule/ed3k/kad"
+	"mymule/ed3k/nat"
 	wire "mymule/ed3k/proto"
 	"mymule/ed3k/protocol"
 )
@@ -329,5 +330,96 @@ func TestSleepDetector(t *testing.T) {
 		if !n.observed.LastSignal(v6).Equal(at) {
 			t.Fatalf("resume gave no local network signal (IPv6 %v)", v6)
 		}
+	}
+}
+
+// reachSetup builds asker, A and B for a ReachTest over real nodes: A has
+// B, an open ROUTER, in its table and the asker a connection it opened to A.
+func reachSetup(t *testing.T, ctx context.Context) (asker *Node, a, b kad.Contact) {
+	t.Helper()
+	asker, _ = testNodeAt(t, net.IPv4(127, 0, 0, 1), Config{})
+	aNode, aAddr := openRouterAt(t, net.IPv4(127, 0, 0, 2))
+	_, bAddr := openRouterAt(t, net.IPv4(127, 0, 0, 3))
+	if _, err := aNode.Connect(ctx, bAddr); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := asker.Connect(ctx, aAddr); err != nil {
+		t.Fatal(err)
+	}
+	return asker, aAddr, bAddr
+}
+
+// Review N34, §9.3 step 5: a PROBE from a host the asker sent to in the
+// last 60 min is no evidence; the test counts as one without a PROBE and is
+// not asked again at the 30 s back-off.
+func TestStaleProbeCountsAsNone(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	asker, _, b := reachSetup(t, ctx)
+	// The asker sent to B's host; that connection is no candidate for A.
+	toB, err := asker.Connect(ctx, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	toB.Close()
+	for asker.liveSession(b.ID) != nil && ctx.Err() == nil {
+		time.Sleep(5 * time.Millisecond)
+	}
+	var p probeSchedule
+	start := time.Now()
+	asker.probe(ctx, false, &p)
+	if !p.tried {
+		t.Fatal("no test asked")
+	}
+	if wait := p.due.Sub(start); wait < 30*time.Minute {
+		t.Fatalf("next test in %v: a stale PROBE left the test to be asked again soon", wait)
+	}
+	if asker.Observed(false).Class == nat.Open {
+		t.Fatal("a stale PROBE made the node open")
+	}
+}
+
+// Review N35: a full sent map is pruned of entries older than 60 min, so
+// saturation ends; only a send finding no room after pruning saturates.
+func TestSentTrackerRecovers(t *testing.T) {
+	s := &trackedSocket{sent: make(map[netip.Prefix]time.Time)}
+	now := time.Now()
+	host := func(i int) netip.Prefix {
+		return netip.PrefixFrom(netip.AddrFrom4([4]byte{10, byte(i >> 16), byte(i >> 8), byte(i)}), 32)
+	}
+	for i := range maxSent {
+		s.sent[host(i)] = now.Add(-2 * time.Hour)
+	}
+	s.saturated = now.Add(time.Hour) // stuck as before the fix
+	fresh := netip.MustParseAddr("192.0.2.7")
+	s.record(s.host(fresh), now)
+	if _, ok := s.sent[s.host(fresh)]; !ok || len(s.sent) != 1 {
+		t.Fatalf("full map of old entries not pruned: %d entries", len(s.sent))
+	}
+	if !s.fresh(netip.MustParseAddr("192.0.2.8"), now.Add(time.Hour+time.Second)) {
+		t.Fatal("saturation did not end")
+	}
+	for i := range maxSent {
+		s.sent[host(i)] = now
+	}
+	s.saturated, s.pruned = time.Time{}, time.Time{}
+	s.record(s.host(netip.MustParseAddr("192.0.2.9")), now)
+	if !s.saturated.After(now) {
+		t.Fatal("a send finding no room did not saturate")
+	}
+}
+
+// Review nit (probes.go ownAddress): an address change in one family does
+// not reset the ReachTest schedule of the other.
+func TestProbeScheduleByFamily(t *testing.T) {
+	n, _ := testNodeAt(t, net.IPv4(127, 0, 0, 1), Config{})
+	due := time.Now().Add(time.Hour)
+	p := probeSchedule{due: due, address: n.Observed(false).Endpoint, own: n.ownAddressIn(false)}
+	n.traversal.mu.Lock()
+	n.traversal.local[familyIndex(true)]++
+	n.traversal.mu.Unlock()
+	n.probe(t.Context(), false, &p)
+	if !p.due.Equal(due) || p.changed {
+		t.Fatal("an IPv6 address change reset the IPv4 ReachTest schedule")
 	}
 }

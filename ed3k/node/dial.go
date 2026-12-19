@@ -53,7 +53,7 @@ type traversal struct {
 	mu         sync.Mutex
 	marks      map[kad.ID]punchMark
 	retryAfter map[[2]kad.ID]time.Time  // (R, T)
-	local      uint64                   // local address changes
+	local      [2]uint64                // local address changes by family
 	routes     map[kad.ID][]kad.Contact // relays of recent sources, for redials
 	socket     [2]netip.AddrPort        // socket's address by family (§9.2)
 }
@@ -226,10 +226,17 @@ func (n *Node) dropLoser(s *protocol.Session) {
 // ownAddress changes whenever the local address or the adopted endpoint
 // changes in either family (§9.5 Address change).
 func (n *Node) ownAddress() uint64 {
+	return n.ownAddressIn(false) + n.ownAddressIn(true)
+}
+
+// ownAddressIn changes whenever the local address or the adopted endpoint
+// changes in one family: a change there makes its next ReachTest due
+// (§9.2 Testing again), one in the other family does not.
+func (n *Node) ownAddressIn(v6 bool) uint64 {
 	n.traversal.mu.Lock()
-	local := n.traversal.local
+	local := n.traversal.local[familyIndex(v6)]
 	n.traversal.mu.Unlock()
-	return local + n.observed.Changes(false) + n.observed.Changes(true)
+	return local + n.observed.Changes(v6)
 }
 
 // reachPeer connects to id: an open session if any, else the dial race over

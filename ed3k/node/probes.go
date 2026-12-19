@@ -214,7 +214,26 @@ var (
 	interfaceAddrs = net.InterfaceAddrs
 	interfaces     = net.Interfaces
 	routeSource    = defaultRouteSource
+	unstableAddrs  = unstableIPv6
 )
+
+// stableSource replaces a temporary or deprecated default route source
+// address, which the kernel prefers as source when privacy addresses are
+// on, by the stable address of the same /64; invalid when there is none.
+// The socket's address is the stable one (§9.2; review N33), and a privacy
+// address rotating is no address change: watchNetwork leaves those out.
+func stableSource(route netip.Addr, stable []netip.Addr, unstable map[netip.Addr]bool) netip.Addr {
+	if !unstable[route] {
+		return route
+	}
+	prefix := netip.PrefixFrom(route, 64).Masked()
+	for _, a := range stable {
+		if a.Is6() && prefix.Contains(a) {
+			return a
+		}
+	}
+	return netip.Addr{}
+}
 
 // defaultRouteSource is the source address the host sends from by its
 // default route in a family. Connecting a UDP socket sends nothing.
@@ -329,6 +348,7 @@ func (n *Node) updateSocket(route [2]netip.Addr, addrs []netip.Addr) {
 func (n *Node) watchNetwork(w *netWatch, now time.Time) {
 	var sets [2][]string
 	var local []netip.Addr
+	unstable := unstableAddrs()
 	if addrs, err := interfaceAddrs(); err == nil {
 		for _, a := range addrs {
 			prefix, err := netip.ParsePrefix(a.String())
@@ -336,7 +356,7 @@ func (n *Node) watchNetwork(w *netWatch, now time.Time) {
 				continue
 			}
 			ip := prefix.Addr().Unmap()
-			if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() {
+			if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() || unstable[ip] {
 				continue
 			}
 			local = append(local, ip)
@@ -348,7 +368,7 @@ func (n *Node) watchNetwork(w *netWatch, now time.Time) {
 	w.links = links
 	var route [2]netip.Addr
 	for i, v6 := range []bool{false, true} {
-		route[i] = routeSource(v6)
+		route[i] = stableSource(routeSource(v6), local, unstable)
 		slices.Sort(sets[i])
 		current := strings.Join(sets[i], ",")
 		moved := w.ready && current != w.addrs[i]

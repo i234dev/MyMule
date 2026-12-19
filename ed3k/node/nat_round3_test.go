@@ -454,3 +454,48 @@ func TestDialSourcesDoesNotWaitForSlowSource(t *testing.T) {
 		t.Fatalf("%d sessions", len(sessions))
 	}
 }
+
+// Review N33, §9.2: temporary (privacy) and deprecated IPv6 addresses are
+// not the socket's address; the default route's temporary source gives way
+// to the stable address of its /64, and a rotating one is no change.
+func TestTemporaryIPv6Ignored(t *testing.T) {
+	savedLinks, savedAddrs, savedRoute, savedUnstable := interfaces, interfaceAddrs, routeSource, unstableAddrs
+	defer func() {
+		interfaces, interfaceAddrs, routeSource, unstableAddrs = savedLinks, savedAddrs, savedRoute, savedUnstable
+	}()
+	stable := netip.MustParseAddr("2001:db8:1:2::1")
+	temporary := netip.MustParseAddr("2001:db8:1:2:a:b:c:d")
+	interfaces = func() ([]net.Interface, error) { return nil, nil }
+	interfaceAddrs = func() ([]net.Addr, error) {
+		return []net.Addr{
+			&net.IPNet{IP: stable.AsSlice(), Mask: net.CIDRMask(64, 128)},
+			&net.IPNet{IP: temporary.AsSlice(), Mask: net.CIDRMask(64, 128)},
+		}, nil
+	}
+	routeSource = func(v6 bool) netip.Addr {
+		if v6 {
+			return temporary
+		}
+		return netip.Addr{}
+	}
+	unstableAddrs = func() map[netip.Addr]bool { return map[netip.Addr]bool{temporary: true} }
+	n, _ := testNodeAt(t, net.IPv4(127, 0, 0, 1), Config{})
+	var w netWatch
+	now := time.Now()
+	n.watchNetwork(&w, now)
+	if w.route[1] != stable || w.addrs[1] != stable.String() {
+		t.Fatalf("route %v, addresses %q: temporary address taken", w.route[1], w.addrs[1])
+	}
+	// The privacy address rotates.
+	temporary = netip.MustParseAddr("2001:db8:1:2:e:f:1:2")
+	n.watchNetwork(&w, now.Add(time.Second))
+	if !n.observed.LastSignal(true).IsZero() || n.ownAddressIn(true) != 0 {
+		t.Fatal("a rotating temporary address counted as an address change")
+	}
+	if got := stableSource(temporary, nil, map[netip.Addr]bool{temporary: true}); got.IsValid() {
+		t.Fatalf("no stable address in the /64, got %v", got)
+	}
+	if unstableIPv6Supported && savedUnstable() == nil {
+		t.Fatal("kernel address flags not read")
+	}
+}

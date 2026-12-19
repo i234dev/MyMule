@@ -152,11 +152,12 @@ func parse(text, kind string, single ...string) (map[string][]string, error) {
 		if !found {
 			continue
 		}
-		key, err := url.PathUnescape(key)
-		if err != nil || !utf8.ValidString(key) {
+		// Names are literal, never percent-decoded: b%33 is an unknown
+		// parameter, not b3 (§13.2, spec 68fb333).
+		if !utf8.ValidString(key) {
 			return nil, ErrLink
 		}
-		value, err = url.PathUnescape(value)
+		value, err := url.PathUnescape(value)
 		if err != nil || !utf8.ValidString(value) {
 			return nil, ErrLink
 		}

@@ -16,6 +16,10 @@ func TestFileLink(t *testing.T) {
 	if err != nil || file.Root != root || file.Name != "../A+B" || strings.Contains(file.SafeName(), "/") {
 		t.Fatalf("file %v: %v", file, err)
 	}
+	// Parameter names are literal (§13.2): b%33 is not b3, so the link has none.
+	if _, err := ParseFile(strings.Replace(good, "b3=", "b%33=", 1)); err == nil {
+		t.Fatal("percent-encoded name read as b3")
+	}
 	for _, bad := range []string{good + "&sz=2", strings.Replace(good, "sz=1", "sz=01", 1), good + "#ignore", good + "&dn=%ff",
 		strings.Replace(good, token, token[:len(token)-1]+string(token[len(token)-1]+1), 1)} {
 		if _, err := ParseFile(bad); err == nil {

@@ -124,14 +124,21 @@ func (r *ReachTester) Handle(ctx context.Context, session *protocol.Session, fra
 		return nil, err
 	}
 	peer, err := endpoint.UDP(session.RemoteAddr())
-	if err != nil || !endpoint.Allowed(peer, r.named) || session.Initiated() {
+	if err != nil || !endpoint.Allowed(peer, r.named) {
 		return nil, &protocol.RemoteError{Code: wire.Error_DENIED}
 	}
 	if request.Ok || (len(request.TargetId) == 0) != (len(request.TargetEp) == 0) {
 		return nil, protocol.ErrMalformed
 	}
 	if len(request.TargetId) != 0 {
+		// A forwards on any connection to B, also one B opened: a
+		// connection carries the requests of both sides (§4.6; review N27).
 		return r.forwarded(request, peer)
+	}
+	// The asker asks on a connection it opened in the tested family
+	// (§9.3 step 1): its observed endpoint is then its own mapping.
+	if session.Initiated() {
+		return nil, &protocol.RemoteError{Code: wire.Error_DENIED}
 	}
 	return r.fromAsker(ctx, session, request, peer)
 }

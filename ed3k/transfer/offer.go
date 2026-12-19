@@ -98,6 +98,11 @@ func (d *Downloader) Offer(ctx context.Context, s *protocol.Session, stream *tra
 		return finishError(stream, wire.Error_MALFORMED)
 	}
 	id := uploadID{s.PeerNodeID(), filehash.Digest(req.Root)}
+	if d.streamOpen(id.peer) {
+		// Our file stream open to this uploader keeps the slot there:
+		// the offer closes unanswered (§12.5).
+		return stream.Close()
+	}
 	now := time.Now()
 	d.mu.Lock()
 	w := d.waiting[id]
@@ -117,6 +122,8 @@ func (d *Downloader) Offer(ctx context.Context, s *protocol.Session, stream *tra
 	case w != nil:
 	case job != nil:
 		defer job.workers.Done()
+		job.join()
+		defer job.leave()
 		wctx, cancel := context.WithTimeout(job.ctx, 5*time.Hour)
 		defer cancel()
 		stop := context.AfterFunc(ctx, cancel)
@@ -142,8 +149,8 @@ func (d *Downloader) Offer(ctx context.Context, s *protocol.Session, stream *tra
 
 // await waits for a SlotOffer until the told recheck runs out, then returns
 // a Queued without an offer: time to come back.
-func (d *Downloader) await(ctx context.Context, w *waiter, q *Queued) (*offer, error) {
-	timer := time.NewTimer(q.Recheck)
+func (d *Downloader) await(ctx context.Context, w *waiter, q *Queued, until time.Time) (*offer, error) {
+	timer := time.NewTimer(time.Until(until))
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
@@ -156,12 +163,18 @@ func (d *Downloader) await(ctx context.Context, w *waiter, q *Queued) (*offer, e
 }
 
 // takeOffer answers the offer with a first FileRequest; the exchange then
-// continues as the file stream.
-func (d *Downloader) takeOffer(ctx context.Context, id uploadID, o *offer, size uint64, dst *counted, job *assembly, movable bool) error {
+// continues as the file stream. With our file stream for another file open
+// to the uploader the offer closes unanswered: the slot is granted there
+// (§12.5).
+func (d *Downloader) takeOffer(ctx context.Context, id uploadID, o *offer, size uint64, dst *counted, job *assembly, movable bool, turn *streamTurn) error {
 	defer close(o.done)
 	if !d.allowed(id, time.Now()) {
 		_ = finishError(o.stream, wire.Error_DENIED)
 		return transport.ErrPeerDenied
+	}
+	if err := turn.take(ctx, false); err != nil {
+		_ = o.stream.Close()
+		return err
 	}
 	_ = o.stream.SetWriteDeadline(time.Now().Add(25 * time.Second))
 	if err := protocol.WriteFrame(o.stream, &wire.FileRequest{Root: id.root[:], Brief: true}, false); err != nil {
@@ -180,7 +193,8 @@ func (u *Uploader) RunOffers(ctx context.Context, dial Callback) {
 	for ctx.Err() == nil {
 		u.mu.Lock()
 		changed := u.changed
-		u.pruneLocked(time.Now())
+		now := time.Now()
+		u.pruneLocked(now)
 		free := u.slots - len(u.active)
 		// Entries skipped after their turn get a slot left free by
 		// everyone else (§12.5: contact the next downloader at once).
@@ -189,11 +203,8 @@ func (u *Uploader) RunOffers(ctx context.Context, dial Callback) {
 				if free <= 0 {
 					break
 				}
-				if w.skip != skipped || w.failures >= 2 {
-					continue
-				}
-				if file := u.files[w.id.root]; file == nil || !file.readable() {
-					// No readable piece for now: next entry first (§12.5).
+				// No readable piece for now: next entry first (§12.5).
+				if w.skip != skipped || !u.servableLocked(w, now) {
 					continue
 				}
 				free--

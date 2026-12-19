@@ -32,6 +32,72 @@ type assembly struct {
 	size    uint64
 	ctx     context.Context
 	workers sync.WaitGroup
+	// active counts the job's workers; changed is closed when
+	// a block ends or a worker leaves (review X31). out holds sources
+	// whose values went with an unproven size (§12.3).
+	active  int
+	changed chan struct{}
+	out     map[nodeID]bool
+}
+
+func (a *assembly) notifyLocked() {
+	if a.changed != nil {
+		close(a.changed)
+	}
+	a.changed = make(chan struct{})
+}
+
+// watch returns a channel closed at the next change.
+func (a *assembly) watch() <-chan struct{} {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.changed == nil {
+		a.changed = make(chan struct{})
+	}
+	return a.changed
+}
+
+func (a *assembly) join() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.active++
+}
+
+func (a *assembly) leave() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.active--
+	a.notifyLocked()
+}
+
+// others reports another worker of the job, whose values may serve this
+// one's source.
+func (a *assembly) others() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.active > 1
+}
+
+func (a *assembly) complete() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.done == len(a.state)
+}
+
+func (a *assembly) exclude(peer nodeID) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.out == nil {
+		a.out = make(map[nodeID]bool)
+	}
+	a.out[peer] = true
+	a.notifyLocked()
+}
+
+func (a *assembly) excluded(peer nodeID) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.out[peer]
 }
 
 func (a *assembly) isDone(i uint64) bool {
@@ -58,6 +124,7 @@ func (a *assembly) finish(i uint64, ok bool) {
 		a.state[i] = 2
 		a.done++
 	}
+	a.notifyLocked()
 }
 
 func (a *assembly) write(b []byte, off uint64) error {
@@ -76,10 +143,24 @@ func Assemble(ctx context.Context, sessions []*protocol.Session, root filehash.D
 }
 
 func (d *Downloader) Assemble(ctx context.Context, sessions []*protocol.Session, root filehash.Digest, size uint64, dst Storage, legacy io.ReaderAt) error {
+	return d.AssembleFrom(ctx, sessions, nil, root, size, dst, legacy)
+}
+
+// maxJobSources bounds the sources of one job, late ones included.
+const maxJobSources = 16
+
+// AssembleFrom is Assemble with sources that may arrive while the job runs:
+// each session received on late starts a worker like the initial ones, so a
+// slow dial or punch need not hold up the sources already connected. late
+// is read until it is closed, the job completes or ctx ends; with sessions
+// empty the job starts with the first late one. Sessions beyond 16 in all,
+// nil ones and repeats are ignored. AssembleFrom stops reading late when it
+// returns, so the caller sends with a select on ctx or into a buffer.
+func (d *Downloader) AssembleFrom(ctx context.Context, sessions []*protocol.Session, late <-chan *protocol.Session, root filehash.Digest, size uint64, dst Storage, legacy io.ReaderAt) error {
 	if size == 0 {
 		return filehash.VerifySmall(root, 0, nil)
 	}
-	if size > 1<<44 || dst == nil || len(sessions) == 0 || len(sessions) > 16 {
+	if size > 1<<44 || dst == nil || len(sessions) == 0 && late == nil || len(sessions) > maxJobSources {
 		return filehash.ErrRange
 	}
 	jobCtx, endJob := context.WithCancel(ctx)
@@ -105,45 +186,65 @@ func (d *Downloader) Assemble(ctx context.Context, sessions []*protocol.Session,
 	}
 	var failures []error
 	ready := make(map[*protocol.Session]bool)
+	seen := make(map[*protocol.Session]bool)
 	for _, s := range sessions {
 		if s != nil {
-			ready[s] = true
+			ready[s], seen[s] = true, true
 		}
 	}
 	// A worker may skip a claimed block whose owner subsequently fails.
 	// Only healthy sources participate in the repair pass.
-	for pass := 0; pass < 2 && len(ready) > 0; pass++ {
+	for pass := 0; pass < 2 && (len(ready) > 0 || late != nil); pass++ {
 		type result struct {
 			s   *protocol.Session
 			err error
 		}
-		ch := make(chan result, len(ready))
+		ch := make(chan result, maxJobSources)
 		round, stop := context.WithCancel(ctx)
-		for s := range ready {
+		running := 0
+		start := func(s *protocol.Session) {
+			running++
+			a.join()
 			go func() {
+				defer a.leave()
 				child, cancel := context.WithTimeout(round, 5*time.Hour)
 				defer cancel()
 				ch <- result{s, d.download(child, s, root, size, nil, a, nil)}
 			}()
 		}
-		for range len(ready) {
-			r := <-ch
-			a.mu.Lock()
-			complete := a.done == len(a.state)
-			a.mu.Unlock()
-			if complete {
-				stop()
-			}
-			if r.err != nil {
-				delete(ready, r.s)
-				failures = append(failures, r.err)
+		for s := range ready {
+			start(s)
+		}
+		ended := ctx.Done()
+		for running > 0 || late != nil {
+			select {
+			case r := <-ch:
+				running--
+				if a.complete() {
+					stop()
+					late = nil
+				}
+				if r.err != nil {
+					delete(ready, r.s)
+					failures = append(failures, r.err)
+				}
+			case s, ok := <-late:
+				switch {
+				case !ok:
+					late = nil
+				case s != nil && !seen[s] && len(seen) < maxJobSources && !a.complete():
+					ready[s], seen[s] = true, true
+					start(s)
+				}
+			case <-ended:
+				ended, late = nil, nil
 			}
 		}
 		stop()
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if a.done == len(a.state) {
+		if a.complete() {
 			return nil
 		}
 		if len(failures) == 0 {

@@ -22,6 +22,17 @@ var pingInterval = 30 * time.Minute
 
 func (u *Uploader) notify() { close(u.changed); u.changed = make(chan struct{}) }
 
+// restorePlace puts back the queue place o was granted a slot from, when
+// the FileStatus granting it could not be written (review X39).
+func (u *Uploader) restorePlace(o *owner) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.owners[o.id.peer] != o || slices.ContainsFunc(u.waiting, func(w waitingUpload) bool { return w.id.peer == o.id.peer }) {
+		return
+	}
+	u.waiting = slices.Insert(u.waiting, min(o.placeIndex, len(u.waiting)), o.place)
+}
+
 func (u *Uploader) release(id uploadID) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -63,12 +74,14 @@ func (u *Uploader) wait(ctx context.Context, o *owner, ip netip.Addr, file *Shar
 			return nil, stream.Close()
 		}
 		if !u.switching[id.peer] {
+			place := u.waiting[index]
 			ready, rank, code := u.assignLocked(id, ip, time.Now())
 			if code != wire.Error_UNKNOWN {
 				u.mu.Unlock()
 				return nil, finishError(stream, code)
 			}
 			if rank == 0 {
+				o.place, o.placeIndex = place, index
 				o.turn = &turn{start: time.Now()}
 				u.mu.Unlock()
 				return ready, nil
@@ -94,6 +107,7 @@ func (u *Uploader) wait(ctx context.Context, o *owner, ip netip.Addr, file *Shar
 			if current != told {
 				status.Rank, told = proto.Uint32(current), current
 			}
+			_ = stream.SetWriteDeadline(time.Now().Add(writeWait))
 			if err := protocol.WriteFrame(stream, status, false); err != nil {
 				return nil, err
 			}
@@ -115,6 +129,7 @@ func (u *Uploader) wait(ctx context.Context, o *owner, ip netip.Addr, file *Shar
 				if result.frame.Decode(req) != nil || !o.updateRelays(req) {
 					return nil, finishError(stream, wire.Error_MALFORMED)
 				}
+				o.noteHave(req.Have, file.Size())
 				u.mu.Lock()
 				for i, w := range u.waiting {
 					if w.id == id && u.owners[id.peer] == o {

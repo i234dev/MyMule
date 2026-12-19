@@ -15,6 +15,8 @@ import (
 	"mymule/ed3k/transport"
 )
 
+// X18: a FileStatus crossing FileRequest{done} doesn't fail a verified
+// download.
 func TestStatusCrossingDoneAfterVerifiedFile(t *testing.T) {
 	u := &scriptedUploader{file: threeBlockFile(t)}
 	u.afterDone = func(s *transport.Stream) {
@@ -28,8 +30,11 @@ func TestStatusCrossingDoneAfterVerifiedFile(t *testing.T) {
 	expectNoPenalty(t, d, s, u.file)
 }
 
+// X19, X35: NOT_FOUND, and a BUSY saying a lower count fits at once
+// (retry_after 0), lower the count at once; the source isn't dropped
+// (§12.4).
 func TestHashRefusalsLowerTheCount(t *testing.T) {
-	for _, refusal := range []*wire.Error{{Code: wire.Error_NOT_FOUND}, {Code: wire.Error_BUSY, RetryAfter: 30}} {
+	for _, refusal := range []*wire.Error{{Code: wire.Error_NOT_FOUND}, {Code: wire.Error_BUSY}} {
 		u := &scriptedUploader{file: threeBlockFile(t)}
 		u.hash = func(s *transport.Stream, req *wire.HashRequest) bool {
 			if req.Count == 1 {
@@ -49,6 +54,7 @@ func TestHashRefusalsLowerTheCount(t *testing.T) {
 	}
 }
 
+// sameServer dials one uploader n times, from n clients.
 func sameServer(t *testing.T, ctx context.Context, n int) (dialed, incoming []*protocol.Session) {
 	t.Helper()
 	server, key := transferTransport(t)
@@ -72,6 +78,7 @@ func sameServer(t *testing.T, ctx context.Context, n int) (dialed, incoming []*p
 	return dialed, incoming
 }
 
+// memStorage is a Storage in memory.
 type memStorage struct {
 	mu sync.Mutex
 	b  []byte
@@ -97,6 +104,9 @@ func (m *memStorage) WriteAt(p []byte, off int64) (int, error) {
 	return len(p), nil
 }
 
+// X19: in a job, a source refusing every value keeps its stream and gets
+// FileRequest{done}, never a reset; the values and blocks come from another
+// source.
 func TestJobHashRefusalsGetValuesElsewhere(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -132,6 +142,9 @@ func TestJobHashRefusalsGetValuesElsewhere(t *testing.T) {
 	}
 }
 
+// T11: a file stream whose connection is superseded moves to the kept
+// connection at once, as a brief FileRequest for the same file, and goes on
+// with the next block.
 func TestFileStreamMovesToKeptConnection(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()

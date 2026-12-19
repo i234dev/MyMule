@@ -191,7 +191,9 @@ func (u *Uploader) assignLocked(id uploadID, address netip.Addr, now time.Time) 
 		if i == index {
 			break
 		}
-		if w.skip || w.failures >= 2 {
+		// An entry ahead that is offered no slot now leaves it to the
+		// ones behind, as RunOffers does (review X32).
+		if w.skip || !u.servableLocked(w, now) {
 			free++
 		}
 	}
@@ -237,6 +239,7 @@ func (u *Uploader) Handler(session *protocol.Session) protocol.FileHandler {
 		if err != nil || file == nil {
 			return err
 		}
+		o.noteHave(request.Have, file.Size())
 		hold := false
 		defer func() { u.detach(o, hold) }()
 		defer func() {
@@ -253,7 +256,10 @@ func (u *Uploader) Handler(session *protocol.Session) protocol.FileHandler {
 				return err
 			}
 
+			_ = stream.SetWriteDeadline(time.Now().Add(writeWait))
 			if err := protocol.WriteFrame(stream, &wire.FileStatus{Rank: proto.Uint32(0), Have: append([]byte{}, file.have...)}, true); err != nil {
+				// The downloader keeps its queue place (review X39).
+				u.restorePlace(o)
 				return err
 			}
 		}
@@ -397,8 +403,13 @@ func (u *Uploader) serveFile(ctx context.Context, stream *transport.Stream, file
 			default:
 				r := pending[0]
 				pending = pending[1:]
-				if len(pending) == 0 {
-					idle.Reset(u.slotIdle)
+				// The range is outstanding until its Block is sent (§12.2):
+				// the 30 s without one start once it is handed over, not
+				// before a slow read or write (review X30).
+				served := func() {
+					if len(pending) == 0 {
+						idle.Reset(u.slotIdle)
+					}
 				}
 				if u.turnOver(time.Since(o.turn.start), o.turn.bytes.Load()) {
 					return u.rotate(stream, id, address)
@@ -407,6 +418,7 @@ func (u *Uploader) serveFile(ctx context.Context, stream *transport.Stream, file
 					if err := sendHave(); err != nil {
 						return err
 					}
+					served()
 					continue
 				}
 				block, ok := readVerified(file, r, reads)
@@ -422,6 +434,7 @@ func (u *Uploader) serveFile(ctx context.Context, stream *transport.Stream, file
 					if err := sendHave(); err != nil {
 						return err
 					}
+					served()
 					continue
 				}
 				_ = stream.SetWriteDeadline(time.Now().Add(time.Minute))
@@ -433,6 +446,7 @@ func (u *Uploader) serveFile(ctx context.Context, stream *transport.Stream, file
 				}
 				o.turn.bytes.Add(uint64(len(block)))
 				remember(recent, r.offset)
+				served()
 				continue
 			}
 		} else {
@@ -472,6 +486,7 @@ func (u *Uploader) serveFile(ctx context.Context, stream *transport.Stream, file
 			if err := frame.Decode(next); err != nil || !o.updateRelays(next) {
 				return u.refuse(stream, o, wire.Error_MALFORMED)
 			}
+			o.noteHave(next.Have, file.Size())
 			if next.Done {
 				return stream.Close()
 			}
@@ -636,7 +651,10 @@ func validRanges(r *wire.BlockRequest, size uint64) bool {
 	return true
 }
 
+// finishError ends a stream with an Error, within writeWait like every
+// write of the uploader (review X38).
 func finishError(stream *transport.Stream, code wire.Error_Code) error {
+	_ = stream.SetWriteDeadline(time.Now().Add(writeWait))
 	if err := protocol.WriteFrame(stream, &wire.Error{Code: code}, false); err != nil {
 		return err
 	}
@@ -662,8 +680,22 @@ func (u *Uploader) turnOver(age time.Duration, sent uint64) bool {
 	defer u.mu.Unlock()
 	now := time.Now()
 	return slices.ContainsFunc(u.waiting, func(w waitingUpload) bool {
-		return !w.skip && w.failures < 2 && now.Before(w.expires) && u.files[w.id.root] != nil
+		return !w.skip && u.servableLocked(w, now)
 	})
+}
+
+// servableLocked reports a queue entry that may get a slot now: not
+// expired, offered no more after two failed offers, or waiting for a file
+// gone or without a readable piece (§12.5). RunOffers, assignLocked and
+// turnOver share it, so an entry one of them passes over doesn't hold a slot
+// for another (review X23, X32). Entries skipped after their turn are
+// handled by each caller.
+func (u *Uploader) servableLocked(w waitingUpload, now time.Time) bool {
+	if w.failures >= 2 || !now.Before(w.expires) && u.owners[w.id.peer] == nil {
+		return false
+	}
+	file := u.files[w.id.root]
+	return file != nil && file.readable()
 }
 
 // rotate takes the slot away: the downloader goes to the end of the queue,

@@ -170,7 +170,7 @@ func TestSourceExchange(t *testing.T) {
 		{4}: {peer: &wire.Peer{Id: []byte{4}}, at: now},
 	}}
 	asker := uploadID{peer: nodeID{1}, root: root}
-	got := u.pickSourcesLocked(asker, 50, now)
+	got, _ := u.pickSourcesLocked(asker, 50, now)
 	if len(got) != 2 {
 		t.Fatal(got)
 	}
@@ -179,10 +179,10 @@ func TestSourceExchange(t *testing.T) {
 			t.Fatal("asker or stale source sent", p.Id)
 		}
 	}
-	if u.pickSourcesLocked(asker, 50, now.Add(9*time.Minute)) != nil {
+	if _, ok := u.pickSourcesLocked(asker, 50, now.Add(9*time.Minute)); ok {
 		t.Fatal("sources sent twice within 10 min")
 	}
-	if got := u.pickSourcesLocked(asker, 1, now.Add(10*time.Minute)); len(got) != 1 {
+	if got, _ := u.pickSourcesLocked(asker, 1, now.Add(10*time.Minute)); len(got) != 1 {
 		t.Fatal("want_sources not respected", got)
 	}
 }

@@ -18,18 +18,6 @@ import (
 	"mymule/ed3k/transport"
 )
 
-// X18: a FileStatus crossing FileRequest{done} doesn't fail a verified
-// download.
-// X19: NOT_FOUND and a BUSY with retry_after for a HashRequest lower the
-// count; the source isn't dropped (§12.4).
-// sameServer dials one uploader twice, from two clients.
-// memStorage is a Storage in memory.
-// X19: in a job, a source refusing every value keeps its stream and gets
-// FileRequest{done}, never a reset; the values and blocks come from another
-// source.
-// T11: a file stream whose connection is superseded moves to the kept
-// connection at once, as a brief FileRequest for the same file, and goes on
-// with the next block.
 // grantedStream opens a file stream to u and reads the FileStatus granting
 // the slot.
 func grantedStream(t *testing.T, ctx context.Context, u *Uploader, f *SharedFile) (*transport.Stream, *protocol.Session) {

@@ -1,9 +1,12 @@
 package transfer
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"os"
 	"sync"
 	"time"
 
@@ -81,7 +84,9 @@ func (c *counted) Write(p []byte) (int, error) {
 // set, the worker comes back by itself after the told recheck (§12.5). With
 // first set it starts by taking that offer (the place's job ran without a
 // worker). A file stream whose connection is superseded moves to the kept
-// connection (§4.6).
+// connection (§4.6). While a file stream is open the worker holds the
+// uploader's turn: at most one file stream is open to an uploader, and
+// files wanted from it are asked for in turn (§12.5, review X33).
 func (d *Downloader) download(ctx context.Context, session *protocol.Session, root filehash.Digest, size uint64, dst *counted, job *assembly, first *offer) error {
 	id := uploadID{session.PeerNodeID(), root}
 	if !d.allowed(id, time.Now()) {
@@ -103,16 +108,23 @@ func (d *Downloader) download(ctx context.Context, session *protocol.Session, ro
 			return nil
 		}
 	}
+	turn := &streamTurn{d: d, peer: id.peer}
+	defer turn.drop()
 	brief := false
 	o := first
 	var pinned *protocol.Session // a session Moved returned as is
+	var place *Queued            // the place held, while awaited
+	var comeBack time.Time       // when to come back to it
 	for {
 		var err error
 		if o != nil {
 			session = o.session
-			err = d.takeOffer(ctx, id, o, size, dst, job, session != pinned)
+			err = d.takeOffer(ctx, id, o, size, dst, job, session != pinned, turn)
 			o = nil
 		} else {
+			if err := turn.take(ctx, true); err != nil {
+				return err
+			}
 			req := &wire.FileRequest{Root: root[:], Brief: brief}
 			if d != nil && d.Source != nil {
 				p := d.Source()
@@ -125,9 +137,14 @@ func (d *Downloader) download(ctx context.Context, session *protocol.Session, ro
 			err = d.receive(ctx, session, stream, root, size, dst, job, session != pinned)
 		}
 		if errors.Is(err, errMoved) {
+			// The turn stays: the old stream is open until the uploader
+			// closes it after answering the new one (§12.5).
 			next, merr := d.Moved(ctx, session)
-			if merr != nil || next == nil || next.PeerNodeID() != id.peer {
-				return errors.Join(err, merr, transport.ErrPeerDenied)
+			if merr != nil {
+				return errors.Join(err, merr)
+			}
+			if next == nil || next.PeerNodeID() != id.peer {
+				return errNoKept
 			}
 			if next == session {
 				pinned = session
@@ -135,24 +152,35 @@ func (d *Downloader) download(ctx context.Context, session *protocol.Session, ro
 			session, brief = next, true
 			continue
 		}
+		turn.drop()
 		var q *Queued
-		if !errors.As(err, &q) {
+		switch {
+		case errors.Is(err, errOfferBusy):
+			// Our stream for another file is open to this uploader: it
+			// gets the slot there (§12.5).
+			if place == nil {
+				return nil
+			}
+		case errors.As(err, &q):
+			d.remember(id, q.Recheck)
+			if w == nil || q.Recheck == 0 {
+				return err
+			}
+			place, comeBack = q, time.Now().Add(q.Recheck)
+		default:
 			if err == nil {
 				d.forget(id)
 			}
 			return err
 		}
-		d.remember(id, q.Recheck)
-		if w == nil || q.Recheck == 0 {
-			return err
-		}
-		o, err = d.await(ctx, w, q)
+		o, err = d.await(ctx, w, place, comeBack)
 		if o != nil {
 			continue
 		}
 		if !errors.As(err, &q) {
 			return err
 		}
+		place = nil
 		// Come back after the told recheck (§12.5), over the same
 		// connection when it is still up.
 		if session.Context().Err() != nil {
@@ -176,6 +204,73 @@ func (d *Downloader) download(ctx context.Context, session *protocol.Session, ro
 	}
 }
 
+// errNoKept: a moved file stream found no connection kept in place of the
+// lost one (§4.6).
+var errNoKept = errors.New("ed3k transfer: no connection kept in place of the lost one")
+
+// errOfferBusy: a SlotOffer came while our file stream for another file
+// was open to that uploader, so it closed unanswered (§12.5).
+var errOfferBusy = errors.New("ed3k transfer: offer left for the open file stream")
+
+// streamTurn is a worker's hold on an uploader's turn: at most one file
+// stream of this downloader is open to an uploader (§12.5).
+type streamTurn struct {
+	d       *Downloader
+	peer    nodeID
+	release func()
+}
+
+// take gets the turn, waiting for it when wait is set; it is a no-op while
+// held.
+func (t *streamTurn) take(ctx context.Context, wait bool) error {
+	if t.release != nil || t.d == nil {
+		return nil
+	}
+	for {
+		t.d.mu.Lock()
+		if t.d.streams == nil {
+			t.d.streams = make(map[nodeID]chan struct{})
+		}
+		busy, held := t.d.streams[t.peer]
+		if !held {
+			free := make(chan struct{})
+			t.d.streams[t.peer] = free
+			t.d.mu.Unlock()
+			t.release = func() {
+				t.d.mu.Lock()
+				delete(t.d.streams, t.peer)
+				close(free)
+				t.d.mu.Unlock()
+			}
+			return nil
+		}
+		t.d.mu.Unlock()
+		if !wait {
+			return errOfferBusy
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-busy:
+		}
+	}
+}
+
+func (t *streamTurn) drop() {
+	if t.release != nil {
+		t.release()
+		t.release = nil
+	}
+}
+
+// streamOpen reports a file stream of ours open to the peer.
+func (d *Downloader) streamOpen(peer nodeID) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	_, open := d.streams[peer]
+	return open
+}
+
 // source is the downloader's side of one file stream. Each read waits at
 // most idle for a new byte (and never past hard), so a stall is a lack of
 // progress rather than a slow transfer (§12.4, §12.5).
@@ -189,7 +284,10 @@ type source struct {
 	rank, recheck uint32
 	total         uint64
 	closed        bool
-	hashesBusy    time.Time // a BUSY's retry_after on hash values
+	hashesBusy    time.Time       // a BUSY's retry_after on hash values
+	hashCap       uint64          // the count to ask at most, after a BUSY with retry_after
+	missing       map[uint64]bool // blocks whose values the source refused NOT_FOUND
+	peer          nodeID
 }
 
 func (s *source) Read(p []byte) (int, error) {
@@ -234,6 +332,7 @@ func (s *source) update(st *wire.FileStatus) (bool, error) {
 	}
 	if st.Have != nil {
 		s.have = st.Have
+		s.missing = nil // a partial source may hold more values now
 	}
 	lost := false
 	if st.Rank != nil {
@@ -354,23 +453,45 @@ func (d *Downloader) receive(ctx context.Context, session *protocol.Session, str
 			}
 		}()
 	}
-	src := &source{ctx: ctx, stream: stream, idle: time.Minute}
-	defer stream.CancelRead(0)
-	defer func() {
-		if !src.closed {
-			stream.CancelWrite(0)
-		}
-	}()
+	src := &source{ctx: ctx, stream: stream, idle: time.Minute, peer: session.PeerNodeID()}
 	stop := context.AfterFunc(ctx, src.interrupt)
-	defer stop()
 	err := d.transfer(src, session, root, size, dst, job)
-	if err != nil && parent.Err() == nil && errors.Is(context.Cause(ctx), errMoved) {
-		var q *Queued
-		if !errors.As(err, &q) {
-			return errMoved
-		}
+	stop()
+	var q *Queued
+	if err != nil && parent.Err() == nil && errors.Is(context.Cause(ctx), errMoved) && !errors.As(err, &q) {
+		// The uploader closes the old stream once it answered the new
+		// one's first FileRequest (§4.6, §12.5): not reset here, only
+		// read to its end (review X34).
+		go drainReplaced(stream)
+		return errMoved
+	}
+	stream.CancelRead(0)
+	if !src.closed {
+		stream.CancelWrite(0)
+	}
+	if err != nil && !errors.As(err, &q) && src.rank > 0 {
+		// A place told to stay connected is kept 30 min after its
+		// connection ends (§12.5, review X36).
+		d.remember(uploadID{src.peer, root}, 0)
 	}
 	return err
+}
+
+// replacedWait bounds the wait for the uploader to close a replaced
+// stream: a losing connection is closed 60 s after it lost (§4.6).
+const replacedWait = time.Minute
+
+// drainReplaced reads a stream replaced by a move until the uploader closes
+// it, discarding what comes (a Block cut short is no fault, §12.5), then
+// closes this side too.
+func drainReplaced(stream *transport.Stream) {
+	_ = stream.SetReadDeadline(time.Now().Add(replacedWait))
+	if _, err := io.Copy(io.Discard, stream); err == nil {
+		_ = stream.Close()
+		return
+	}
+	stream.CancelRead(0)
+	stream.CancelWrite(0)
 }
 
 func (d *Downloader) transfer(src *source, session *protocol.Session, root filehash.Digest, size uint64, dst *counted, job *assembly) error {
@@ -405,6 +526,17 @@ func (d *Downloader) transfer(src *source, session *protocol.Session, root fileh
 		if provenBad {
 			if writeErr := src.write(&wire.BadBlock{Offset: bad.offset}); writeErr == nil {
 				src.closed = stream.Close() == nil
+			}
+		}
+		if failed && !provenBad && job != nil {
+			// Under an unproven size the tentative values go, and their
+			// sources are not used for this file for 4 h either; a size
+			// to retry with is the caller's (§12.3, review X40).
+			for _, peer := range job.hashes.drop() {
+				job.exclude(peer)
+				if peer != src.peer {
+					d.skip(uploadID{peer, root})
+				}
 			}
 		}
 		if failed || errors.Is(err, filehash.ErrProof) || errors.Is(err, ErrBlockLayout) {
@@ -471,46 +603,79 @@ func (b *badBlock) Unwrap() error { return b.cause }
 // per-file budget. A downloader asks for more in several requests.
 const hashBatch = filehash.MaxQueuedHashCount
 
-// rangeCache keeps verified hash ranges. A job shares one among its
-// sources: values verified under the root serve every source's blocks, so
-// values one source refuses come from another (§12.4).
+// rangeCache keeps verified hash ranges and the source of each. A job
+// shares one among its sources: values verified under the root serve every
+// source's blocks, so values one source refuses come from another (§12.4).
 type rangeCache struct {
 	mu   sync.Mutex
-	tail *filehash.VerifiedRange // holds the final block
-	list []*filehash.VerifiedRange
+	tail cachedRange // holds the final block
+	list []cachedRange
+	// sources of values added since the last drop: all gave values
+	// under the tentative size (§12.3)
+	sources map[nodeID]bool
+}
+
+type cachedRange struct {
+	v    *filehash.VerifiedRange
+	from nodeID
 }
 
 const cachedRanges = 64
 
-func (c *rangeCache) find(pos uint64) *filehash.VerifiedRange {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.tail.Covers(pos) {
-		return c.tail
+func (c *rangeCache) lookup(pos uint64) *cachedRange {
+	if c.tail.v.Covers(pos) {
+		return &c.tail
 	}
-	for _, v := range c.list {
-		if v.Covers(pos) {
-			return v
+	for i := range c.list {
+		if c.list[i].v.Covers(pos) {
+			return &c.list[i]
 		}
 	}
 	return nil
 }
 
-func (c *rangeCache) add(v *filehash.VerifiedRange, total uint64) {
+func (c *rangeCache) find(pos uint64) *filehash.VerifiedRange {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if r := c.lookup(pos); r != nil {
+		return r.v
+	}
+	return nil
+}
+
+func (c *rangeCache) add(v *filehash.VerifiedRange, total uint64, from nodeID) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.sources == nil {
+		c.sources = make(map[nodeID]bool)
+	}
+	c.sources[from] = true
 	if v.Covers(total - 1) {
-		c.tail = v
+		c.tail = cachedRange{v, from}
 		return
 	}
 	if len(c.list) >= cachedRanges {
 		c.list = c.list[1:]
 	}
-	c.list = append(c.list, v)
+	c.list = append(c.list, cachedRange{v, from})
+}
+
+// drop forgets every value, as for a size found unproven (§12.3), and
+// returns the sources that gave values under it.
+func (c *rangeCache) drop() []nodeID {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []nodeID
+	for peer := range c.sources {
+		out = append(out, peer)
+	}
+	c.tail, c.list, c.sources = cachedRange{}, nil, nil
+	return out
 }
 
 // hashRefused: the source refused values for a single block, BUSY or
-// NOT_FOUND, after lower counts (§12.4). No fault; the stream stays open.
+// NOT_FOUND, after lower counts, or values for several with a BUSY whose
+// retry_after says when they fit (§12.4). No fault; the stream stays open.
 type hashRefused struct {
 	code  wire.Error_Code
 	retry time.Duration
@@ -518,93 +683,179 @@ type hashRefused struct {
 
 func (h *hashRefused) Error() string { return "ed3k transfer: source refused hash values" }
 
+// errExcluded ends a job's source whose hash values were dropped with an
+// unproven size (§12.3).
+var errExcluded = fmt.Errorf("%w: hash values under an unproven size dropped", ErrIncomplete)
+
+// What became of one block at one source.
+type outcome int
+
+const (
+	fetched         outcome = iota // received and verified from this source
+	present                        // verified already: done in the job or in dst
+	notHeld                        // the source doesn't hold its piece now
+	valuesLater                    // the source refused its values until src.hashesBusy
+	valuesElsewhere                // the source doesn't hold its values (NOT_FOUND)
+	claimed                        // another worker of the job fetches it
+)
+
 func downloadBlocks(src *source, root filehash.Digest, size uint64, dst *counted, job *assembly) error {
 	total := 1 + (size-1)/filehash.BlockSize
 	src.total = total
-	// Random-access jobs verify the final block first when possible. This
-	// establishes the size before attributing corruption to any sender.
-	batch := uint64(hashBatch)
-	if len(src.have) > 0 {
-		batch = filehash.PieceSize / filehash.BlockSize
-	}
 	cache := &rangeCache{}
 	if job != nil {
 		cache = &job.hashes
 	}
-	start := uint64(0)
-	if job == nil && dst != nil {
+	if job == nil {
 		// A stream opened anew goes on after the blocks written.
-		start = min(dst.n/filehash.BlockSize, total)
-	}
-	for step := start; step < total; {
-		pos := step
-		if job != nil {
-			pos = (step + total - 1) % total
+		start := uint64(0)
+		if dst != nil {
+			start = min(dst.n/filehash.BlockSize, total)
 		}
-		if err := src.ctx.Err(); err != nil {
+		for pos := start; pos < total; pos++ {
+			if o, err := src.fetch(root, size, pos, cache, dst, nil); err != nil {
+				return err
+			} else if o != fetched && o != present {
+				return ErrIncomplete
+			}
+		}
+		return nil
+	}
+	// A job sweeps the blocks, verifying the final one first when possible:
+	// this establishes the size before attributing corruption to any
+	// sender (§12.3). Blocks skipped for now are swept again while the
+	// source may still give them: values refused BUSY after the told
+	// retry_after, blocks another worker holds or whose values another
+	// source may bring once something changes. The worker ends, and sends
+	// done, once the job is complete or the source can give nothing more
+	// (review X31).
+	for {
+		if job.excluded(src.peer) {
+			return errExcluded
+		}
+		wake := job.watch()
+		progress, again := false, false
+		for step := uint64(0); step < total; step++ {
+			if err := src.ctx.Err(); err != nil {
+				return err
+			}
+			o, err := src.fetch(root, size, (step+total-1)%total, cache, nil, job)
+			if err != nil {
+				return err
+			}
+			switch o {
+			case fetched:
+				progress = true
+			case valuesLater, claimed:
+				again = true
+			case valuesElsewhere:
+				again = again || job.others()
+			}
+		}
+		if job.complete() {
+			return nil
+		}
+		if progress {
+			continue
+		}
+		if !again {
+			return nil
+		}
+		until := time.Now().Add(time.Hour)
+		if src.hashesBusy.After(time.Now()) {
+			until = src.hashesBusy
+		}
+		if err := src.wait(until, wake); err != nil {
 			return err
 		}
-		offset := pos * filehash.BlockSize
-		if !hasPiece(src.have, offset) {
-			if job != nil {
-				step++
-				continue
-			}
-			return ErrIncomplete
+	}
+}
+
+// fetch gets block pos from the source when it can: its hash values from
+// the cache or the source, then the block itself. A plain download (job
+// nil) waits out a short BUSY here.
+func (src *source) fetch(root filehash.Digest, size, pos uint64, cache *rangeCache, dst *counted, job *assembly) (outcome, error) {
+	total := src.total
+	batch := uint64(hashBatch)
+	if len(src.have) > 0 {
+		batch = filehash.PieceSize / filehash.BlockSize
+	}
+	for {
+		if err := src.ctx.Err(); err != nil {
+			return 0, err
+		}
+		if !hasPiece(src.have, pos*filehash.BlockSize) {
+			return notHeld, nil
 		}
 		if job != nil && job.isDone(pos) {
-			step++
-			continue
+			return present, nil
 		}
 		var verified *filehash.VerifiedRange
 		if total > 1 {
 			verified = cache.find(pos)
-			if verified == nil && job != nil && time.Now().Before(src.hashesBusy) {
-				step++ // BUSY: not asked again before its retry_after
+		}
+		if total > 1 && verified == nil {
+			if src.missing[pos] {
+				return valuesElsewhere, nil
+			}
+			if wait := time.Until(src.hashesBusy); wait > 0 {
+				if job != nil {
+					return valuesLater, nil // not asked again before retry_after
+				}
+				if err := src.pause(wait); err != nil {
+					return 0, err
+				}
 				continue
 			}
-			if verified == nil {
-				first := pos / batch * batch
-				v, err := src.hashes(root, size, pos, first, min(total-first, batch))
-				if errors.Is(err, errSlotLost) {
-					return src.leave()
-				}
-				var refused *hashRefused
-				if errors.As(err, &refused) {
-					if job != nil {
-						// Other sources give these values and
-						// this block (§12.4).
-						if refused.code == wire.Error_BUSY {
-							src.hashesBusy = time.Now().Add(max(refused.retry, time.Minute))
-						}
-						step++
-						continue
-					}
-					if refused.code != wire.Error_BUSY || refused.retry == 0 || refused.retry > time.Minute {
-						return ErrIncomplete
-					}
-					if err := src.pause(refused.retry); err != nil {
-						return err
-					}
-					continue
-				}
-				if err != nil {
-					return err
-				}
-				cache.add(v, total)
-				verified = v
+			first := pos / batch * batch
+			count := min(total-first, batch)
+			if src.hashCap > 0 && count > src.hashCap {
+				first, count = pos, min(src.hashCap, total-pos)
 			}
+			v, err := src.hashes(root, size, pos, first, count)
+			if errors.Is(err, errSlotLost) {
+				return 0, src.leave()
+			}
+			var refused *hashRefused
+			if errors.As(err, &refused) {
+				if refused.code == wire.Error_NOT_FOUND {
+					// Other sources give these values (§12.4).
+					if job == nil {
+						return 0, ErrIncomplete
+					}
+					if src.missing == nil {
+						src.missing = make(map[uint64]bool)
+					}
+					src.missing[pos] = true
+					return valuesElsewhere, nil
+				}
+				// BUSY: not asked again sooner than its retry_after; 0
+				// is no hint, 60 s (§5.6).
+				wait := refused.retry
+				if wait == 0 {
+					wait = time.Minute
+				}
+				src.hashesBusy = time.Now().Add(wait)
+				if job == nil && (refused.retry == 0 || refused.retry > time.Minute) {
+					return 0, ErrIncomplete
+				}
+				continue
+			}
+			if err != nil {
+				return 0, err
+			}
+			cache.add(v, total, src.peer)
+			verified = v
 		}
 		if src.rank != 0 {
 			// The slot went while hashes were awaited (recheck 0).
 			if err := src.awaitSlot(); err != nil {
-				return err
+				return 0, err
 			}
 			continue
 		}
 		if job != nil && !job.claim(pos) {
-			step++
-			continue
+			return claimed, nil
 		}
 		err := readBlock(src, root, size, pos, verified, dst, job)
 		if job != nil {
@@ -612,42 +863,118 @@ func downloadBlocks(src *source, root filehash.Digest, size uint64, dst *counted
 		}
 		switch {
 		case err == nil:
-			step++
+			return fetched, nil
 		case errors.Is(err, errNotHeld):
-			if job == nil {
-				return ErrIncomplete
-			}
-			step++
+			return notHeld, nil
 		case errors.Is(err, errSlotLost):
 			if src.recheck > 0 {
-				return src.leave()
+				return 0, src.leave()
 			}
 			if err := src.awaitSlot(); err != nil {
-				return err
+				return 0, err
 			}
 		default:
-			return err
+			return 0, err
 		}
 	}
-	return nil
 }
 
 // pause waits before asking a refused value again, when the BUSY told when
-// it would fit (§12.4).
+// it would fit (§12.4), answering what the uploader sends meanwhile.
 func (s *source) pause(d time.Duration) error {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-s.ctx.Done():
-		return s.ctx.Err()
-	case <-t.C:
-		return nil
+	return s.wait(time.Now().Add(d), nil)
+}
+
+// wait reads the stream until until, wake, or a have update, answering a
+// ping meanwhile (§12.5): a wait never leaves a FileStatus unread. A slot
+// taken away with recheck above 0 ends the stream with a Queued.
+func (s *source) wait(until time.Time, wake <-chan struct{}) error {
+	for {
+		if err := s.ctx.Err(); err != nil {
+			return err
+		}
+		select {
+		case <-wake:
+			return nil
+		default:
+		}
+		if !time.Now().Before(until) {
+			return nil
+		}
+		b, err := s.peek(until, wake)
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		frame, err := protocol.ReadFrame(io.MultiReader(bytes.NewReader(b), s))
+		if err != nil {
+			return err
+		}
+		switch frame.Type {
+		case protocol.TypeFileStatus:
+		case protocol.TypeError:
+			return decodeAnswer(frame, new(wire.FileStatus))
+		default:
+			return ErrBlockLayout // nothing was asked
+		}
+		status := new(wire.FileStatus)
+		if err := frame.Decode(status); err != nil {
+			return err
+		}
+		if _, err := s.update(status); err != nil {
+			return err
+		}
+		if s.rank != 0 && s.recheck > 0 {
+			return s.leave()
+		}
+		if status.Have != nil {
+			return nil
+		}
 	}
 }
 
-// hashes fetches and verifies values for a range holding pos. A BUSY or
-// NOT_FOUND is asked again with half the count, from pos on; refused for
-// pos alone, the values come from elsewhere (§12.4).
+// peek reads the first byte of the next frame, waiting until until or
+// wake. A wake sets the read deadline before peek returns, so it never
+// cuts a later read short.
+func (s *source) peek(until time.Time, wake <-chan struct{}) ([]byte, error) {
+	s.mu.Lock()
+	if err := s.ctx.Err(); err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	_ = s.stream.SetReadDeadline(until)
+	s.mu.Unlock()
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		select {
+		case <-wake:
+			s.mu.Lock()
+			_ = s.stream.SetReadDeadline(time.Now())
+			s.mu.Unlock()
+		case <-stop:
+		}
+	}()
+	defer func() { close(stop); <-stopped }()
+	b := make([]byte, 1)
+	for {
+		n, err := s.stream.Read(b)
+		if n == 1 {
+			return b, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+}
+
+// hashes fetches and verifies values for a range holding pos. A NOT_FOUND,
+// or a BUSY saying a lower count fits at once (retry_after 0), is asked
+// again with half the count, from pos on. A BUSY with a retry_after is not
+// asked again sooner (§5.6): the next request after it asks half the count.
+// Refused for pos alone, the values come from elsewhere (§12.4).
 func (s *source) hashes(root filehash.Digest, size, pos, first, count uint64) (*filehash.VerifiedRange, error) {
 	for {
 		if err := s.write(&wire.HashRequest{First: first, Count: uint32(count)}); err != nil {
@@ -659,9 +986,12 @@ func (s *source) hashes(root filehash.Digest, size, pos, first, count uint64) (*
 		s.idle, s.hard = blockStall, time.Time{}
 		var remote *protocol.RemoteError
 		if errors.As(err, &remote) && (remote.Code == wire.Error_BUSY || remote.Code == wire.Error_NOT_FOUND) {
-			if count > 1 {
+			if count > 1 && (remote.Code == wire.Error_NOT_FOUND || remote.RetryAfter == 0) {
 				first, count = pos, max(1, min(count/2, s.total-pos))
 				continue
+			}
+			if count > 1 {
+				s.hashCap = max(1, count/2)
 			}
 			return nil, &hashRefused{remote.Code, remote.RetryAfter}
 		}

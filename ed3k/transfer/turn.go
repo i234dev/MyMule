@@ -28,6 +28,9 @@ type owner struct {
 	session          *protocol.Session
 	turn             *turn
 	hold             *time.Timer
+	// place is the queue entry a slot was granted from, at placeIndex.
+	place      waitingUpload
+	placeIndex int
 	// complete: the downloader's last FileRequest.have shows the whole
 	// file, so its slot ends without a hold (§12.5).
 	complete atomic.Bool
@@ -64,8 +67,8 @@ func (u *Uploader) attach(o *owner, addr netip.AddrPort, brief bool, want uint32
 	var rank uint32
 	var code wire.Error_Code
 	prev := false
-	var prevID uploadID
-	var prevSwitched time.Time
+	var prevEntry waitingUpload
+	prevIndex := 0
 	if old != nil && old.turn != nil && u.active[o.id.peer] {
 		if file == nil {
 			code = wire.Error_NOT_FOUND
@@ -76,8 +79,7 @@ func (u *Uploader) attach(o *owner, addr netip.AddrPort, brief bool, want uint32
 		// A switch whose FileStatus fails changes nothing: the entry keeps
 		// its file and switch time (§12.5, review X26).
 		if i := slices.IndexFunc(u.waiting, func(w waitingUpload) bool { return w.id.peer == o.id.peer }); i >= 0 {
-			prev = true
-			prevID, prevSwitched = u.waiting[i].id, u.waiting[i].switched
+			prev, prevEntry, prevIndex = true, u.waiting[i], i
 		}
 		file, rank, code = u.assignLocked(o.id, addr.Addr(), now)
 	}
@@ -117,10 +119,12 @@ func (u *Uploader) attach(o *owner, addr netip.AddrPort, brief bool, want uint32
 			delete(u.active, o.id.peer)
 		}
 		if prev {
-			for i, w := range u.waiting {
-				if w.id == o.id {
-					u.waiting[i].id, u.waiting[i].switched = prevID, prevSwitched
-				}
+			if i := slices.IndexFunc(u.waiting, func(w waitingUpload) bool { return w.id.peer == o.id.peer }); i >= 0 {
+				u.waiting[i].id, u.waiting[i].switched, u.waiting[i].address = prevEntry.id, prevEntry.switched, prevEntry.address
+			} else if u.owners[o.id.peer] == old {
+				// Granted from the queue: the place comes back
+				// (review X39).
+				u.waiting = slices.Insert(u.waiting, min(prevIndex, len(u.waiting)), prevEntry)
 			}
 		}
 		return nil, 0, err

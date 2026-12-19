@@ -256,7 +256,10 @@ func (u *Uploader) Handler(session *protocol.Session) protocol.FileHandler {
 				return err
 			}
 
+			_ = stream.SetWriteDeadline(time.Now().Add(writeWait))
 			if err := protocol.WriteFrame(stream, &wire.FileStatus{Rank: proto.Uint32(0), Have: append([]byte{}, file.have...)}, true); err != nil {
+				// The downloader keeps its queue place (review X39).
+				u.restorePlace(o)
 				return err
 			}
 		}
@@ -648,7 +651,10 @@ func validRanges(r *wire.BlockRequest, size uint64) bool {
 	return true
 }
 
+// finishError ends a stream with an Error, within writeWait like every
+// write of the uploader (review X38).
 func finishError(stream *transport.Stream, code wire.Error_Code) error {
+	_ = stream.SetWriteDeadline(time.Now().Add(writeWait))
 	if err := protocol.WriteFrame(stream, &wire.Error{Code: code}, false); err != nil {
 		return err
 	}

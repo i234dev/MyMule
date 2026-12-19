@@ -9,8 +9,10 @@ import (
 	"time"
 
 	"mymule/ed3k/filehash"
+	"mymule/ed3k/internal/endpoint"
 	wire "mymule/ed3k/proto"
 	"mymule/ed3k/protocol"
+	"mymule/ed3k/transport"
 )
 
 type slowReader struct{ r io.ReaderAt }
@@ -131,4 +133,42 @@ func TestDoneAndCompleteHaveEndHold(t *testing.T) {
 	protocol.WriteFrame(s, &wire.FileRequest{Have: []byte{0x01}}, false)
 	s.Close()
 	waitFor(t, ctx, u, "slot released without hold", func() bool { return len(u.active) == 0 && len(u.owners) == 0 })
+}
+
+// X39: when the FileStatus granting a slot from the queue cannot be
+// written, the downloader keeps its queue place.
+func TestFailedGrantKeepsPlace(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	f := threeBlockFile(t)
+	u := NewUploader(1, false)
+	u.Share(f)
+	dialed, incoming := sessionPair(t, ctx)
+	peer := incoming.PeerNodeID()
+	ep, err := endpoint.UDP(incoming.RemoteAddr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := waitingUpload{id: uploadID{nodeID{9}, f.Root()}, address: netip.MustParseAddr("192.0.2.9"), expires: time.Now().Add(time.Hour), skip: true}
+	place := waitingUpload{id: uploadID{peer, f.Root()}, address: ep.Addr(), expires: time.Now().Add(time.Hour)}
+	u.waiting = []waitingUpload{other, place}
+	attached := make(chan error, 1)
+	go incoming.ServeExchange(ctx, nil, func(ctx context.Context, s *transport.Stream, _ protocol.Frame) error {
+		s.Close() // the grant cannot be written
+		_, _, err := u.attach(&owner{id: place.id, stream: s, session: incoming}, ep, true, 0)
+		attached <- err
+		return err
+	})
+	root := f.Root()
+	if _, err := dialed.OpenFile(ctx, &wire.FileRequest{Root: root[:]}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-attached; err == nil {
+		t.Fatal("grant written on a closed stream")
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if len(u.waiting) != 2 || u.waiting[1].id != place.id || len(u.active) != 0 {
+		t.Fatal("queue place lost with the failed grant", u.waiting, u.active)
+	}
 }

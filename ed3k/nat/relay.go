@@ -55,6 +55,17 @@ type RelayService struct {
 	reserved  map[*protocol.Session]context.CancelFunc
 	rates     rateWindow[relayRate]
 	punches   ratePeriod // punches T starts per minute, never evicted
+
+	// Index: this node is an index node, whose connections idle 300 s
+	// (§11): its relay answers that ttl. Set before use.
+	Index bool
+	// LongIdle reports a relay the node dials with the index idle timeout
+	// of 300 s (§11 Keepalive); a leaf PINGs a reservation there every
+	// 60 s ±10 % instead of every 20 s. Set before use.
+	LongIdle func(kad.ID) bool
+	// OnLost is called when a reservation's connection ends, so the leaf
+	// replaces it at once (§9.4). Set before use.
+	OnLost func()
 }
 
 // NewRelayService serves relay reservations while serve reports true (a
@@ -122,7 +133,7 @@ func (r *RelayService) handleReserve(s *protocol.Session, request *wire.Relay) (
 		return &wire.Relay{}, nil
 	}
 	if index >= 0 {
-		return &wire.Relay{Ttl: 30}, nil
+		return &wire.Relay{Ttl: r.ttl()}, nil
 	}
 	// One slot per leaf node ID, held by all its connections (§9.4). A leaf
 	// moving its reservation off a losing duplicate connection keeps the
@@ -143,7 +154,16 @@ func (r *RelayService) handleReserve(s *protocol.Session, request *wire.Relay) (
 		defer r.mu.Unlock()
 		r.removeLocked(id, s)
 	})
-	return &wire.Relay{Ttl: 30}, nil
+	return &wire.Relay{Ttl: r.ttl()}, nil
+}
+
+// ttl is the time the relay keeps a slot without traffic: its idle timeout
+// (§9.4, §4.1; 300 s at an index node, §11).
+func (r *RelayService) ttl() uint32 {
+	if r.Index {
+		return 300
+	}
+	return 30
 }
 
 func (r *RelayService) removeLocked(id kad.ID, s *protocol.Session) {
@@ -202,12 +222,34 @@ func (r *RelayService) host(ip netip.Addr) netip.Prefix {
 	return netip.PrefixFrom(ip, bits).Masked()
 }
 
-// Reserve holds a slot on a verified relay and sends the selective keepalive.
+// Reserve holds a slot on a relay whose Hello shows RELAY and nat = 1 and
+// sends the selective keepalive. The connection may be either side's: one
+// connection per family carries the requests of both (§4.6); listing the
+// relay still needs a connection the node opened (§9.4 Listing).
 func (r *RelayService) Reserve(ctx context.Context, s *protocol.Session) error {
 	hello := s.PeerHello()
-	if !s.Initiated() || hello.Caps&2 == 0 || hello.Nat != 1 {
+	if hello.Caps&2 == 0 || hello.Nat != 1 {
 		return protocol.ErrUnsupported
 	}
+	return r.reserve(ctx, s)
+}
+
+// Reserved reports a reservation this node holds over s as a leaf.
+func (r *RelayService) Reserved(s *protocol.Session) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.reserved[s] != nil
+}
+
+// Move repeats Relay{reserve} on the connection kept when the one holding
+// the reservation lost to a duplicate (§4.6, §9.4 One slot per leaf). The
+// relay keeps the slot; its Hello may show RELAY cleared while full.
+func (r *RelayService) Move(ctx context.Context, s *protocol.Session) error {
+	return r.reserve(ctx, s)
+}
+
+func (r *RelayService) reserve(ctx context.Context, s *protocol.Session) error {
+	hello := s.PeerHello()
 	r.mu.Lock()
 	if r.reserved[s] != nil {
 		r.mu.Unlock()
@@ -218,7 +260,8 @@ func (r *RelayService) Reserve(ctx context.Context, s *protocol.Session) error {
 	r.mu.Unlock()
 	reply := new(wire.Relay)
 	err := s.Request(ctx, &wire.Relay{Reserve: true}, reply, false)
-	if err == nil && (reply.Ttl == 0 || reply.Ttl > 300 || reply.Ttl > 30 && hello.Caps&4 == 0) {
+	// ttl is informational (§9.4): only a slot of 0 s is no reservation.
+	if err == nil && reply.Ttl == 0 {
 		err = protocol.ErrMalformed
 	}
 	if err != nil {
@@ -228,16 +271,28 @@ func (r *RelayService) Reserve(ctx context.Context, s *protocol.Session) error {
 		stop()
 		return err
 	}
+	// At an index node the connection idles 300 s when the node dialled
+	// it as one (§11 Keepalive): PING every 60 s ±10 %, else every 20 s
+	// (§4.1). The relay's ttl does not decide it (review N26).
+	long := hello.Caps&4 != 0 && s.Initiated() && r.LongIdle != nil && r.LongIdle(kad.ID(s.PeerNodeID()))
 	go func() {
 		interval := func() time.Duration {
-			if hello.Caps&4 != 0 && reply.Ttl >= 120 {
+			if long {
 				return time.Duration(54000+mathrand.IntN(12001)) * time.Millisecond
 			}
 			return 20 * time.Second
 		}
 		ticker := time.NewTicker(interval())
 		defer ticker.Stop()
-		defer func() { r.mu.Lock(); delete(r.reserved, s); r.mu.Unlock(); stop() }()
+		defer func() {
+			r.mu.Lock()
+			delete(r.reserved, s)
+			r.mu.Unlock()
+			stop()
+			if r.OnLost != nil && s.Context().Err() != nil {
+				r.OnLost()
+			}
+		}()
 		for {
 			select {
 			case <-keep.Done():

@@ -264,3 +264,87 @@ func (n *Node) callback(ctx context.Context, id kad.ID, ep netip.AddrPort, r4, r
 	}
 	return n.reachPeer(ctx, id, eps, relays)
 }
+
+// wakeRelays asks Maintain to replace a lost reservation at once (§9.4).
+func (n *Node) wakeRelays() {
+	select {
+	case n.relayWake <- struct{}{}:
+	default:
+	}
+}
+
+// followSuperseded moves the reservation held on s to the kept connection
+// once s loses to a duplicate (§4.6, §9.4 One slot per leaf): the leaf
+// repeats Relay{reserve} there at once, before s closes (review T11).
+func (n *Node) followSuperseded(s *protocol.Session) {
+	lost := s.Superseded()
+	if lost == nil {
+		return
+	}
+	go func() {
+		select {
+		case <-s.Context().Done():
+			return
+		case <-lost:
+		}
+		kept := n.keptSession(s)
+		if kept == nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(n.ctx, 5*time.Second)
+		err := n.relays.Move(ctx, kept)
+		cancel()
+		if err != nil {
+			n.wakeRelays()
+			return
+		}
+		n.mu.Lock()
+		var contact kad.Contact
+		for c, live := range n.live {
+			if live == kept {
+				contact = c
+			}
+		}
+		n.mu.Unlock()
+		if contact.Endpoint.IsValid() {
+			n.rememberRelay(contact, kept)
+		}
+		n.followSuperseded(kept)
+	}()
+}
+
+// keptSession finds the connection that won over s: same peer and family,
+// open and not superseded itself, opened by either side.
+func (n *Node) keptSession(s *protocol.Session) *protocol.Session {
+	from, err := endpoint.UDP(s.RemoteAddr())
+	if err != nil {
+		return nil
+	}
+	ok := func(c *protocol.Session) bool {
+		if c == s || c.Context().Err() != nil || c.PeerNodeID() != s.PeerNodeID() {
+			return false
+		}
+		if ep, err := endpoint.UDP(c.RemoteAddr()); err != nil || ep.Addr().Is6() != from.Addr().Is6() {
+			return false
+		}
+		select {
+		case <-c.Superseded():
+			return false
+		default:
+			return true
+		}
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for _, c := range n.live {
+		if ok(c) {
+			return c
+		}
+	}
+	for c := range n.inbound {
+		if ok(c) {
+			return c
+		}
+	}
+	return nil
+}

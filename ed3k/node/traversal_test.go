@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"net"
 	"net/netip"
@@ -11,6 +12,7 @@ import (
 	"mymule/ed3k/internal/endpoint"
 	"mymule/ed3k/kad"
 	"mymule/ed3k/nat"
+	"mymule/ed3k/protocol"
 )
 
 func testNodeAt(t *testing.T, ip net.IP, cfg Config) (*Node, kad.Contact) {
@@ -198,4 +200,77 @@ func TestReachTestDialsNobody(t *testing.T) {
 	if !n.socket.fresh(index.Endpoint.Addr(), time.Now()) {
 		t.Fatal("index node dialled for a ReachTest")
 	}
+}
+
+// Review N24, §4.6, §9.4: a leaf may reserve on a connection the relay
+// opened, and a reservation ending wakes relay maintenance at once.
+func TestReserveOnInboundAndWake(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	relay, _ := testNode(t, true)
+	leaf, leafAddr := testNode(t, false)
+	out, err := relay.Connect(ctx, leafAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var inbound *protocol.Session
+	for inbound == nil && ctx.Err() == nil {
+		leaf.mu.Lock()
+		for s := range leaf.inbound {
+			inbound = s
+		}
+		leaf.mu.Unlock()
+		time.Sleep(5 * time.Millisecond)
+	}
+	if inbound == nil || inbound.Initiated() {
+		t.Fatal("no inbound session at the leaf")
+	}
+	if err := leaf.relays.Reserve(ctx, inbound); err != nil {
+		t.Fatalf("reserve on an inbound connection: %v", err)
+	}
+	out.Close()
+	select {
+	case <-leaf.relayWake:
+	case <-ctx.Done():
+		t.Fatal("lost reservation did not wake relay maintenance")
+	}
+}
+
+// Review T11, §4.6, §9.4: when the connection holding the leaf's
+// reservation loses to a duplicate, the leaf reserves again on the kept one
+// at once, so Punches keep reaching it.
+func TestReservationFollowsKeptConnection(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	for attempt := 0; attempt < 20 && ctx.Err() == nil; attempt++ {
+		relay, relayAddr := testNode(t, true)
+		leaf, leafAddr := testNode(t, false)
+		if bytes.Compare(relayAddr.ID[:], leafAddr.ID[:]) > 0 {
+			continue // both keep the lower node ID's: the leaf's must lose
+		}
+		// Dial each other at once: two connections complete (§4.6).
+		done := make(chan struct{})
+		go func() { relay.Connect(ctx, leafAddr); close(done) }()
+		first, err := leaf.Connect(ctx, relayAddr)
+		<-done
+		if err != nil {
+			continue
+		}
+		select {
+		case <-first.Superseded():
+		case <-time.After(time.Second):
+			continue // no duplicate this time
+		}
+		// As if first held the reservation when it lost: requests on a
+		// losing connection fail at once, so none can be placed after.
+		leaf.followSuperseded(first)
+		for ctx.Err() == nil {
+			if kept := leaf.keptSession(first); kept != nil && kept != first && leaf.relays.Reserved(kept) {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatal("reservation not repeated on the kept connection")
+	}
+	t.Skip("no simultaneous-dial duplicate came about")
 }

@@ -277,10 +277,17 @@ func (n *Node) Maintain(ctx context.Context, d Discovery) {
 				nextSave = now.Add(15 * time.Minute)
 			}
 		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-tick.C:
+		for waiting := true; waiting; {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				waiting = false
+			case <-n.relayWake:
+				// A reservation ended: replace it at once (§9.4), not at
+				// the next tick (review N24).
+				n.maintainRelaysFor(ctx, retry, [2]bool{probes[0].tried, probes[1].tried})
+			}
 		}
 	}
 }

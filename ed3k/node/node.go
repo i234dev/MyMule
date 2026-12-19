@@ -54,6 +54,7 @@ type Node struct {
 	inbound      map[*protocol.Session]bool
 	requests     sync.RWMutex
 	refresh      chan struct{}
+	relayWake    chan struct{} // a reservation ended: replace it at once (§9.4)
 	downloads    *transfer.Downloader
 	reservations []kad.Contact
 	key          *identity.NodeKey
@@ -90,7 +91,7 @@ func Start(pc net.PacketConn, key *identity.NodeKey, config Config) (*Node, erro
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	n := &Node{inbound: make(map[*protocol.Session]bool), refresh: make(chan struct{}, 1), key: key, socket: socket, ctx: ctx, cancel: cancel, tr: tr, config: config,
+	n := &Node{inbound: make(map[*protocol.Session]bool), refresh: make(chan struct{}, 1), relayWake: make(chan struct{}, 1), key: key, socket: socket, ctx: ctx, cancel: cancel, tr: tr, config: config,
 		id: key.NodeID(),
 		routing: kad.NewNode(kad.Config{ID: key.NodeID(), Named: config.NetworkName != "", Index: config.Index,
 			Address4: config.Address4, Address6: config.Address6}),
@@ -129,6 +130,11 @@ func Start(pc net.PacketConn, key *identity.NodeKey, config Config) (*Node, erro
 	n.observed.Named = config.NetworkName != ""
 	n.traversal.init(n.ctx, tr.Probes(), n.observed.Named)
 	n.relays = nat.NewRelayService(n.tr, &n.observed, config.NetworkName != "", n.servesRelay, n.advertised)
+	n.relays.Index = config.Index
+	n.relays.LongIdle = func(id kad.ID) bool {
+		return config.Index || slices.ContainsFunc(config.Indexes, func(c kad.Contact) bool { return c.ID == id })
+	}
+	n.relays.OnLost = n.wakeRelays
 	if err := protocol.ValidateHello(n.hello(false)); err != nil {
 		cancel()
 		tr.Close()
@@ -361,6 +367,7 @@ func (n *Node) ReserveRelay(ctx context.Context, contact kad.Contact) error {
 		return err
 	}
 	n.rememberRelay(contact, session)
+	n.followSuperseded(session)
 	return nil
 }
 

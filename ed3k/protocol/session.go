@@ -65,6 +65,15 @@ func (s *Session) Context() context.Context { return s.conn.Context() }
 // Ping sends a QUIC packet for a session that must remain alive.
 func (s *Session) Ping() { s.conn.Ping() }
 
+// Superseded is closed once the connection lost to a duplicate (§4.6,
+// transport.Conn.Superseded); nil when it never can.
+func (s *Session) Superseded() <-chan struct{} {
+	if s.conn == nil {
+		return nil
+	}
+	return s.conn.Superseded()
+}
+
 // Close ends the connection with CLOSED.
 func (s *Session) Close() error { return s.conn.Close(transport.CodeClosed, "") }
 

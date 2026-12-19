@@ -304,3 +304,22 @@ func TestSearchOffsetCountsRecordsSent(t *testing.T) {
 		t.Fatal("offsets asked", offsets)
 	}
 }
+
+func TestSourceSearchDeclinedOnce(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	c, n := fakeIndexNode(t, func(*wire.KadRequest) (proto.Message, error) { return &wire.KadAnswer{Responsible: false}, nil })
+	client, _ := testNode(t, false)
+	other, m := fakeIndexNode(t, func(*wire.KadRequest) (proto.Message, error) { return &wire.KadAnswer{Responsible: true}, nil })
+	client.config.Indexes = []kad.Contact{c, other, other}
+	_, errs := client.indexSources(ctx, filehash.Digest{5})
+	if n.Load() != 1 || m.Load() != 1 || len(errs) != 1 || !errors.Is(errs[0], kad.ErrIndexNotResponsible) {
+		t.Fatalf("requests %d and %d, errors %v", n.Load(), m.Load(), errs)
+	}
+}
+
+func TestLocalBudgetKeepsIndex(t *testing.T) {
+	if unreachableIndex(protocol.ErrBodyBudget) {
+		t.Fatal("local refusal triggered failover")
+	}
+}

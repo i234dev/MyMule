@@ -253,6 +253,9 @@ func (n *Node) ask(ctx context.Context, r *wire.KadRequest, c Contact, connect C
 	if dialIn {
 		n.verifyDialledIn(ctx, c, connect)
 	}
+	if errors.Is(err, protocol.ErrBodyBudget) {
+		return nil, false, nil, err, 0
+	}
 	if errors.As(err, &remote) {
 		return nil, false, nil, remote, 0
 	}
@@ -391,7 +394,7 @@ func (n *Node) QueryIndexPage(ctx context.Context, r *wire.KadRequest, c Contact
 		x.mu.Lock()
 		if err == nil {
 			x.watch(c.ID, session, time.Now())
-		} else if ctx.Err() == nil || !errors.Is(err, context.Canceled) {
+		} else if !errors.Is(err, protocol.ErrBodyBudget) && (ctx.Err() == nil || !errors.Is(err, context.Canceled)) {
 			x.failed(c.ID, time.Now())
 		}
 		x.mu.Unlock()
@@ -400,6 +403,10 @@ func (n *Node) QueryIndexPage(ctx context.Context, r *wire.KadRequest, c Contact
 	}, false)
 	if failure != nil {
 		return nil, 0, failure
+	}
+	// A local refusal says nothing about the health of the index.
+	if errors.Is(err, protocol.ErrBodyBudget) {
+		return nil, 0, err
 	}
 	var remote *protocol.RemoteError
 	if errors.As(err, &remote) {

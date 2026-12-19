@@ -204,3 +204,17 @@ func TestIndexKeptThroughRedialGap(t *testing.T) {
 		t.Fatal("stayed on an unreachable index node", c, ok)
 	}
 }
+
+func TestIndexLocalRefusalDoesNotBackOff(t *testing.T) {
+	n := NewNode(Config{})
+	c := Contact{ID{7}, netip.MustParseAddrPort("127.0.0.1:9")}
+	r := &wire.KadRequest{Target: make([]byte, 16), Kind: wire.Kind_SOURCE, Search: &wire.Query{}}
+	refuse := func(context.Context, Contact) (*protocol.Session, func(), error) {
+		return nil, nil, protocol.ErrBodyBudget
+	}
+	for range 2 {
+		if _, err := n.QueryIndex(t.Context(), r, c, refuse); !errors.Is(err, protocol.ErrBodyBudget) {
+			t.Fatal(err)
+		}
+	}
+}

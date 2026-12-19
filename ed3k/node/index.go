@@ -49,7 +49,7 @@ func unreachableIndex(err error) bool {
 	var remote *protocol.RemoteError
 	var busy *kad.IndexBusyError
 	switch {
-	case err == nil, errors.Is(err, kad.ErrIndexNotResponsible), errors.As(err, &busy):
+	case err == nil, errors.Is(err, protocol.ErrBodyBudget), errors.Is(err, kad.ErrIndexNotResponsible), errors.As(err, &busy):
 		return false
 	case errors.As(err, &remote):
 		return remote.Code == wire.Error_DENIED

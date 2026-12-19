@@ -81,14 +81,19 @@ func (n *Node) indexSources(ctx context.Context, root filehash.Digest) ([]kad.Re
 	} else {
 		errs = append(errs, err)
 	}
+	asked := make(map[kad.ID]bool)
+	if current.Endpoint.IsValid() {
+		asked[current.ID] = true
+	}
 	extra := 0
 	for _, c := range n.config.Indexes {
 		if extra == maxExtraIndexes || ctx.Err() != nil {
 			break
 		}
-		if err == nil && c.ID == current.ID {
+		if asked[c.ID] {
 			continue
 		}
+		asked[c.ID] = true
 		answer, e := n.index(ctx, c, r)
 		var busy *kad.IndexBusyError
 		if errors.Is(e, kad.ErrIndexBackoff) || errors.As(e, &busy) {

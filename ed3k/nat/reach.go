@@ -74,8 +74,11 @@ func (r *ReachTester) Ask(ctx context.Context, peer *protocol.Session) (bool, ne
 	if err == nil && (reply.TargetId != nil || reply.TargetEp != nil || reply.Nonce != 0) {
 		err = protocol.ErrMalformed
 	}
+	// §9.3 step 5: a PROBE counts until 5 s after A's answer, whatever ok
+	// says (B may probe and still look silent to A), or until 10 s after
+	// the request when no answer came (review N19).
 	var wait <-chan time.Time
-	if err == nil && reply.Ok {
+	if err == nil {
 		timer := time.NewTimer(probeAfter)
 		defer timer.Stop()
 		wait = timer.C

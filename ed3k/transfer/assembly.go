@@ -143,10 +143,24 @@ func Assemble(ctx context.Context, sessions []*protocol.Session, root filehash.D
 }
 
 func (d *Downloader) Assemble(ctx context.Context, sessions []*protocol.Session, root filehash.Digest, size uint64, dst Storage, legacy io.ReaderAt) error {
+	return d.AssembleFrom(ctx, sessions, nil, root, size, dst, legacy)
+}
+
+// maxJobSources bounds the sources of one job, late ones included.
+const maxJobSources = 16
+
+// AssembleFrom is Assemble with sources that may arrive while the job runs:
+// each session received on late starts a worker like the initial ones, so a
+// slow dial or punch need not hold up the sources already connected. late
+// is read until it is closed, the job completes or ctx ends; with sessions
+// empty the job starts with the first late one. Sessions beyond 16 in all,
+// nil ones and repeats are ignored. AssembleFrom stops reading late when it
+// returns, so the caller sends with a select on ctx or into a buffer.
+func (d *Downloader) AssembleFrom(ctx context.Context, sessions []*protocol.Session, late <-chan *protocol.Session, root filehash.Digest, size uint64, dst Storage, legacy io.ReaderAt) error {
 	if size == 0 {
 		return filehash.VerifySmall(root, 0, nil)
 	}
-	if size > 1<<44 || dst == nil || len(sessions) == 0 || len(sessions) > 16 {
+	if size > 1<<44 || dst == nil || len(sessions) == 0 && late == nil || len(sessions) > maxJobSources {
 		return filehash.ErrRange
 	}
 	jobCtx, endJob := context.WithCancel(ctx)
@@ -172,21 +186,24 @@ func (d *Downloader) Assemble(ctx context.Context, sessions []*protocol.Session,
 	}
 	var failures []error
 	ready := make(map[*protocol.Session]bool)
+	seen := make(map[*protocol.Session]bool)
 	for _, s := range sessions {
 		if s != nil {
-			ready[s] = true
+			ready[s], seen[s] = true, true
 		}
 	}
 	// A worker may skip a claimed block whose owner subsequently fails.
 	// Only healthy sources participate in the repair pass.
-	for pass := 0; pass < 2 && len(ready) > 0; pass++ {
+	for pass := 0; pass < 2 && (len(ready) > 0 || late != nil); pass++ {
 		type result struct {
 			s   *protocol.Session
 			err error
 		}
-		ch := make(chan result, len(ready))
+		ch := make(chan result, maxJobSources)
 		round, stop := context.WithCancel(ctx)
-		for s := range ready {
+		running := 0
+		start := func(s *protocol.Session) {
+			running++
 			a.join()
 			go func() {
 				defer a.leave()
@@ -195,14 +212,32 @@ func (d *Downloader) Assemble(ctx context.Context, sessions []*protocol.Session,
 				ch <- result{s, d.download(child, s, root, size, nil, a, nil)}
 			}()
 		}
-		for range len(ready) {
-			r := <-ch
-			if a.complete() {
-				stop()
-			}
-			if r.err != nil {
-				delete(ready, r.s)
-				failures = append(failures, r.err)
+		for s := range ready {
+			start(s)
+		}
+		ended := ctx.Done()
+		for running > 0 || late != nil {
+			select {
+			case r := <-ch:
+				running--
+				if a.complete() {
+					stop()
+					late = nil
+				}
+				if r.err != nil {
+					delete(ready, r.s)
+					failures = append(failures, r.err)
+				}
+			case s, ok := <-late:
+				switch {
+				case !ok:
+					late = nil
+				case s != nil && !seen[s] && len(seen) < maxJobSources && !a.complete():
+					ready[s], seen[s] = true, true
+					start(s)
+				}
+			case <-ended:
+				ended, late = nil, nil
 			}
 		}
 		stop()

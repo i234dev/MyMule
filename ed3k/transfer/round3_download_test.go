@@ -287,3 +287,46 @@ func TestUnprovenFailureSkipsValueSources(t *testing.T) {
 		}
 	}
 }
+
+// N30 support: a source arriving while the job runs starts a worker like
+// the initial ones; the job reads late sources until the channel closes.
+func TestAssembleFromLateSource(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	f := threeBlockFile(t)
+	refusing := &scriptedUploader{file: f, hash: func(s *transport.Stream, req *wire.HashRequest) bool {
+		protocol.WriteFrame(s, &wire.Error{Code: wire.Error_NOT_FOUND}, false)
+		return true
+	}}
+	good := &scriptedUploader{file: f}
+	a, ai := sessionPair(t, ctx)
+	b, bi := sessionPair(t, ctx)
+	go ai.ServeExchange(ctx, nil, refusing.serve)
+	go bi.ServeExchange(ctx, nil, good.serve)
+	late := make(chan *protocol.Session)
+	go func() {
+		defer close(late)
+		time.Sleep(300 * time.Millisecond)
+		for _, s := range []*protocol.Session{b, a} { // a repeat is ignored
+			select {
+			case late <- s:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	d, _ := NewDownloader(checkpoint.File{}, false)
+	dst := &memStorage{b: make([]byte, f.Size())}
+	if err := d.AssembleFrom(ctx, []*protocol.Session{a}, late, f.Root(), f.Size(), dst, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(dst.b, wholeFile(f)) {
+		t.Fatal("assembled file differs")
+	}
+	dst = &memStorage{b: make([]byte, f.Size())}
+	none := make(chan *protocol.Session)
+	close(none)
+	if err := d.AssembleFrom(ctx, nil, none, f.Root(), f.Size(), dst, nil); !errors.Is(err, ErrIncomplete) {
+		t.Fatal("job without any source:", err)
+	}
+}

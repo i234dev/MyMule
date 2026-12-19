@@ -41,18 +41,18 @@ func (n *Node) watchSleep(ctx context.Context, interval time.Duration) {
 	}
 }
 
-// resumer is the hook of a Kad table told of resume from sleep (§10.2 Own
-// network down: restart the 2 min silence, void the failed sites, spread
-// the maintenance due). kad.Table implements it as Resumed.
+// resumer is Kad's hook for resume from sleep (§10.2 Own network down:
+// restart the 2 min silence, void the failed sites, spread the maintenance
+// due): kad.Node.Resumed. Kad no longer infers sleep itself.
 type resumer interface{ Resumed(now time.Time) }
 
 // resumed hands resume from sleep to NAT observation, as a local network
-// signal in both families, and to Kad's table of each family.
+// signal in both families, and to Kad.
 func (n *Node) resumed(now time.Time) {
 	for _, v6 := range []bool{false, true} {
 		n.observed.Signal(v6, now)
-		if t, ok := any(n.routing.Table(v6)).(resumer); ok {
-			t.Resumed(now)
-		}
+	}
+	if k, ok := any(n.routing).(resumer); ok {
+		k.Resumed(now)
 	}
 }

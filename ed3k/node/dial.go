@@ -200,9 +200,10 @@ func (n *Node) dialer() *dialer {
 // opened is never owned.
 func (n *Node) dialOwned(ctx context.Context, c kad.Contact) (*protocol.Session, bool, error) {
 	n.mu.Lock()
-	shared := n.pending[c] != nil || usableSession(n.live[c]) || n.inboundFrom(c) != nil
+	shared := n.pending[c] != nil || usableSession(n.live[c])
 	n.mu.Unlock()
-	if protocol.PeerSession(n.tr, c.ID, c.Endpoint.Addr().Is4()) != nil {
+	// The peer's kept session in that family, whichever side opened it.
+	if usableSession(protocol.PeerSession(n.tr, c.ID, c.Endpoint.Addr().Is4())) {
 		shared = true
 	}
 	s, err := n.Connect(ctx, c)

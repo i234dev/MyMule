@@ -237,8 +237,8 @@ func (l *Listener) Accept(ctx context.Context) (*Conn, error) {
 		c.incoming = true
 		if l.t.budget != nil {
 			c.link = l.t.budget.lookup(qc)
-			if c.link == nil {
-				continue // It closed while waiting in the accept queue.
+			if c.link == nil || c.link.retired() {
+				continue // It closed, or is closing, while waiting in the accept queue.
 			}
 			c.link.handle.Store(c)
 		}

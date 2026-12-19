@@ -96,6 +96,12 @@ type connectionLink struct {
 	lostOnce sync.Once
 }
 
+// retired reports a connection the budget is closing: neither side may
+// start an exchange on it any more.
+func (l *connectionLink) retired() bool {
+	return l.conn.Context().Err() != nil || l.open.context().Err() != nil && l.accept.context().Err() != nil
+}
+
 func (l *connectionLink) markLost() { l.lostOnce.Do(func() { close(l.lost) }) }
 
 // busyBackoff is the wait after BUSY of one peer.

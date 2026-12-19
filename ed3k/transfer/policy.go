@@ -51,6 +51,9 @@ type Downloader struct {
 	waiting map[uploadID]*waiter
 	places  map[uploadID]time.Time
 	jobs    map[filehash.Digest][]*assembly
+	// streams holds, per uploader, the turn of the worker whose file
+	// stream is open to it; closed when that stream ends (§12.5).
+	streams map[nodeID]chan struct{}
 	mu      sync.Mutex
 	records []penalty
 	file    checkpoint.File
@@ -214,6 +217,14 @@ func (d *Downloader) recordLocked(id uploadID, ip netip.Addr, provenBad bool, no
 	}
 	d.version++
 	return p, slices.DeleteFunc(slices.Clone(d.records), penalty.skipOnly), d.version
+}
+
+// skip stops using a peer as a source of a file for 4 h, without a strike
+// (§12.3).
+func (d *Downloader) skip(id uploadID) {
+	if d != nil {
+		_, _ = d.record(id, netip.Addr{}, false, time.Now())
+	}
 }
 
 func (d *Downloader) fault(s *protocol.Session, root filehash.Digest, provenBad bool) error {

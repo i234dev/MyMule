@@ -30,8 +30,11 @@ func TestStatusCrossingDoneAfterVerifiedFile(t *testing.T) {
 	expectNoPenalty(t, d, s, u.file)
 }
 
+// X19, X35: NOT_FOUND, and a BUSY saying a lower count fits at once
+// (retry_after 0), lower the count at once; the source isn't dropped
+// (§12.4).
 func TestHashRefusalsLowerTheCount(t *testing.T) {
-	for _, refusal := range []*wire.Error{{Code: wire.Error_NOT_FOUND}, {Code: wire.Error_BUSY, RetryAfter: 30}} {
+	for _, refusal := range []*wire.Error{{Code: wire.Error_NOT_FOUND}, {Code: wire.Error_BUSY}} {
 		u := &scriptedUploader{file: threeBlockFile(t)}
 		u.hash = func(s *transport.Stream, req *wire.HashRequest) bool {
 			if req.Count == 1 {

@@ -32,6 +32,72 @@ type assembly struct {
 	size    uint64
 	ctx     context.Context
 	workers sync.WaitGroup
+	// active counts the job's workers; changed is closed when
+	// a block ends or a worker leaves (review X31). out holds sources
+	// whose values went with an unproven size (§12.3).
+	active  int
+	changed chan struct{}
+	out     map[nodeID]bool
+}
+
+func (a *assembly) notifyLocked() {
+	if a.changed != nil {
+		close(a.changed)
+	}
+	a.changed = make(chan struct{})
+}
+
+// watch returns a channel closed at the next change.
+func (a *assembly) watch() <-chan struct{} {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.changed == nil {
+		a.changed = make(chan struct{})
+	}
+	return a.changed
+}
+
+func (a *assembly) join() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.active++
+}
+
+func (a *assembly) leave() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.active--
+	a.notifyLocked()
+}
+
+// others reports another worker of the job, whose values may serve this
+// one's source.
+func (a *assembly) others() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.active > 1
+}
+
+func (a *assembly) complete() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.done == len(a.state)
+}
+
+func (a *assembly) exclude(peer nodeID) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.out == nil {
+		a.out = make(map[nodeID]bool)
+	}
+	a.out[peer] = true
+	a.notifyLocked()
+}
+
+func (a *assembly) excluded(peer nodeID) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.out[peer]
 }
 
 func (a *assembly) isDone(i uint64) bool {
@@ -58,6 +124,7 @@ func (a *assembly) finish(i uint64, ok bool) {
 		a.state[i] = 2
 		a.done++
 	}
+	a.notifyLocked()
 }
 
 func (a *assembly) write(b []byte, off uint64) error {
@@ -120,7 +187,9 @@ func (d *Downloader) Assemble(ctx context.Context, sessions []*protocol.Session,
 		ch := make(chan result, len(ready))
 		round, stop := context.WithCancel(ctx)
 		for s := range ready {
+			a.join()
 			go func() {
+				defer a.leave()
 				child, cancel := context.WithTimeout(round, 5*time.Hour)
 				defer cancel()
 				ch <- result{s, d.download(child, s, root, size, nil, a, nil)}
@@ -128,10 +197,7 @@ func (d *Downloader) Assemble(ctx context.Context, sessions []*protocol.Session,
 		}
 		for range len(ready) {
 			r := <-ch
-			a.mu.Lock()
-			complete := a.done == len(a.state)
-			a.mu.Unlock()
-			if complete {
+			if a.complete() {
 				stop()
 			}
 			if r.err != nil {
@@ -143,7 +209,7 @@ func (d *Downloader) Assemble(ctx context.Context, sessions []*protocol.Session,
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if a.done == len(a.state) {
+		if a.complete() {
 			return nil
 		}
 		if len(failures) == 0 {

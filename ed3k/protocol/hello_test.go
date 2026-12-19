@@ -57,7 +57,9 @@ func TestHelloUnacceptableEndpointsReadAsAbsent(t *testing.T) {
 		{"observed link-local", "named", &wire.Hello{Observed: linkLocal}, false, false, false},
 		{"port 0", "named", &wire.Hello{Ep4: []byte{127, 0, 0, 1, 0, 0}, Ep6: append(public6[:16:16], 0, 0)}, false, false, false},
 		{"IPv4-mapped ep6", "named", &wire.Hello{Ep4: public4, Ep6: mapped}, false, true, false},
-		{"unacceptable address replaced by the observed one", "named", &wire.Hello{Ep4: []byte{192, 0, 2, 1, 0x12, 0x34}}, false, true, false},
+		// Spec 68fb333 §5.5: the check comes first, on the address as sent.
+		{"unacceptable address stays absent", "named", &wire.Hello{Ep4: []byte{192, 0, 2, 1, 0x12, 0x34}}, false, false, false},
+		{"acceptable address replaced by the observed one", "named", &wire.Hello{Ep4: public4}, false, true, false},
 		{"link-local ep6", "named", &wire.Hello{Ep6: linkLocal}, false, false, false},
 		{"loopback in the public network", "", &wire.Hello{Observed: []byte{127, 0, 0, 1, 0x12, 0x34}, Ep4: public4}, false, false, false},
 		{"loopback in a named network", "named", &wire.Hello{Observed: []byte{127, 0, 0, 1, 0x12, 0x34}, Ep4: public4}, true, true, false},

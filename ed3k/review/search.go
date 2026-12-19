@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -33,11 +34,17 @@ func (b *Bridge) search(w http.ResponseWriter, r *http.Request) {
 		if f.Size > b.cfg.MaxSize {
 			continue
 		}
-		uri := fmt.Sprintf("ed3k:file?b3=%s&sz=%d", base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(f.Root), f.Size)
-		if len(f.Ed2K) == 16 {
-			uri += fmt.Sprintf("&ed2k=%x", f.Ed2K)
-		}
-		out = append(out, hit{f.Name, f.Size, uri})
+		out = append(out, hit{f.Name, f.Size, fileLink(f.Root, f.Size, f.Ed2K)})
 	}
 	json.NewEncoder(w).Encode(out)
+}
+
+// fileLink writes an ed3k:file link: b3 in base32 lower case without
+// padding (§13.2, review F13).
+func fileLink(root []byte, size uint64, ed2k []byte) string {
+	uri := fmt.Sprintf("ed3k:file?b3=%s&sz=%d", strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(root)), size)
+	if len(ed2k) == 16 {
+		uri += fmt.Sprintf("&ed2k=%x", ed2k)
+	}
+	return uri
 }

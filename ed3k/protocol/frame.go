@@ -41,11 +41,12 @@ const bodyChunk = 16 << 10
 // ReadFrame consumes exactly one frame. It preserves any following raw bytes
 // and returns io.EOF at a clean frame boundary. On a body error it still
 // returns the type read from the header.
-func ReadFrame(r io.Reader) (Frame, error) { return readFrame(r, nil) }
+func ReadFrame(r io.Reader) (Frame, error) { return readFrame(r, nil, nil) }
 
-// readFrame calls reserve, when set, with the declared body length before it
-// reads the first body byte, and the returned release once the body is read.
-func readFrame(r io.Reader, reserve func(int) (func(), error)) (Frame, error) {
+// readFrame accounts the body's buffer in budget, when set; cancel must
+// make r's pending and later Reads fail, for when an older exchange needs
+// the room (see connBodyBudget). It never waits for room.
+func readFrame(r io.Reader, budget *bodyBudget, cancel func()) (Frame, error) {
 	tag, err := readVarint(r)
 	if err != nil {
 		return Frame{}, err
@@ -66,15 +67,16 @@ func readFrame(r io.Reader, reserve func(int) (func(), error)) (Frame, error) {
 			return f, ErrMalformed
 		}
 	}
-	if reserve != nil && length != 0 {
-		release, err := reserve(int(length))
-		if err != nil {
-			return f, err
-		}
-		defer release()
+	var account *bodyReader
+	if budget != nil && length != 0 {
+		account = budget.start(cancel)
+		defer account.done()
 	}
-	f.body, err = readBody(r, int(length))
+	f.body, err = readBody(r, int(length), account)
 	if err != nil {
+		if account.givenUp() {
+			return f, ErrBodyBudget
+		}
 		if err == io.EOF || err == io.ErrUnexpectedEOF {
 			return f, ErrMalformed
 		}
@@ -83,12 +85,21 @@ func readFrame(r io.Reader, reserve func(int) (func(), error)) (Frame, error) {
 	return f, nil
 }
 
-// readBody never reads past n bytes and grows its buffer only when full.
-func readBody(r io.Reader, n int) ([]byte, error) {
-	body := make([]byte, 0, min(n, bodyChunk))
+// readBody never reads past n bytes and grows its buffer only when full,
+// claiming each allocation from account first.
+func readBody(r io.Reader, n int, account *bodyReader) ([]byte, error) {
+	first := min(n, bodyChunk)
+	if err := account.grow(first); err != nil {
+		return nil, err
+	}
+	body := make([]byte, 0, first)
 	for len(body) < n {
 		if len(body) == cap(body) {
-			grown := make([]byte, len(body), min(n, 2*cap(body)))
+			size := min(n, 2*cap(body))
+			if err := account.grow(size - cap(body)); err != nil {
+				return nil, err
+			}
+			grown := make([]byte, len(body), size)
 			copy(grown, body)
 			body = grown
 		}
@@ -193,7 +204,7 @@ func checkRanges(md protoreflect.MessageDescriptor, body []byte) error {
 				if err := checkRanges(fd.Message(), inner); err != nil {
 					return err
 				}
-			case fd.IsList() && !varintInRange(fd.Kind(), math.MaxUint64):
+			case fd.IsList() && narrowVarint(fd.Kind()):
 				for len(inner) != 0 { // packed list of a narrow varint type
 					v, m := protowire.ConsumeVarint(inner)
 					if m < 0 {
@@ -208,6 +219,17 @@ func checkRanges(md protoreflect.MessageDescriptor, body []byte) error {
 		}
 	}
 	return nil
+}
+
+// narrowVarint reports a varint kind whose range is below 64 bits (review
+// F12: the enum and int32 kinds accept MaxUint64, read as -1, so a test on
+// that value cannot tell them).
+func narrowVarint(kind protoreflect.Kind) bool {
+	switch kind {
+	case protoreflect.Uint32Kind, protoreflect.Int32Kind, protoreflect.EnumKind, protoreflect.Sint32Kind:
+		return true
+	}
+	return false
 }
 
 func varintInRange(kind protoreflect.Kind, v uint64) bool {

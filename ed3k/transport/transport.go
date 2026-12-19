@@ -234,11 +234,13 @@ func (l *Listener) Accept(ctx context.Context) (*Conn, error) {
 			continue // OnRejected fires: a.accepted is still false
 		}
 		c.named = l.t.cfg.NetworkName != ""
+		c.incoming = true
 		if l.t.budget != nil {
 			c.link = l.t.budget.lookup(qc)
-			if c.link == nil {
-				continue // It closed while waiting in the accept queue.
+			if c.link == nil || c.link.retired() {
+				continue // It closed, or is closing, while waiting in the accept queue.
 			}
+			c.link.handle.Store(c)
 		}
 		if a != nil {
 			a.accepted.Store(true)
@@ -265,6 +267,18 @@ func (l *Listener) Close() error {
 		}
 	}
 	return err
+}
+
+// DialAnswered counts the datagrams other than PROBE that arrived from addr
+// under the obfuscation key of a dial to peer still registered there (a dial
+// in progress or its connection), §4.5 step 1. Zero means no valid QUIC
+// packet has arrived from the peer on that dial: §9.5 step 4 restarts a dial
+// to an answer address only then. Always 0 without the UDP binding.
+func (t *Transport) DialAnswered(addr *net.UDPAddr, peer [identity.NodeIDSize]byte) uint64 {
+	if t.udp == nil {
+		return 0
+	}
+	return t.udp.Answered(addr, peer)
 }
 
 // Dial connects to addr, an IP address and port (never a host name), and
@@ -364,6 +378,7 @@ func (t *Transport) dialTLS(ctx context.Context, addr *net.UDPAddr, expected [id
 			qc.CloseWithError(code, "")
 			return nil, err
 		}
+		c.link.handle.Store(c)
 	}
 	return c, nil
 }

@@ -403,6 +403,54 @@ func TestSharedSocketDispatch(t *testing.T) {
 	}
 }
 
+// Review T10b: on a dedicated socket (no legacy handler) a datagram whose
+// salt[0] is an excluded value is still decoded (§4.3); a shared socket
+// routes it to eD2K.
+func TestExcludedSaltOnlyRoutesSharedSocket(t *testing.T) {
+	for _, shared := range []bool{false, true} {
+		pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pc.Close()
+		peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer peer.Close()
+		s, _ := Wrap(pc, [16]byte{1}, "")
+		var legacy int
+		if shared {
+			s.Legacy = func(netip.AddrPort, []byte) { legacy++ }
+		}
+		salt := randomSalt()
+		salt[0] = 0xe3
+		packets := [][]byte{
+			s.codec.seal(nil, s.local, toAcceptor, salt, data, nil, []byte{0x42}),
+			s.codec.seal(nil, s.local, toAcceptor, randomSalt(), data, nil, []byte{0x43}),
+		}
+		for _, packet := range packets {
+			if _, err := peer.WriteTo(packet, pc.LocalAddr()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		pc.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var dst [1200]byte
+		want := []byte{0x42, 0x43}
+		if shared {
+			want = want[1:]
+		}
+		for _, b := range want {
+			if n, _, err := s.ReadFrom(dst[:]); err != nil || n != 1 || dst[0] != b {
+				t.Fatalf("shared=%v: %d %v %x, want %x", shared, n, err, dst[0], b)
+			}
+		}
+		if shared && legacy != 1 {
+			t.Fatalf("legacy handler got %d datagrams", legacy)
+		}
+	}
+}
+
 // Review T4 (spec 4e1f73e §4.4): an attempt is a flight, so a flight of two
 // datagrams counts once, and a datagram counts under its first packet type.
 func TestFragmentAttemptsCountFlights(t *testing.T) {
@@ -437,6 +485,72 @@ func TestFragmentAttemptsCountFlights(t *testing.T) {
 	pc.out = nil
 	if err := w.write(initialFirst, addr, true); err != nil || !fragmented() || w.attempts[0] != 1 {
 		t.Fatalf("Initial-first datagram: %v, attempts %v", err, w.attempts)
+	}
+}
+
+// Review T13: resends a LAN probe timeout apart (a few ms) are separate
+// attempts: a flight's window runs from its first datagram and never slides.
+func TestFlightWindowDoesNotSlide(t *testing.T) {
+	pc := &recordedSocket{}
+	s, _ := Wrap(pc, [identity.NodeIDSize]byte{}, "")
+	now := time.Now()
+	s.clock = func() time.Time { return now }
+	w := sender{socket: s}
+	addr := net.UDPAddrFromAddrPort(netip.MustParseAddrPort("192.0.2.1:4662"))
+	handshakePacket := append([]byte{0xe3}, make([]byte, 599)...)
+	for resend := range 3 {
+		pc.out = nil
+		if err := w.write(handshakePacket, addr, true); err != nil {
+			t.Fatal(err)
+		}
+		k, _, _ := s.codec.open(pc.out[0], w.id, w.direction)
+		if got := k == fragment; got != (resend < 2) {
+			t.Fatalf("resend %d fragmented=%v", resend, got)
+		}
+		now = now.Add(flightWindow + time.Millisecond)
+	}
+	if w.attempts[2] != 3 {
+		t.Fatalf("flights counted %d", w.attempts[2])
+	}
+}
+
+// Spec 68fb333 §9.5 step 4: the binding tells whether a dial got any
+// datagram under its key, PROBE not counted.
+func TestAnsweredCountsDialDatagrams(t *testing.T) {
+	pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	s, _ := Wrap(pc, [16]byte{1}, "")
+	remote := [16]byte{2}
+	addr := peer.LocalAddr().(*net.UDPAddr)
+	release := s.Register(addr, remote)
+	id := identity.ObfID(remote)
+	for _, packet := range [][]byte{
+		s.codec.seal(nil, id, fromAcceptor, randomSalt(), probe, nil, make([]byte, 8)),
+		s.codec.seal(nil, id, fromAcceptor, randomSalt(), data, nil, []byte{0x42}),
+	} {
+		if _, err := peer.WriteTo(packet, pc.LocalAddr()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pc.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var dst [1200]byte
+	if n, _, err := s.ReadFrom(dst[:]); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+	if got := s.Answered(addr, remote); got != 1 {
+		t.Fatalf("answered %d", got)
+	}
+	release()
+	if got := s.Answered(addr, remote); got != 0 {
+		t.Fatalf("answered %d after release", got)
 	}
 }
 

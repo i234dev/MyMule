@@ -87,8 +87,8 @@ func observedEndpoint(conn *transport.Conn) ([]byte, error) {
 
 // readHello decodes the peer's Hello. observed is the peer's endpoint as
 // this node sees it, so its length is the connection's family. An endpoint
-// field of the right length that is not acceptable, and an observed of the
-// other family, read as absent; the Hello stands (§5.5, review F3/F11).
+// field of the right length that is not acceptable as sent, and an observed
+// of the other family, read as absent; the Hello stands (§5.5, review F3/F11).
 func readHello(frame Frame, observed []byte, named bool) (*wire.Hello, error) {
 	if frame.Type != TypeHello {
 		return nil, ErrMalformed
@@ -103,18 +103,23 @@ func readHello(frame Frame, observed []byte, named bool) (*wire.Hello, error) {
 	if len(hello.Observed) != len(observed) || !acceptable(hello.Observed, named) {
 		hello.Observed = nil
 	}
-	// In the connection's family the address is the observed one, whatever
-	// Hello says (§5.5): only the port and the observed address are judged.
+	// Acceptability is checked first, on address and port as sent: one read
+	// as absent stays absent (§5.5, spec 68fb333). Then, in the connection's
+	// family, the address is the observed one, whatever Hello says; an
+	// observed address this network cannot use leaves nothing to advertise.
 	sameFamily, otherFamily := &hello.Ep6, &hello.Ep4
 	if len(observed) == 6 {
 		sameFamily, otherFamily = &hello.Ep4, &hello.Ep6
 	}
-	if len(*sameFamily) != 0 {
-		copy(*sameFamily, observed[:len(observed)-2])
-	}
 	for _, ep := range []*[]byte{sameFamily, otherFamily} {
 		if !acceptable(*ep, named) {
 			*ep = nil
+		}
+	}
+	if len(*sameFamily) != 0 {
+		copy(*sameFamily, observed[:len(observed)-2])
+		if !acceptable(*sameFamily, named) {
+			*sameFamily = nil
 		}
 	}
 	return hello, nil
@@ -166,7 +171,7 @@ func exchangeHello(ctx context.Context, conn *transport.Conn, template *wire.Hel
 
 	// Stream 0 is read within the same body budget as the exchanges after it.
 	bodies := newBodyBudget()
-	frame, err := readFrame(stream, bodies.reserver(ctx))
+	frame, err := readFrame(stream, bodies, func() { stream.CancelRead(0) })
 	var peer *wire.Hello
 	if err == nil {
 		peer, err = readHello(frame, observed, conn.NamedNetwork())
@@ -192,5 +197,7 @@ func exchangeHello(ctx context.Context, conn *transport.Conn, template *wire.Hel
 	// The peer's Hello is already available. Finish the stream independently
 	// of the others, using the existing deadline if its FIN is still in flight.
 	go finishRead(stream)
-	return &Session{conn: conn, peer: peer, initiated: initiator, bodies: bodies}, nil
+	session := &Session{conn: conn, peer: peer, initiated: initiator, bodies: bodies}
+	conn.Attach(session) // found by PeerSession and Kept
+	return session, nil
 }

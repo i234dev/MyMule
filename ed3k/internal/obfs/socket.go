@@ -21,11 +21,14 @@ const (
 	maxCredit          = 64 << 10 // Bound unused credit on established paths.
 	maxFragmentIDs     = 65536
 
-	// flightGap separates two flights of one long-header packet type (§4.4):
-	// QUIC writes the datagrams of a flight back to back, and resends one
-	// only after a probe timeout, which is 300 ms or more while the
-	// handshake has no answer (no RTT sample yet).
-	flightGap = 20 * time.Millisecond
+	// flightWindow bounds one flight of a long-header packet type (§4.4:
+	// where QUIC doesn't tell flights apart, datagrams of one type sent
+	// within a short time MAY count as one). QUIC writes a flight's
+	// datagrams back to back. The window runs from the flight's first
+	// datagram, never sliding, and is short because a probe timeout after an
+	// RTT sample on a LAN can be a few milliseconds (review T13): a resend
+	// after it counts as a new attempt.
+	flightWindow = 5 * time.Millisecond
 )
 
 // Socket adapts a UDP PacketConn to the QUIC stack. Its underlying socket
@@ -52,6 +55,7 @@ type Socket struct {
 	incoming      assembly
 	mu            sync.Mutex
 	outbound      map[netip.AddrPort]map[[identity.ObfIDSize]byte]int
+	answered      map[dialKey]uint64 // non-PROBE datagrams per registered dial
 	credit        map[netip.AddrPort]*list.Element
 	credits       list.List
 	activeCredit  list.List
@@ -92,6 +96,7 @@ func Wrap(pc net.PacketConn, node [identity.NodeIDSize]byte, name string) (*Sock
 	return &Socket{
 		PacketConn: pc, codec: c, local: identity.ObfID(node),
 		outbound: make(map[netip.AddrPort]map[[identity.ObfIDSize]byte]int),
+		answered: make(map[dialKey]uint64),
 		credit:   make(map[netip.AddrPort]*list.Element),
 		ids:      make(map[datagramID]*list.Element),
 		probes:   make(chan Probe, 32),
@@ -127,10 +132,27 @@ func (s *Socket) Register(addr *net.UDPAddr, peer [identity.NodeIDSize]byte) fun
 			return
 		}
 		delete(ids, id)
+		delete(s.answered, dialKey{key, id})
 		if len(ids) == 0 {
 			delete(s.outbound, key)
 		}
 	}
+}
+
+type dialKey struct {
+	addr netip.AddrPort
+	id   [identity.ObfIDSize]byte
+}
+
+// Answered counts the datagrams other than PROBE that arrived from addr
+// under the key of a registered dial to peer (§4.5 step 1), since the
+// registration began. §9.5 step 4 reads a nonzero count as "a valid QUIC
+// packet arrived from T on that dial" where QUIC does not tell.
+func (s *Socket) Answered(addr *net.UDPAddr, peer [identity.NodeIDSize]byte) uint64 {
+	key, _ := udpAddr(addr)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.answered[dialKey{key, identity.ObfID(peer)}]
 }
 
 // ReadFrom drops unrecognized traffic and incomplete handshake fragments.
@@ -146,9 +168,10 @@ func (s *Socket) ReadFrom(dst []byte) (int, net.Addr, error) {
 			continue
 		}
 		packet := s.readBuffer[:n]
-		if n < overhead || n > maxWireSize || excludedSaltPrefix(packet[0]) {
-			// Never ed3k (an excluded salt routes to eD2K, §14.1), except
-			// a malformed datagram too large for the format.
+		// An excluded salt[0] routes to eD2K only on a socket shared with it
+		// (§4.3, §14.1); ed3k decoding itself does not check it (review T10b).
+		if n < overhead || n > maxWireSize || (s.Legacy != nil && excludedSaltPrefix(packet[0])) {
+			// Never ed3k, except a malformed datagram too large for the format.
 			if s.Legacy != nil && n > 0 && s.isLegacy(source, packet) {
 				s.Legacy(source, packet)
 			}
@@ -213,6 +236,13 @@ func (s *Socket) receive(source netip.AddrPort, packet []byte, now time.Time) (b
 	for _, id := range keys {
 		k, body, magicOK, ok := s.codec.unmask(packet, id, fromAcceptor)
 		if ok {
+			if k != probe {
+				s.mu.Lock()
+				if s.outbound[source][id] != 0 {
+					s.answered[dialKey{source, id}]++
+				}
+				s.mu.Unlock()
+			}
 			b, n := s.complete(source, id, fromAcceptor, k, body, len(packet), now)
 			return b, n, fromAcceptor, true
 		}
@@ -428,10 +458,10 @@ type sender struct {
 
 	mu sync.Mutex
 	// attempts counts flights per long-header packet type (§4.4); the first
-	// two are fragmented. lastSent and split describe the current flight.
-	attempts [4]uint8
-	lastSent [4]time.Time
-	split    [4]bool
+	// two are fragmented. flightStart and split describe the current flight.
+	attempts    [4]uint8
+	flightStart [4]time.Time
+	split       [4]bool
 }
 
 func (w *sender) write(p []byte, addr net.Addr, validated bool) error {
@@ -443,9 +473,10 @@ func (w *sender) write(p []byte, addr net.Addr, validated bool) error {
 	defer w.mu.Unlock()
 	now := w.socket.now()
 	// A datagram counts under the type of its first long-header packet;
-	// datagrams of that type written back to back are one flight (§4.4).
+	// datagrams of that type written within flightWindow of the flight's
+	// first one are one flight (§4.4).
 	long, packetType := p[0]&0x80 != 0, (p[0]>>4)&3
-	newFlight := long && now.Sub(w.lastSent[packetType]) > flightGap
+	newFlight := long && (w.flightStart[packetType].IsZero() || now.Sub(w.flightStart[packetType]) > flightWindow)
 	split := long && (newFlight && w.attempts[packetType] < 2 || !newFlight && w.split[packetType])
 	onWire, lease := w.shape(p, destination, now, split)
 	size := 0
@@ -474,8 +505,8 @@ func (w *sender) write(p []byte, addr net.Addr, validated bool) error {
 			if newFlight {
 				w.attempts[packetType] = min(w.attempts[packetType]+1, 255)
 				w.split[packetType] = split
+				w.flightStart[packetType] = now
 			}
-			w.lastSent[packetType] = now
 		}
 		if i == 0 && n == 0 && lease != nil {
 			w.socket.releaseFragmentID(lease)

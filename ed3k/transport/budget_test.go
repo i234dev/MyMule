@@ -208,6 +208,25 @@ func TestSimultaneousConnectionsKeepLowerOpener(t *testing.T) {
 		}
 	}
 	roundTrip(t, winClient, winServer)
+	// Review T11: each loser names the connection kept in its place.
+	if loseClient.Kept() != winServer || loseServer.Kept() != winClient || winClient.Kept() != nil || winServer.Kept() != nil {
+		t.Fatal("Kept does not name the kept connection")
+	}
+	if loseClient.Current() || loseServer.Current() || !winClient.Current() || !winServer.Current() {
+		t.Fatal("Current")
+	}
+	if !winServer.Incoming() || winClient.Incoming() {
+		t.Fatal("Incoming")
+	}
+	for _, pair := range [][2]*Conn{{winClient, winServer}, {winServer, winClient}} {
+		local := a
+		if pair[0] == fromB.conn || pair[0] == atB {
+			local = b
+		}
+		if got := local.tr.PeerConn(pair[0].PeerNodeID(), true); got != pair[0] {
+			t.Fatal("PeerConn does not return the kept connection")
+		}
+	}
 	select {
 	case <-loseClient.Context().Done():
 	case <-ctx.Done():
@@ -442,4 +461,51 @@ func TestAgedOutgoingYieldsToRestartWhenOldRouteIsSilent(t *testing.T) {
 		t.Fatal("silent previous connection stayed active")
 	}
 	roundTrip(t, accepted, replacement)
+}
+
+// Review T12 (§4.6 "Peer restarted, own connection open"): the restart probe
+// runs only where the simultaneous-dial rule would keep our own aged
+// connection. Where it keeps the peer's, the new connection wins at once,
+// even while the old route still answers.
+func TestAgedOutgoingLosesWithoutProbeToLowerOpener(t *testing.T) {
+	lowerKey, higherKey := newKey(t), newKey(t)
+	id, otherID := lowerKey.NodeID(), higherKey.NodeID()
+	if bytes.Compare(id[:], otherID[:]) > 0 {
+		lowerKey, higherKey = higherKey, lowerKey
+	}
+	higher := &node{tr: transportWithKey(t, higherKey, Config{}), key: higherKey}
+	var err error
+	higher.ln, err = higher.tr.Listen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { higher.ln.Close() })
+	oldListener, err := Listen(newUDP(t), lowerKey, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { oldListener.Close() })
+	own, _ := dialAccept(t, higher.tr, &node{ln: oldListener, key: lowerKey})
+	higher.tr.budget.mu.Lock()
+	higher.tr.budget.wait = 2 * time.Second
+	higher.tr.budget.now = func() time.Time { return time.Now().Add(10 * time.Second) } // own is aged
+	higher.tr.budget.mu.Unlock()
+
+	restarted := transportWithKey(t, lowerKey, Config{})
+	replacement, accepted := dialAccept(t, restarted, higher)
+	select {
+	case <-own.Superseded():
+	case <-ctxT(t, 500*time.Millisecond).Done():
+		t.Fatal("own connection did not lose at once")
+	}
+	higher.tr.budget.mu.Lock()
+	probing := len(higher.tr.budget.restarting)
+	higher.tr.budget.mu.Unlock()
+	if probing != 0 {
+		t.Fatal("restart probe started although the tie rule keeps the peer's connection")
+	}
+	if own.Kept() != accepted || higher.tr.PeerConn(lowerKey.NodeID(), true) != accepted {
+		t.Fatal("kept connection not reported")
+	}
+	roundTrip(t, replacement, accepted)
 }

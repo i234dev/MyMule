@@ -157,6 +157,7 @@ var (
 type paced struct {
 	stream *transport.Stream
 	hard   time.Time
+	stall  time.Duration
 }
 
 const pacedChunk = 16 << 10
@@ -164,7 +165,7 @@ const pacedChunk = 16 << 10
 func (p paced) Write(b []byte) (int, error) {
 	written := 0
 	for len(b) > 0 {
-		deadline := time.Now().Add(answerStall)
+		deadline := time.Now().Add(p.stall)
 		if p.hard.Before(deadline) {
 			deadline = p.hard
 		}
@@ -212,7 +213,7 @@ func (u *Uploader) sendProof(stream *transport.Stream, frame protocol.Frame, fil
 	if ok, retry := u.hashes.charge(id, address, n, count, u.named, time.Now()); !ok {
 		return false, false, protocol.WriteFrame(stream, &wire.Error{Code: wire.Error_BUSY, RetryAfter: retry}, false)
 	}
-	if err := protocol.WriteFrame(paced{stream, time.Now().Add(answerLimit)}, proof, true); err != nil {
+	if err := protocol.WriteFrame(paced{stream, time.Now().Add(answerLimit), u.answerStall}, proof, true); err != nil {
 		return false, false, err
 	}
 	return false, true, nil

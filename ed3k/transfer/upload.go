@@ -70,6 +70,9 @@ type waitingUpload struct {
 
 // Uploader serves locally indexed complete files and bounds concurrent uploads.
 type Uploader struct {
+	// slotIdle and answerStall are the package defaults, copied at
+	// construction so tests can shorten them per uploader.
+	slotIdle, answerStall time.Duration
 	owners       map[nodeID]*owner
 	switching    map[nodeID]bool
 	reports      map[reportedBlock]time.Time
@@ -93,7 +96,7 @@ func NewUploader(slots int, named bool) *Uploader {
 	if slots <= 0 {
 		slots = DefaultSlots
 	}
-	return &Uploader{owners: make(map[nodeID]*owner), switching: make(map[nodeID]bool), changed: make(chan struct{}), files: make(map[filehash.Digest]*SharedFile), active: make(map[[identity.NodeIDSize]byte]bool), slots: slots, named: named}
+	return &Uploader{owners: make(map[nodeID]*owner), switching: make(map[nodeID]bool), changed: make(chan struct{}), files: make(map[filehash.Digest]*SharedFile), active: make(map[[identity.NodeIDSize]byte]bool), slots: slots, named: named, slotIdle: slotIdle, answerStall: answerStall}
 }
 
 func (u *Uploader) Share(file *SharedFile) {
@@ -335,7 +338,7 @@ func (d *disk) push(piece uint64) {
 // sent, so ranges outstanding across BlockRequests are counted (§12.2) and
 // a FileRequest or BadBlock is read between blocks.
 func (u *Uploader) serveFile(ctx context.Context, stream *transport.Stream, file *SharedFile, id uploadID, address netip.Addr, o *owner, hold *bool) error {
-	idle := time.NewTimer(slotIdle)
+	idle := time.NewTimer(u.slotIdle)
 	defer idle.Stop()
 	recent := make(map[uint64]time.Time)
 	have := append([]byte{}, file.have...)
@@ -395,7 +398,7 @@ func (u *Uploader) serveFile(ctx context.Context, stream *transport.Stream, file
 				r := pending[0]
 				pending = pending[1:]
 				if len(pending) == 0 {
-					idle.Reset(slotIdle)
+					idle.Reset(u.slotIdle)
 				}
 				if u.turnOver(time.Since(o.turn.start), o.turn.bytes.Load()) {
 					return u.rotate(stream, id, address)
@@ -487,7 +490,7 @@ func (u *Uploader) serveFile(ctx context.Context, stream *transport.Stream, file
 				// a HashAnswer is owed or sent: they start anew once
 				// its last byte is handed to QUIC; an Error restarts
 				// nothing (§12.5).
-				idle.Reset(slotIdle)
+				idle.Reset(u.slotIdle)
 			}
 		case protocol.TypeBlockRequest:
 			request := new(wire.BlockRequest)

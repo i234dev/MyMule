@@ -52,13 +52,11 @@ func grantedStream(t *testing.T, ctx context.Context, u *Uploader, f *SharedFile
 
 // X17: a HashAnswer restarts the 30 s without an outstanding range (§12.5).
 func TestHashAnswerRestartsSlotIdle(t *testing.T) {
-	old := slotIdle
-	slotIdle = 600 * time.Millisecond
-	defer func() { slotIdle = old }()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	f := threeBlockFile(t)
 	u := NewUploader(1, false)
+	u.slotIdle = 600 * time.Millisecond
 	u.Share(f)
 	s, _ := grantedStream(t, ctx, u, f)
 	time.Sleep(400 * time.Millisecond)
@@ -87,9 +85,7 @@ func (t fakeTree) Proof(first uint64, count uint32) (*wire.HashAnswer, error) {
 // X16: a HashAnswer the downloader takes slowly but steadily is not given up
 // after a fixed time; one it stops taking is, after the stall time (§12.4).
 func TestHashAnswerPacedByProgress(t *testing.T) {
-	oldStall := answerStall
-	answerStall = 300 * time.Millisecond
-	defer func() { answerStall = oldStall }()
+	const stall = time.Second // generous: macOS runners stall goroutines for hundreds of ms
 	cvs := make([]byte, 32*filehash.MaxHashCount)
 	rand.Read(cvs)
 	f := &SharedFile{tree: fakeTree{cvs}}
@@ -97,6 +93,7 @@ func TestHashAnswerPacedByProgress(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 		dialed, incoming := sessionPair(t, ctx)
 		u := NewUploader(1, false)
+		u.answerStall = stall
 		result := make(chan error, 1)
 		var took time.Duration
 		go incoming.ServeExchange(ctx, nil, func(ctx context.Context, s *transport.Stream, _ protocol.Frame) error {
@@ -133,7 +130,7 @@ func TestHashAnswerPacedByProgress(t *testing.T) {
 		}
 		select {
 		case err := <-result:
-			if steady && (err != nil || took < answerStall) {
+			if steady && (err != nil || took < stall) {
 				t.Fatal("steady reader: answer given up", err, took)
 			}
 			if !steady && err == nil {

@@ -227,7 +227,9 @@ func TestAlsoOutsideZoneFar(t *testing.T) {
 		rand.Read(id[:])
 		ep := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, byte(i >> 8), byte(i)}), 4662)
 		if closer(RoutingID(id, ep.Addr(), true), own, far) {
+			node.v4.mu.Lock() // the session's handler reads the table meanwhile
 			node.v4.insert(tableEntry{contact: Contact{id, ep}})
+			node.v4.mu.Unlock()
 		}
 	}
 	answer := new(wire.KadAnswer)

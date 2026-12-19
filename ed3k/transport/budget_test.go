@@ -131,6 +131,27 @@ func TestSameFamilyConnectionAlreadyHeld(t *testing.T) {
 	}
 }
 
+// Review K19: a check dial (§10.2) may go out while the peer's inbound
+// connection lives; an ordinary dial may not.
+func TestCheckDialBesideInbound(t *testing.T) {
+	a, b := newNode(t, Config{}), newNode(t, Config{})
+	dialAccept(t, b.tr, a) // a holds b's inbound connection
+	ctx := ctxT(t, 5*time.Second)
+	go func() {
+		for {
+			if _, err := b.ln.Accept(ctx); err != nil {
+				return
+			}
+		}
+	}()
+	if _, err := a.tr.Dial(ctx, b.addr(), b.key.NodeID()); !errors.Is(err, ErrPeerConnected) {
+		t.Fatalf("ordinary dial: %v", err)
+	}
+	if _, err := a.tr.Dial(WithCheckDial(ctx), b.addr(), b.key.NodeID()); err != nil {
+		t.Fatalf("check dial: %v", err)
+	}
+}
+
 func TestSimultaneousConnectionsKeepLowerOpener(t *testing.T) {
 	a, b := newNode(t, Config{}), newNode(t, Config{})
 	for _, local := range []*node{a, b} {

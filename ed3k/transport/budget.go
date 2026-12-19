@@ -143,6 +143,12 @@ func portIP(addr net.Addr) netip.Addr {
 }
 
 func (b *connectionBudget) beginDial(id [identity.NodeIDSize]byte, addr *net.UDPAddr) (func(), error) {
+	return b.beginDialMode(id, addr, false)
+}
+
+// beginDialMode with check set lets a check dial (WithCheckDial) go out
+// while the peer's own inbound connection lives in that family.
+func (b *connectionBudget) beginDialMode(id [identity.NodeIDSize]byte, addr *net.UDPAddr, check bool) (func(), error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	peer := peerFamily{id, portIP(addr).Is4()}
@@ -166,7 +172,7 @@ func (b *connectionBudget) beginDial(id [identity.NodeIDSize]byte, addr *net.UDP
 		return nil, ErrPeerConnected
 	}
 	for conn, link := range b.live {
-		if link.peer == peer && conn.Context().Err() == nil {
+		if link.peer == peer && conn.Context().Err() == nil && !(check && link.incoming) {
 			return nil, ErrPeerConnected
 		}
 	}

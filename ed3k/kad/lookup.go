@@ -189,7 +189,7 @@ func (n *Node) ask(ctx context.Context, r *wire.KadRequest, c Contact, connect C
 	attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	session, release, err := connect(attempt, c)
-	penalty, verified := false, false
+	penalty, verified, dialled := false, false, true
 	var remote *protocol.RemoteError
 	defer func() {
 		table := n.Table(c.Endpoint.Addr().Is6())
@@ -198,9 +198,9 @@ func (n *Node) ask(ctx context.Context, r *wire.KadRequest, c Contact, connect C
 			table.report(c, true, time.Now())
 		case check && busyClose(err):
 		case penalty:
-			table.outcome(ctx, c, nil, err)
+			table.outcome(ctx, c, nil, err, dialled)
 		default:
-			table.outcome(ctx, c, result, err)
+			table.outcome(ctx, c, result, err, dialled)
 		}
 	}()
 	if release != nil {
@@ -217,6 +217,14 @@ func (n *Node) ask(ctx context.Context, r *wire.KadRequest, c Contact, connect C
 	if session.Initiated() {
 		table.ObserveOutbound(session, time.Now())
 		verified = check && routerHello(session)
+	} else {
+		// The contact's own connection carries the request (§4.6). A
+		// ROUTER known only from it gets the one-off outbound check that
+		// can insert it (§10.2 Contacts that dialled in).
+		dialled = false
+		if routerHello(session) && !table.holds(c.ID) {
+			n.verifyDialledIn(ctx, c, connect)
+		}
 	}
 	reply := new(wire.KadAnswer)
 	var signed signedEncodings

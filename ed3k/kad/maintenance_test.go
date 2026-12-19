@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	wire "mymule/ed3k/proto"
 	"mymule/ed3k/transport"
 )
 
@@ -47,9 +48,19 @@ func TestOfflineVoidsFailures(t *testing.T) {
 	if !tab.offline {
 		t.Fatal("offline not detected")
 	}
+	online := 0
+	tab.OnOnline = func() {
+		tab.mu.Lock() // called outside the table's lock
+		tab.mu.Unlock()
+		online++
+	}
 	tab.Activity(tab.entries[0].contact.Endpoint, now.Add(6*time.Minute))
 	if tab.offline || len(tab.entries) != 4 {
 		t.Fatal("lost table on reconnect")
+	}
+	tab.Activity(tab.entries[0].contact.Endpoint, now.Add(7*time.Minute))
+	if online != 1 {
+		t.Fatal("offline end hook called", online)
 	}
 	for _, e := range tab.entries {
 		if !e.failed.IsZero() || e.due.After(now.Add(11*time.Minute)) {
@@ -85,8 +96,28 @@ func TestPeerConnectedIsNoFailedAttempt(t *testing.T) {
 	tab := NewTable(ID{}, false, true)
 	c := Contact{ID{1}, netip.MustParseAddrPort("127.0.0.1:42")}
 	tab.insert(tableEntry{contact: c})
-	tab.outcome(t.Context(), c, nil, transport.ErrPeerConnected)
+	tab.outcome(t.Context(), c, nil, transport.ErrPeerConnected, true)
 	if !tab.entries[0].failed.IsZero() {
 		t.Fatal("refused local dial counted as failed attempt")
+	}
+}
+
+// Review K19: an answer on the contact's own inbound connection resets its
+// failed attempts but does not verify it: its 60 min check stays due.
+func TestInboundAnswerDoesNotVerify(t *testing.T) {
+	tab := NewTable(ID{}, false, false)
+	now := time.Now()
+	c := Contact{ID{1}, netip.MustParseAddrPort("1.1.1.1:42")}
+	if !tab.insert(tableEntry{contact: c, due: now}) {
+		t.Fatal("insert")
+	}
+	tab.report(c, false, now)
+	tab.outcome(t.Context(), c, &wire.KadAnswer{}, nil, false)
+	if e := tab.entries[0]; !e.failed.IsZero() || e.due.After(now.Add(5*time.Minute)) {
+		t.Fatal("inbound answer", e)
+	}
+	tab.outcome(t.Context(), c, &wire.KadAnswer{}, nil, true)
+	if e := tab.entries[0]; e.due.Before(now.Add(time.Hour)) {
+		t.Fatal("dialled answer did not verify", e)
 	}
 }

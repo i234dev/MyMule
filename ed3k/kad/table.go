@@ -41,6 +41,9 @@ type Table struct {
 	retired     map[netip.Prefix]retiredHost
 	adopted     bool
 	learned     map[ID]learnedContact
+	// OnOnline, if set, is called (outside the table's lock) when the
+	// family leaves offline (§10.2 Own network down). Set it before use.
+	OnOnline func()
 }
 
 // learnedContact remembers how a node ID was first learned: from a
@@ -207,6 +210,13 @@ func (t *Table) ObserveOutbound(session *protocol.Session, now time.Time) bool {
 	}
 	t.rememberHost(old.contact, now)
 	return true
+}
+
+// holds reports a table contact with this node ID.
+func (t *Table) holds(id ID) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.find(id) >= 0
 }
 
 // closerCount counts verified contacts closer to target than own, up to limit.

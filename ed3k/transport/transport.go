@@ -276,7 +276,7 @@ func (t *Transport) Dial(ctx context.Context, addr *net.UDPAddr, expected [ident
 		return nil, err
 	}
 	if t.budget != nil {
-		finish, err := t.budget.beginDial(expected, addr)
+		finish, err := t.budget.beginDialMode(expected, addr, IsCheckDial(ctx))
 		if err != nil {
 			return nil, err
 		}
@@ -288,6 +288,21 @@ func (t *Transport) Dial(ctx context.Context, addr *net.UDPAddr, expected [ident
 		return nil, fmt.Errorf("%w (%v): %v", ErrWrongPeer, addr, err)
 	}
 	return c, err
+}
+
+type checkDialKey struct{}
+
+// WithCheckDial marks a dial as a one-off check of a peer (§10.2): it may
+// go out while the peer's inbound connection lives in that family, and the
+// two are then resolved as a simultaneous dial (§4.6).
+func WithCheckDial(ctx context.Context) context.Context {
+	return context.WithValue(ctx, checkDialKey{}, true)
+}
+
+// IsCheckDial reports a context marked by WithCheckDial.
+func IsCheckDial(ctx context.Context) bool {
+	check, _ := ctx.Value(checkDialKey{}).(bool)
+	return check
 }
 
 func checkDialAddr(addr *net.UDPAddr) error {

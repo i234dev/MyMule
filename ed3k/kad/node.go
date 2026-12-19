@@ -33,6 +33,7 @@ type Node struct {
 	records recordStore
 	router  atomic.Pointer[func(ipv6 bool) bool]
 	indexes indexClient
+	dialIn  dialInChecks
 }
 
 // SetRouter supplies whether this node is a ROUTER that is open in a family

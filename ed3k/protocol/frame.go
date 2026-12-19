@@ -31,7 +31,11 @@ type Frame struct {
 	Type       Type
 	compressed bool
 	body       []byte
+	account    *bodyReader // the connection's room for body; nil outside a session
 }
+
+// release returns the frame's room in its connection's body budget.
+func (f Frame) release() { f.account.done() }
 
 // bodyChunk is the first allocation for a frame body. More memory is
 // allocated only as the peer's bytes arrive, at most doubling each time, so
@@ -45,7 +49,8 @@ func ReadFrame(r io.Reader) (Frame, error) { return readFrame(r, nil, nil) }
 
 // readFrame accounts the body's buffer in budget, when set; cancel must
 // make r's pending and later Reads fail, for when an older exchange needs
-// the room (see connBodyBudget). It never waits for room.
+// the room (see connBodyBudget). It never waits for room. A frame read
+// without error keeps its room until the caller calls release.
 func readFrame(r io.Reader, budget *bodyBudget, cancel func()) (Frame, error) {
 	tag, err := readVarint(r)
 	if err != nil {
@@ -70,11 +75,16 @@ func readFrame(r io.Reader, budget *bodyBudget, cancel func()) (Frame, error) {
 	var account *bodyReader
 	if budget != nil && length != 0 {
 		account = budget.start(cancel)
-		defer account.done()
 	}
 	f.body, err = readBody(r, int(length), account)
+	if given := account.finish(); err == nil && given {
+		err = ErrBodyBudget
+	}
 	if err != nil {
-		if account.givenUp() {
+		f.body = nil
+		given := account.givenUp()
+		account.done()
+		if given {
 			return f, ErrBodyBudget
 		}
 		if err == io.EOF || err == io.ErrUnexpectedEOF {
@@ -82,6 +92,7 @@ func readFrame(r io.Reader, budget *bodyBudget, cancel func()) (Frame, error) {
 		}
 		return f, err
 	}
+	f.account = account
 	return f, nil
 }
 
@@ -152,6 +163,11 @@ func (f Frame) DecodeChecked(m proto.Message, check func([]byte) error) error {
 		var err error
 		body, err = decompressBody(body)
 		if err != nil {
+			return err
+		}
+		// The decoded message holds about as much as the decompressed
+		// body: it counts until the exchange is done (review W3).
+		if err := f.account.grow(len(body)); err != nil {
 			return err
 		}
 	}

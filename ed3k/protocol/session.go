@@ -192,6 +192,7 @@ func (s *Session) RequestChecked(ctx context.Context, request, answer proto.Mess
 		return err
 	}
 	frame, err := s.readFrame(stream)
+	defer frame.release()
 	if err == nil {
 		switch frame.Type {
 		case TypeError:
@@ -271,6 +272,8 @@ func (s *Session) serveStream(ctx context.Context, stream *transport.Stream, han
 	stop := setStreamDeadline(ctx, stream, readBy)
 	defer stop()
 	frame, err := s.readFrame(stream)
+	// The request keeps its room until its answer is sent (review W3).
+	defer frame.release()
 	if err == nil && (frame.Type == TypeFileRequest || frame.Type == TypeSlotOffer) && files != nil {
 		deadline, _ := ctx.Deadline()
 		if ctx.Err() != nil {

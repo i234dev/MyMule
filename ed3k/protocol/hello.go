@@ -176,6 +176,7 @@ func exchangeHello(ctx context.Context, conn *transport.Conn, template *wire.Hel
 	if err == nil {
 		peer, err = readHello(frame, observed, conn.NamedNetwork())
 	}
+	frame.release()
 	if err != nil {
 		if !initiator && frame.Type != TypeError && (errors.Is(err, ErrMalformed) || errors.Is(err, ErrUnsupported)) {
 			code := wire.Error_MALFORMED

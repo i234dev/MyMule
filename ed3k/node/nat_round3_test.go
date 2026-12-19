@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"runtime"
 	"slices"
 	"testing"
@@ -289,4 +290,44 @@ func TestMovedRelayStaysListed(t *testing.T) {
 		return
 	}
 	t.Skip("no simultaneous-dial duplicate came about")
+}
+
+// Review N32, §10.2, §9.2: a slow maintenance round is no resume from
+// sleep; the detector's own timer shows sleep by the monotonic or the
+// wall-clock gap, and resume is a local network signal in both families.
+func TestSleepDetector(t *testing.T) {
+	savedLinks, savedAddrs, savedRoute := interfaces, interfaceAddrs, routeSource
+	defer func() { interfaces, interfaceAddrs, routeSource = savedLinks, savedAddrs, savedRoute }()
+	interfaceAddrs = func() ([]net.Addr, error) { return nil, nil }
+	interfaces = func() ([]net.Interface, error) { return nil, nil }
+	routeSource = func(bool) netip.Addr { return netip.Addr{} }
+	n, _ := testNodeAt(t, net.IPv4(127, 0, 0, 1), Config{})
+	var w netWatch
+	now := time.Now()
+	n.watchNetwork(&w, now)
+	n.watchNetwork(&w, now.Add(5*time.Minute)) // a maintenance round took 5 min
+	if !n.observed.LastSignal(false).IsZero() {
+		t.Fatal("a slow maintenance round counted as resume from sleep")
+	}
+	for _, c := range []struct {
+		monotonic, wall time.Duration
+		slept           bool
+	}{
+		{10 * time.Second, 10 * time.Second, false},
+		{2*time.Minute + 10*time.Second, 2*time.Minute + 10*time.Second, false},
+		{10 * time.Second, time.Hour, true},   // suspend: the monotonic clock stood still
+		{time.Hour, 10 * time.Second, true},   // a clock counting suspend
+		{10 * time.Second, -time.Hour, false}, // wall clock set back
+	} {
+		if got := sleptBetween(c.monotonic, c.wall, 10*time.Second); got != c.slept {
+			t.Errorf("monotonic %v wall %v: slept %v", c.monotonic, c.wall, got)
+		}
+	}
+	at := time.Now()
+	n.resumed(at)
+	for _, v6 := range []bool{false, true} {
+		if !n.observed.LastSignal(v6).Equal(at) {
+			t.Fatalf("resume gave no local network signal (IPv6 %v)", v6)
+		}
+	}
 }

@@ -139,7 +139,7 @@ func Start(pc net.PacketConn, key *identity.NodeKey, config Config) (*Node, erro
 	}
 	n.observed.Named = config.NetworkName != ""
 	n.traversal.init(n.ctx, tr.Probes(), n.observed.Named)
-	n.watchNetwork(&n.netWatch, 15*time.Second, time.Now()) // the socket's address before the first Hello
+	n.watchNetwork(&n.netWatch, time.Now()) // the socket's address before the first Hello
 	n.relays = nat.NewRelayService(n.tr, &n.observed, config.NetworkName != "", n.servesRelay, n.advertised)
 	n.relays.Index = config.Index
 	n.relays.LongIdle = func(id kad.ID) bool {
@@ -163,6 +163,7 @@ func Start(pc net.PacketConn, key *identity.NodeKey, config Config) (*Node, erro
 	n.listener = ln
 	n.reach = nat.NewReachTester(n.tr, n.traversal.inbox, config.NetworkName != "", n.routing.Table, n.Connect)
 	go n.uploads.RunOffers(n.ctx, n.callback)
+	go n.watchSleep(n.ctx, sleepTick)
 	go n.accept()
 	return n, nil
 }

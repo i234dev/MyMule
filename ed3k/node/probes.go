@@ -187,10 +187,9 @@ func (s *trackedSocket) wasUnasked(ip netip.Addr, now time.Time) bool {
 
 // netWatch notices local network signals (§9.2 Address moved): a change of
 // local interface addresses, a link or network change (an interface going
-// up or down, the default route's source address changing), and resume
-// from sleep shown by a late timer.
+// up or down, the default route's source address changing). Resume from
+// sleep comes from the node's sleep detector (sleep.go).
 type netWatch struct {
-	last  time.Time
 	addrs [2]string
 	links string
 	route [2]netip.Addr
@@ -313,9 +312,7 @@ func (n *Node) updateSocket(route [2]netip.Addr, addrs []netip.Addr) {
 	}
 }
 
-func (n *Node) watchNetwork(w *netWatch, interval time.Duration, now time.Time) {
-	slept := !w.last.IsZero() && now.Sub(w.last) > interval+2*time.Minute
-	w.last = now
+func (n *Node) watchNetwork(w *netWatch, now time.Time) {
 	var sets [2][]string
 	var local []netip.Addr
 	if addrs, err := interfaceAddrs(); err == nil {
@@ -349,7 +346,7 @@ func (n *Node) watchNetwork(w *netWatch, interval time.Duration, now time.Time) 
 			n.traversal.mu.Unlock()
 		}
 		// A link or network change counts even when no address changed.
-		if moved || rerouted || relinked || slept {
+		if moved || rerouted || relinked {
 			n.observed.Signal(v6, now)
 		}
 	}

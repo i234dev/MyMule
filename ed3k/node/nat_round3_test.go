@@ -423,3 +423,34 @@ func TestProbeScheduleByFamily(t *testing.T) {
 		t.Fatal("an IPv6 address change reset the IPv4 ReachTest schedule")
 	}
 }
+
+// Review N30, §4.1: the sources that answered first do not wait for a slow
+// one past the gather time, or they would idle out before Assemble.
+func TestDialSourcesDoesNotWaitForSlowSource(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	client, _ := testNode(t, false)
+	_, fast := testNode(t, false)
+	silent, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { silent.Close() })
+	slowEp, err := endpoint.UDP(silent.LocalAddr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.traversal.timing.gather = 200 * time.Millisecond
+	client.traversal.timing.direct = time.Minute
+	start := time.Now()
+	sessions := client.dialSources(ctx, []*sourcePeer{
+		{id: fast.ID, eps: []netip.AddrPort{fast.Endpoint}},
+		{id: kad.ID{0x5}, eps: []netip.AddrPort{slowEp}},
+	})
+	if took := time.Since(start); took > 3*time.Second {
+		t.Fatalf("waited %v for a silent source", took)
+	}
+	if len(sessions) != 1 || sessions[0].PeerNodeID() != fast.ID {
+		t.Fatalf("%d sessions", len(sessions))
+	}
+}

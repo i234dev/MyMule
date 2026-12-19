@@ -32,6 +32,7 @@ type dialTiming struct {
 	probeWindow time.Duration // a PROBE counts until this long after the answer (§9.5 step 4)
 	tries       int
 	mark        time.Duration
+	gather      time.Duration // sources of one download waited for after the first answered (review N30)
 }
 
 var defaultTiming = dialTiming{
@@ -43,6 +44,7 @@ var defaultTiming = dialTiming{
 	probeWindow: 5 * time.Second,
 	tries:       3,
 	mark:        30 * time.Minute,
+	gather:      15 * time.Second,
 }
 
 // traversal holds the NAT traversal state of a node (§8.3, §9.5).

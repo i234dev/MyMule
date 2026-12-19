@@ -67,6 +67,3 @@ func (w *rateWindow[K]) charge(key K, now time.Time) {
 	}
 	w.periods[key] = p
 }
-
-// len reports the keys held.
-func (w *rateWindow[K]) len() int { return len(w.periods) }

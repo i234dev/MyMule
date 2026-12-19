@@ -52,18 +52,6 @@ func openRouterAt(t *testing.T, ip net.IP) (*Node, kad.Contact) {
 	return n, kad.Contact{ID: key.NodeID(), Endpoint: address}
 }
 
-// hasInbound reports a live connection id opened to n.
-func hasInbound(n *Node, id kad.ID) bool {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	for s := range n.inbound {
-		if s.Context().Err() == nil && kad.ID(s.PeerNodeID()) == id {
-			return true
-		}
-	}
-	return false
-}
-
 // Review N27, §9.3 step 2, §4.6: A forwards a ReachTest to B over the
 // connection B opened; B probes, it does not answer DENIED.
 func TestForwardedReachTestOverInbound(t *testing.T) {
@@ -114,15 +102,26 @@ func TestReachTestEndToEnd(t *testing.T) {
 	if len(a.routing.Table(false).Closest(bAddr.ID, 4)) == 0 {
 		t.Fatal("B not in A's table")
 	}
-	first.Close()
-	for (a.liveSession(bAddr.ID) != nil || hasInbound(b, aAddr.ID)) && ctx.Err() == nil {
-		time.Sleep(5 * time.Millisecond)
+	// Wait for B to register the first session before closing it. Otherwise
+	// B can reuse that session during the short gap before accept registers it.
+	old := inboundSession(ctx, b, aAddr.ID)
+	if old == nil {
+		t.Fatal("B did not accept the first connection")
 	}
-	if _, err := b.Connect(ctx, aAddr); err != nil {
+	first.Close()
+	for _, s := range []*protocol.Session{first, old} {
+		select {
+		case <-s.Context().Done():
+		case <-ctx.Done():
+			t.Fatal("first connection did not close on both sides")
+		}
+	}
+	second, err := b.Connect(ctx, aAddr)
+	if err != nil {
 		t.Fatal(err)
 	}
-	for !hasInbound(a, bAddr.ID) && ctx.Err() == nil {
-		time.Sleep(5 * time.Millisecond)
+	if !second.Initiated() || inboundSession(ctx, a, bAddr.ID) == nil {
+		t.Fatal("B did not open the replacement connection to A")
 	}
 	asked, src, err := asker.Reach(ctx, aAddr)
 	if err != nil || !asked {

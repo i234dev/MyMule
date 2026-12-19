@@ -131,7 +131,7 @@ func (n *Node) Maintain(ctx context.Context, v6 bool, connect Connect) {
 		if v6 {
 			want = 2
 		}
-		n.ask(ctx, &wire.KadRequest{Target: n.config.ID[:], Want: want}, c, connect, true)
+		_, _, _, _ = n.ask(ctx, &wire.KadRequest{Target: n.config.ID[:], Want: want}, c, connect, true)
 	}
 	for _, target := range targets {
 		n.Lookup(ctx, &wire.KadRequest{Target: target[:]}, v6, nil, connect)

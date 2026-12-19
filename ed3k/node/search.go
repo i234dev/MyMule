@@ -35,34 +35,77 @@ func keywordExpiry(now time.Time) time.Duration {
 	return 7 * 24 * time.Hour
 }
 
+// nameDue is when one keyword record of a file is stored next. A renewal
+// may be taken by the last round before it (§10.3 7-day switch); a retry
+// waits for its time.
+type nameDue struct {
+	at    time.Time
+	renew bool
+}
+
+// keywordBusyWait is the retry of a keyword record answered BUSY (§10.8
+// Publisher: neither stored nor refused, offered again after 10 min).
+const keywordBusyWait = 10 * time.Minute
+
 // PublishName stores the file's signed keyword records at the index node in
 // use (§11). Levels move down on FULL at that index node; after it became
 // unreachable the remaining keywords go to the next usable one, never by a
-// redial inside the back-off (review K3, K13).
+// redial inside the back-off (review K3, K13). A record answered other than
+// STORED is no failure of the file (review K21): only an index node that
+// could not be used, or another error, is returned.
 func (n *Node) PublishName(ctx context.Context, root filehash.Digest) error {
+	_, err := n.publishNames(ctx, root, func(string) bool { return true })
+	return err
+}
+
+// publishNames stores the keyword records of root whose word is due and
+// returns when each word that got an answer is stored next: a renewal 2 h
+// before expires after STORED or OLDER, and after a refusal (offered again at
+// the next refresh, §10.8); 10 min after a BUSY result; after retry_after
+// (60 s without) when the index node answered Error{BUSY} (§11).
+func (n *Node) publishNames(ctx context.Context, root filehash.Digest, due func(word string) bool) (map[string]nameDue, error) {
 	info := n.uploads.Info(root)
 	if info == nil {
-		return errors.New("ed3k: file not shared")
+		return nil, errors.New("ed3k: file not shared")
 	}
 	if len(n.config.Indexes) == 0 {
-		return ErrNoIndex
+		return nil, ErrNoIndex
 	}
 	now := time.Now()
-	record := &wire.Record{File: info, Expires: uint64(now.Add(keywordExpiry(now)).Unix())}
+	expiry := keywordExpiry(now)
+	record := &wire.Record{File: info, Expires: uint64(now.Add(expiry).Unix())}
+	next := make(map[string]nameDue)
 	var failures []error
 	for _, word := range publicationWords(info.Name) {
-		err := n.publishKeyword(ctx, word, record)
-		if err != nil {
+		if !due(word) {
+			continue
+		}
+		result, err := n.publishKeyword(ctx, word, record)
+		done := time.Now()
+		var remote *protocol.RemoteError
+		var busy *kad.IndexBusyError
+		switch {
+		case err == nil && result == wire.StoreResult_BUSY:
+			next[word] = nameDue{at: done.Add(keywordBusyWait)}
+		case err == nil, errors.Is(err, kad.ErrIndexNotResponsible):
+			next[word] = nameDue{at: now.Add(expiry - 2*time.Hour), renew: true}
+		case errors.As(err, &busy):
+			next[word] = nameDue{at: busy.Until}
+		case errors.As(err, &remote) && remote.Code == wire.Error_BUSY:
+			next[word] = nameDue{at: done.Add(remote.RetryDelay(0))}
+		default:
 			failures = append(failures, err)
 		}
 		if errors.Is(err, ErrNoIndex) || ctx.Err() != nil {
 			break
 		}
 	}
-	return errors.Join(failures...)
+	return next, errors.Join(failures...)
 }
 
-func (n *Node) publishKeyword(ctx context.Context, word string, record *wire.Record) error {
+// publishKeyword stores one keyword record and returns its result, after
+// moving down the levels on FULL at the index node in use.
+func (n *Node) publishKeyword(ctx context.Context, word string, record *wire.Record) (wire.StoreResult, error) {
 	request := func(level uint8) (*wire.KadRequest, error) {
 		target := kad.KeywordTarget(word, level)
 		envelope, err := kad.SignRecord(n.key, wire.Kind_KEYWORD, target, level, record)
@@ -73,22 +116,23 @@ func (n *Node) publishKeyword(ctx context.Context, word string, record *wire.Rec
 	}
 	r, err := request(0)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	a, c, err := n.indexRequest(ctx, r)
 	for level := uint8(0); ; {
 		if err != nil {
-			return err
+			return 0, err
 		}
-		if len(a.Results) == 0 || len(a.Results) == 1 && (a.Results[0] == wire.StoreResult_STORED || a.Results[0] == wire.StoreResult_OLDER) {
-			return nil
+		result := wire.StoreResult_STORED
+		if len(a.Results) > 0 {
+			result = a.Results[0]
 		}
-		if len(a.Results) != 1 || a.Results[0] != wire.StoreResult_FULL || level == 15 {
-			return errors.New("ed3k: keyword declined")
+		if result != wire.StoreResult_FULL || level == 15 {
+			return result, nil
 		}
 		level++
 		if r, err = request(level); err != nil {
-			return err
+			return 0, err
 		}
 		a, err = n.index(ctx, c, r)
 	}

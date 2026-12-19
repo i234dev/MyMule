@@ -1,15 +1,25 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"net"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"mymule/ed3k/filehash"
+	"mymule/ed3k/identity"
+	"mymule/ed3k/internal/endpoint"
 	"mymule/ed3k/kad"
 	wire "mymule/ed3k/proto"
+	"mymule/ed3k/protocol"
+	"mymule/ed3k/transfer"
+	"mymule/ed3k/transport"
 )
 
 func sourcesAt(t *testing.T, n *Node, index kad.Contact, root filehash.Digest) int {
@@ -117,5 +127,129 @@ func TestSearchTerms(t *testing.T) {
 func TestKeywordExpirySwitch(t *testing.T) {
 	if keywordExpiry(sevenDaySwitch.Add(-time.Second)) != 24*time.Hour || keywordExpiry(sevenDaySwitch) != 7*24*time.Hour {
 		t.Fatal("7-day switch")
+	}
+}
+
+// fakeIndexNode is an index node whose KadAnswer comes from answer; it
+// counts the requests it served.
+func fakeIndexNode(t *testing.T, answer func(*wire.KadRequest) (proto.Message, error)) (kad.Contact, *atomic.Int32) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pc.Close() })
+	key, err := identity.GenerateNodeKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, err := transport.NewTransport(pc, key, transport.Config{NetworkName: "runtime-test", Index: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { tr.Close() })
+	listener, err := protocol.Listen(tr, &wire.Hello{Caps: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	served := new(atomic.Int32)
+	go func() {
+		for {
+			s, err := listener.Accept(ctx)
+			if err != nil {
+				return
+			}
+			go s.Serve(ctx, func(_ context.Context, f protocol.Frame) (proto.Message, error) {
+				r := new(wire.KadRequest)
+				if err := f.Decode(r); err != nil {
+					return nil, err
+				}
+				served.Add(1)
+				return answer(r)
+			}, nil)
+		}
+	}()
+	ep, _ := endpoint.UDP(pc.LocalAddr())
+	return kad.Contact{ID: key.NodeID(), Endpoint: ep}, served
+}
+
+// Review K21: a keyword answered other than STORED does not fail the whole
+// file; a BUSY result is retried after 10 min, a refusal at the next
+// refresh.
+func TestPublishNameResults(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	results := map[kad.ID]wire.StoreResult{kad.KeywordTarget("alpha", 0): wire.StoreResult_REJECTED, kad.KeywordTarget("bravo", 0): wire.StoreResult_BUSY}
+	index, _ := fakeIndexNode(t, func(r *wire.KadRequest) (proto.Message, error) {
+		return &wire.KadAnswer{Responsible: true, Results: []wire.StoreResult{results[kad.ID(r.Target)]}}, nil
+	})
+	sender, _ := testNode(t, false)
+	sender.config.Indexes = []kad.Contact{index}
+	file, err := transfer.IndexFile(bytes.NewReader([]byte("abcd")), 4, "alpha bravo charlie.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender.Share(file)
+	if err := sender.PublishName(ctx, file.Root()); err != nil {
+		t.Fatal("a declined keyword failed the file:", err)
+	}
+	now := time.Now()
+	next, err := sender.publishNames(ctx, file.Root(), func(string) bool { return true })
+	if err != nil || len(next) != 3 {
+		t.Fatal(next, err)
+	}
+	if d := next["bravo"]; d.renew || d.at.Sub(now) < 9*time.Minute || d.at.Sub(now) > 11*time.Minute {
+		t.Fatal("BUSY retry", d)
+	}
+	for _, word := range []string{"alpha", "charlie"} {
+		if d := next[word]; !d.renew || d.at.Sub(now) < 20*time.Hour {
+			t.Fatal(word, d)
+		}
+	}
+}
+
+// Review K17: an index node answering Error{BUSY} stays in use and is
+// asked once, not once per listed index node.
+func TestIndexBusyAskedOnce(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	busy := func(*wire.KadRequest) (proto.Message, error) {
+		return nil, &protocol.RemoteError{Code: wire.Error_BUSY}
+	}
+	first, served := fakeIndexNode(t, busy)
+	second, other := fakeIndexNode(t, busy)
+	client, _ := testNode(t, false)
+	client.config.Indexes = []kad.Contact{first, second}
+	root := filehash.Digest{5}
+	_, c, err := client.indexRequest(ctx, &wire.KadRequest{Kind: wire.Kind_SOURCE, Target: root[:16], Search: &wire.Query{}})
+	var remote *protocol.RemoteError
+	if !errors.As(err, &remote) || c != first || served.Load() != 1 || other.Load() != 0 {
+		t.Fatal(err, served.Load(), other.Load())
+	}
+}
+
+// Review K18: a renewal falling due before the next round is taken by this
+// one, so a 24 h record stored at a round is renewed 4 h later at most.
+func TestRenewalBeforeNextRound(t *testing.T) {
+	now := time.Now()
+	root := filehash.Digest{1}
+	st := &advertiseState{names: map[filehash.Digest]map[string]nameDue{root: {
+		"word":  {at: now.Add(22 * time.Hour), renew: true},
+		"retry": {at: now.Add(time.Minute)},
+	}}}
+	round := now.Add(20 * time.Hour)
+	if !st.nameDue(root, "word", round, round.Add(advertiseInterval)) {
+		t.Fatal("renewal left for a round past its time")
+	}
+	if st.nameDue(root, "word", now, now.Add(advertiseInterval)) {
+		t.Fatal("renewal taken a round early")
+	}
+	if st.nameDue(root, "retry", now, now.Add(advertiseInterval)) || !st.nameDue(root, "retry", now.Add(time.Minute), now) {
+		t.Fatal("retry time")
+	}
+	if !st.nameDue(root, "new", now, now) {
+		t.Fatal("unpublished word not due")
 	}
 }

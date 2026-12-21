@@ -114,3 +114,43 @@ func TestFailingCallbacksLeaveHonestCallback(t *testing.T) {
 		t.Fatalf("honest callback held up after %d failed node attempts: %v", failed, err)
 	}
 }
+
+// Review6 dial low: once 4,096 routes are remembered, the oldest is
+// forgotten for a new one, not every route: queued sources of other
+// downloads keep their relays and file for redials.
+func TestRememberRoutesEvictsOldest(t *testing.T) {
+	n, _ := testNode(t, false)
+	relay := kad.Contact{ID: kad.ID{0xfe}, Endpoint: ap("198.18.0.1:1")}
+	peer := func(i int) *sourcePeer {
+		return &sourcePeer{id: kad.ID{byte(i), byte(i >> 8), 1}, relays: []kad.Contact{relay}}
+	}
+	for i := range maxRoutes {
+		n.rememberRoutes([]*sourcePeer{peer(i)}, fileA)
+	}
+	// Remembered again: now the newest, not evicted next.
+	n.rememberRoutes([]*sourcePeer{peer(0)}, fileB)
+	n.rememberRoutes([]*sourcePeer{peer(maxRoutes), peer(maxRoutes + 1)}, fileB)
+	n.traversal.mu.Lock()
+	defer n.traversal.mu.Unlock()
+	routes := n.traversal.routes
+	if len(routes) != maxRoutes {
+		t.Fatalf("%d routes", len(routes))
+	}
+	for i, want := range map[int]bool{0: true, 1: false, 2: false, 3: true, maxRoutes - 1: true, maxRoutes: true, maxRoutes + 1: true} {
+		if _, ok := routes[peer(i).id]; ok != want {
+			t.Fatalf("route %d remembered %v, want %v", i, ok, want)
+		}
+	}
+	if r := routes[peer(0).id]; r.scope != fileB || len(r.relays) != 1 {
+		t.Fatalf("route 0: %+v", r)
+	}
+	// Stale order entries do not pile up.
+	for range 3 * maxRoutes {
+		n.traversal.mu.Unlock()
+		n.rememberRoutes([]*sourcePeer{peer(3)}, fileA)
+		n.traversal.mu.Lock()
+	}
+	if len(n.traversal.routeOrder) > 2*maxRoutes+1 || len(routes) != maxRoutes {
+		t.Fatalf("%d order entries, %d routes", len(n.traversal.routeOrder), len(routes))
+	}
+}

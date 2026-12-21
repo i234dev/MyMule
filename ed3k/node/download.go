@@ -465,17 +465,47 @@ func (n *Node) retryTime(scope dialScope, p *sourcePeer, until time.Time) time.T
 type sourceRoute struct {
 	relays []kad.Contact
 	scope  dialScope
+	seq    uint64 // when remembered, in traversal.routeSeq
 }
 
+// routeEntry is one remembering of a route, in order; stale once the
+// route was remembered again or forgotten.
+type routeEntry struct {
+	id  kad.ID
+	seq uint64
+}
+
+// maxRoutes is how many sources' routes are remembered for redials.
+const maxRoutes = 4096
+
 // rememberRoutes keeps the relays and file of recent sources for redials.
+// When full, the route remembered longest ago is forgotten, not all: the
+// queued sources of other downloads keep their relays and file (review6
+// dial low).
 func (n *Node) rememberRoutes(peers []*sourcePeer, scope dialScope) {
-	n.traversal.mu.Lock()
-	defer n.traversal.mu.Unlock()
+	t := &n.traversal
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	for _, p := range peers {
-		if len(n.traversal.routes) >= 4096 {
-			clear(n.traversal.routes)
+		if _, ok := t.routes[p.id]; !ok {
+			for len(t.routes) >= maxRoutes && len(t.routeOrder) > 0 {
+				e := t.routeOrder[0]
+				t.routeOrder = t.routeOrder[1:]
+				if r, ok := t.routes[e.id]; ok && r.seq == e.seq {
+					delete(t.routes, e.id)
+				}
+			}
 		}
-		n.traversal.routes[p.id] = sourceRoute{slices.Clone(p.relays), scope}
+		t.routeSeq++
+		t.routes[p.id] = sourceRoute{slices.Clone(p.relays), scope, t.routeSeq}
+		t.routeOrder = append(t.routeOrder, routeEntry{p.id, t.routeSeq})
+	}
+	if len(t.routeOrder) > 2*maxRoutes {
+		// Drop the stale entries of routes remembered again.
+		t.routeOrder = slices.DeleteFunc(t.routeOrder, func(e routeEntry) bool {
+			return t.routes[e.id].seq != e.seq
+		})
+		t.routeOrder = slices.Clip(t.routeOrder)
 	}
 }
 

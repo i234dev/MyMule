@@ -59,6 +59,8 @@ type traversal struct {
 	retryAfter map[[2]kad.ID]time.Time // (R, T)
 	local      [2]uint64               // local address changes by family
 	routes     map[kad.ID]sourceRoute  // relays and file of recent sources, for redials
+	routeOrder []routeEntry            // routes oldest first; stale entries skipped
+	routeSeq   uint64                  // number of the last route remembered
 	socket     [2]netip.AddrPort       // socket's address by family (§9.2)
 
 	// budget holds the dial limits of ip-diversity.md §2.5 (review D1).

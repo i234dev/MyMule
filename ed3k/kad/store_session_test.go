@@ -31,8 +31,11 @@ func TestSourceStoreRate(t *testing.T) {
 	if !answer.Responsible || len(answer.Results) == 0 || answer.Results[0] != wire.StoreResult_BUSY {
 		t.Fatalf("SOURCE store over the rate: %v", answer)
 	}
-	if node.records.count != 0 {
-		t.Fatal("stored over the rate:", node.records.count)
+	node.records.mu.Lock()
+	count := node.records.count
+	node.records.mu.Unlock()
+	if count != 0 {
+		t.Fatal("stored over the rate:", count)
 	}
 }
 

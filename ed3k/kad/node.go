@@ -179,7 +179,7 @@ func (n *Node) answer(session *protocol.Session, r *wire.KadRequest, encoded sig
 	}
 	if declined {
 		if r.Store != nil {
-			results, err := declineStore(r.Store)
+			results, err := declineStore(r.Kind, r.Store)
 			if err != nil {
 				return nil, err
 			}

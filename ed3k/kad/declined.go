@@ -1,6 +1,8 @@
 package kad
 
 import (
+	"slices"
+
 	wire "mymule/ed3k/proto"
 	"mymule/ed3k/protocol"
 )
@@ -27,28 +29,52 @@ func declinedKind(kind wire.Kind) bool {
 	return kind > wire.Kind_NOTE && kind <= wire.Kind_SVC
 }
 
-// declineStore answers a Store of a declined kind: one DECLINED per record,
-// in field order, every record after the 256th REJECTED (§10.3); a Store
-// with no record at all is Error{MALFORMED}. http, links, file_names, proxy
-// and service belong to the source record and get no entry.
-func declineStore(s *wire.Store) ([]wire.StoreResult, error) {
-	count := len(s.Files) + len(s.Members) + len(s.Aliases) + len(s.Names) + len(s.Mail)
-	for _, present := range []bool{s.Source != nil, s.Note != nil, s.Head != nil, len(s.Sealed) != 0, s.Anon != nil} {
-		if present {
-			count++
+// declineStore answers a Store of a declined kind per record, in field
+// order (§10.3): DECLINED for a record of kind, REJECTED for one of another
+// kind ("not of kind"), every record after the 256th REJECTED; a Store with
+// no record of kind is Error{MALFORMED} (§10.3 order of checks, step 3).
+// http, links, file_names, proxy and service belong to the source record and
+// get no entry.
+func declineStore(kind wire.Kind, s *wire.Store) ([]wire.StoreResult, error) {
+	fields := []struct {
+		count int
+		kinds []wire.Kind
+	}{
+		{one(s.Source != nil), []wire.Kind{wire.Kind_SOURCE, wire.Kind_LIVE, wire.Kind_SUB, wire.Kind_PROXY, wire.Kind_SVC}},
+		{len(s.Files), []wire.Kind{wire.Kind_KEYWORD}},
+		{one(s.Note != nil), []wire.Kind{wire.Kind_NOTE}},
+		{one(s.Head != nil), []wire.Kind{wire.Kind_HEAD, wire.Kind_HIDDEN, wire.Kind_PART}},
+		{len(s.Members), []wire.Kind{wire.Kind_MEMBER}},
+		{one(len(s.Sealed) != 0), []wire.Kind{wire.Kind_FRIEND}},
+		{one(s.Anon != nil), []wire.Kind{wire.Kind_ANON, wire.Kind_GATE}},
+		{len(s.Aliases), []wire.Kind{wire.Kind_ALIAS}},
+		{len(s.Names), []wire.Kind{wire.Kind_NAME, wire.Kind_CLAIM}},
+		{len(s.Mail), []wire.Kind{wire.Kind_MAIL}},
+	}
+	var results []wire.StoreResult
+	ofKind := false
+	for _, f := range fields {
+		mine := slices.Contains(f.kinds, kind)
+		ofKind = ofKind || mine && f.count > 0
+		for range f.count {
+			result := wire.StoreResult_REJECTED
+			if mine && len(results) < 256 {
+				result = wire.StoreResult_DECLINED
+			}
+			results = append(results, result)
 		}
 	}
-	if count == 0 {
+	if !ofKind {
 		return nil, protocol.ErrMalformed
 	}
-	results := make([]wire.StoreResult, count)
-	for i := range results {
-		results[i] = wire.StoreResult_DECLINED
-		if i >= 256 {
-			results[i] = wire.StoreResult_REJECTED
-		}
-	}
 	return results, nil
+}
+
+func one(present bool) int {
+	if present {
+		return 1
+	}
+	return 0
 }
 
 // signedKind reports a kind whose Store checks records under Store.signer

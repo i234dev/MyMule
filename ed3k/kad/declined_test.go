@@ -85,3 +85,32 @@ func TestExtensionKindDeclined(t *testing.T) {
 		cancel()
 	}
 }
+
+// Internal review 5, item 5: a declined kind answers DECLINED only for its
+// own records; a record of another kind is REJECTED, and a Store with no
+// record of the kind is Error{MALFORMED} (§10.3).
+func TestDeclineStoreOnlyKind(t *testing.T) {
+	signed := &wire.Signed{Body: []byte{8, 1}}
+	if _, err := declineStore(wire.Kind_HEAD, &wire.Store{Files: []*wire.Signed{signed}}); !errors.Is(err, protocol.ErrMalformed) {
+		t.Fatal("HEAD Store holding only files:", err)
+	}
+	results, err := declineStore(wire.Kind_HEAD, &wire.Store{Files: []*wire.Signed{signed}, Head: signed, Aliases: []*wire.Signed{signed}})
+	want := []wire.StoreResult{wire.StoreResult_REJECTED, wire.StoreResult_DECLINED, wire.StoreResult_REJECTED}
+	if err != nil || !slices.Equal(results, want) {
+		t.Fatal(results, err)
+	}
+	// Its only record after the 256th: answered per record.
+	results, err = declineStore(wire.Kind_ALIAS, &wire.Store{Files: make([]*wire.Signed, 256), Aliases: []*wire.Signed{signed}})
+	if err != nil || len(results) != 257 || results[256] != wire.StoreResult_REJECTED || results[0] != wire.StoreResult_REJECTED {
+		t.Fatal(len(results), err)
+	}
+	for kind, store := range map[wire.Kind]*wire.Store{
+		wire.Kind_LIVE: {Source: &wire.Peer{}}, wire.Kind_FRIEND: {Sealed: make([]byte, 384)},
+		wire.Kind_GATE: {Anon: signed}, wire.Kind_CLAIM: {Names: []*wire.Signed{signed}}, wire.Kind_MAIL: {Mail: [][]byte{nil}},
+		wire.Kind_MEMBER: {Members: []*wire.Signed{signed}}, wire.Kind_PART: {Head: signed}, wire.Kind_SVC: {Source: &wire.Peer{}},
+	} {
+		if results, err := declineStore(kind, store); err != nil || !slices.Equal(results, []wire.StoreResult{wire.StoreResult_DECLINED}) {
+			t.Fatal(kind, results, err)
+		}
+	}
+}

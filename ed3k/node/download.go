@@ -3,9 +3,11 @@ package node
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/netip"
 	"slices"
+	"sync"
 	"time"
 
 	"mymule/ed3k/filehash"
@@ -151,9 +153,33 @@ func sourcePeers(self kad.ID, contacts []kad.Contact, routes []relayRoute) []*so
 	return out
 }
 
+// SourcesKeptError ends a Resume that left the file incomplete while
+// sources over a dial limit were kept (ip-diversity.md §2.5: an address
+// that would exceed a limit is not dialled, but kept and tried in a later
+// hour). Resume does not wait for that hour: the caller resumes again from
+// Retry on, with the same sources (review D1 item 1). It wraps the error of
+// the download, so errors.Is(err, transfer.ErrIncomplete) holds.
+type SourcesKeptError struct {
+	// Sources are the kept sources' endpoints; a source known only by its
+	// relays is counted in Kept but has none here.
+	Sources []kad.Contact
+	Kept    int       // kept sources, by node ID
+	Retry   time.Time // when the first of them may be dialled
+	Err     error
+}
+
+func (e *SourcesKeptError) Error() string {
+	return fmt.Sprintf("%v; %d sources over a dial limit kept for a retry at %s", e.Err, e.Kept, e.Retry.Format(time.TimeOnly))
+}
+
+func (e *SourcesKeptError) Unwrap() error { return e.Err }
+
 // Resume reopens the staging file's missing ranges from authenticated sources,
 // dialled in parallel. A queued source comes back by itself at its own recheck
-// time through Downloader.Redial (§12.5).
+// time through Downloader.Redial (§12.5). A source over a dial limit is
+// dialled within this Resume once the limit allows while other sources are
+// still being dialled; once none is, it is kept: if the file stays
+// incomplete, Resume returns a *SourcesKeptError.
 func (n *Node) Resume(ctx context.Context, sources []kad.Contact, root filehash.Digest, size uint64, dst transfer.Storage, legacy io.ReaderAt) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -167,16 +193,114 @@ func (n *Node) Resume(ctx context.Context, sources []kad.Contact, root filehash.
 			return err
 		}
 	}
+	scope := fileScope(root)
 	peers := sourcePeers(n.id, sources, routes)
-	n.rememberRoutes(peers)
-	sessions, late := n.dialSources(ctx, fileScope(root), peers)
+	n.rememberRoutes(peers, scope)
+	dials := n.dialSources(ctx, scope, peers)
+	defer dials.stop()
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if len(sessions) == 0 && late == nil && size > 0 {
-		return transfer.ErrIncomplete
+	var err error
+	if len(dials.sessions) == 0 && dials.late == nil && size > 0 {
+		err = transfer.ErrIncomplete
+	} else {
+		err = n.downloads.AssembleFrom(ctx, dials.sessions, dials.late, root, size, dst, legacy)
 	}
-	return n.downloads.AssembleFrom(ctx, sessions, late, root, size, dst, legacy)
+	if !errors.Is(err, transfer.ErrIncomplete) || ctx.Err() != nil {
+		return err
+	}
+	dials.stop()
+	kept, retry := dials.keptSources()
+	if len(kept) == 0 {
+		return err
+	}
+	out := &SourcesKeptError{Kept: len(kept), Retry: retry, Err: err}
+	for _, p := range kept {
+		for _, ep := range p.eps {
+			out.Sources = append(out.Sources, kad.Contact{ID: p.id, Endpoint: ep})
+		}
+	}
+	return out
+}
+
+// sourceDials is what dialSources returns: the sessions that answered
+// first, late ones to come, and the sources kept by a dial limit.
+type sourceDials struct {
+	sessions []*protocol.Session
+	late     <-chan *protocol.Session
+	// stop ends the dials still running; ended is closed once every dial
+	// and kept source's wait ended.
+	stop  context.CancelFunc
+	ended chan struct{}
+
+	mu    sync.Mutex
+	kept  []*sourcePeer
+	retry time.Time
+}
+
+func (d *sourceDials) keep(p *sourcePeer, until time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.kept = append(d.kept, p)
+	if d.retry.IsZero() || until.Before(d.retry) {
+		d.retry = until
+	}
+}
+
+// keptSources waits until every dial ended and returns the sources kept by
+// a dial limit, and when the first may be dialled.
+func (d *sourceDials) keptSources() ([]*sourcePeer, time.Time) {
+	<-d.ended
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.kept, d.retry
+}
+
+// dialGate tells kept sources when to stop waiting: once no source of the
+// download is being dialled, no dial of its own can make room under its
+// limits within the hour (review D1 item 1).
+type dialGate struct {
+	mu       sync.Mutex
+	dialling int
+	idle     chan struct{}
+	isIdle   bool
+}
+
+func newDialGate(n int) *dialGate {
+	g := &dialGate{dialling: n, idle: make(chan struct{})}
+	if n == 0 {
+		g.close()
+	}
+	return g
+}
+
+func (g *dialGate) close() {
+	if !g.isIdle {
+		g.isIdle = true
+		close(g.idle)
+	}
+}
+
+// pause ends one dial; false once no dial runs, so no wait.
+func (g *dialGate) pause() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.dialling--; g.dialling <= 0 {
+		g.close()
+	}
+	return !g.isIdle
+}
+
+// resume starts one dial again; false once no dial ran in between.
+func (g *dialGate) resume() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.isIdle {
+		return false
+	}
+	g.dialling++
+	return true
 }
 
 // dialSources connects to the sources at once, each by the dial race and
@@ -187,19 +311,28 @@ func (n *Node) Resume(ctx context.Context, sources []kad.Contact, root filehash.
 // answered first must not wait for a slow punch (review N30). Dials still
 // running go on: their sessions come on late, which is closed once they all
 // ended or 16 answered in all, and nil when nothing is left to wait for. The
-// dials and late end with ctx.
+// dials and late end with ctx, or stop; no dial goes on once 16 answered or
+// late is no longer read (review D1 item 9).
 //
 // Every address dialled counts under the dial limits of the file
-// (ip-diversity.md §2.5): a source whose addresses are over a limit is
-// kept and dialled again once one of them may be, so false source records
-// cannot aim more than a few attempts an hour at one address (review D1).
-func (n *Node) dialSources(ctx context.Context, scope dialScope, peers []*sourcePeer) ([]*protocol.Session, <-chan *protocol.Session) {
+// (ip-diversity.md §2.5): a source whose addresses are over a limit waits,
+// and is dialled again once the budget changes or its retry time comes,
+// while another source of the download is being dialled. Once none is, the
+// waiting sources are kept for the caller, so false source records cannot
+// aim more than a few attempts an hour at one address, nor hold a download
+// for hours (review D1).
+func (n *Node) dialSources(ctx context.Context, scope dialScope, peers []*sourcePeer) *sourceDials {
+	dctx, stop := context.WithCancel(ctx)
+	out := &sourceDials{stop: stop, ended: make(chan struct{})}
 	results := make(chan *protocol.Session, len(peers))
+	gate := newDialGate(len(peers))
+	var wg sync.WaitGroup
 	for _, p := range peers {
-		go func() {
-			results <- n.reachSource(ctx, scope, p)
-		}()
+		wg.Go(func() {
+			results <- n.reachSource(dctx, scope, p, gate, out)
+		})
 	}
+	go func() { wg.Wait(); close(out.ended) }()
 	var sessions []*protocol.Session
 	var gather <-chan time.Time
 	pending := len(peers)
@@ -220,16 +353,21 @@ collect:
 		case <-gather:
 			break collect
 		case <-ctx.Done():
-			return sessions, nil
+			stop()
+			out.sessions = sessions
+			return out
 		}
 	}
+	out.sessions = sessions
 	if pending == 0 || len(sessions) >= activeSources {
-		return sessions, nil
+		stop()
+		return out
 	}
 	late := make(chan *protocol.Session)
 	seen := slices.Clone(sessions)
 	go func() {
 		defer close(late)
+		defer stop()
 		for pending > 0 && len(seen) < activeSources {
 			select {
 			case s := <-results:
@@ -240,62 +378,112 @@ collect:
 				seen = append(seen, s)
 				select {
 				case late <- s:
-				case <-ctx.Done():
+				case <-dctx.Done():
 					return
 				}
-			case <-ctx.Done():
+			case <-dctx.Done():
 				return
 			}
 		}
 	}()
-	return sessions, late
+	out.late = late
+	return out
 }
 
 const activeSources = 16 // sessions of one Assemble
 
-// reachSource reaches one source, waiting while its addresses are over a
-// dial limit; nil when it cannot be reached or ctx ends.
-func (n *Node) reachSource(ctx context.Context, scope dialScope, p *sourcePeer) *protocol.Session {
+// reachSource reaches one source; nil when it cannot be reached or ctx
+// ends. While its addresses are over a dial limit it waits for a change
+// of the budget or its retry time, as long as gate says another source is
+// being dialled; then, or when ctx ends while it waits, it is kept in out.
+func (n *Node) reachSource(ctx context.Context, scope dialScope, p *sourcePeer, gate *dialGate, out *sourceDials) *protocol.Session {
+	budget := &n.traversal.budget
 	for {
+		changed := budget.changes()
 		s, err := n.reachPeer(ctx, scope, p.id, p.eps, p.relays)
 		if err == nil {
+			gate.pause()
 			return s
 		}
 		until, deferred := deferredUntil(err)
 		if !deferred || ctx.Err() != nil {
+			gate.pause()
 			return nil
 		}
-		wait := until.Sub(n.traversal.budget.clock())
+		if !gate.pause() {
+			out.keep(p, n.retryTime(scope, p, until))
+			return nil
+		}
+		wait := until.Sub(budget.clock())
 		if poll := n.traversal.timing.deferPoll; poll > 0 && poll < wait {
 			wait = poll
 		}
 		timer := time.NewTimer(max(wait, 10*time.Millisecond))
 		select {
 		case <-timer.C:
+		case <-changed:
+		case <-gate.idle:
 		case <-ctx.Done():
-			timer.Stop()
+		}
+		timer.Stop()
+		if ctx.Err() != nil || !gate.resume() {
+			out.keep(p, n.retryTime(scope, p, until))
 			return nil
 		}
 	}
 }
 
-// rememberRoutes keeps the relays of recent sources for redials.
-func (n *Node) rememberRoutes(peers []*sourcePeer) {
+// retryTime returns when the first address of a kept source may be dialled
+// for scope, as the budget stands now: the dials that blocked it may have
+// ended since it was refused at until.
+func (n *Node) retryTime(scope dialScope, p *sourcePeer, until time.Time) time.Time {
+	budget := &n.traversal.budget
+	var first time.Time
+	check := func(ep netip.AddrPort) {
+		t := budget.clock()
+		if at, ok := deferredUntil(budget.check(scope, ep)); ok {
+			t = at
+		}
+		if first.IsZero() || t.Before(first) {
+			first = t
+		}
+	}
+	for _, ep := range p.eps {
+		check(ep)
+	}
+	for _, r := range p.relays {
+		check(r.Endpoint)
+	}
+	if first.IsZero() {
+		return until
+	}
+	return first
+}
+
+// sourceRoute is what a redial of a recent source uses: its relays and
+// the file it was dialled for.
+type sourceRoute struct {
+	relays []kad.Contact
+	scope  dialScope
+}
+
+// rememberRoutes keeps the relays and file of recent sources for redials.
+func (n *Node) rememberRoutes(peers []*sourcePeer, scope dialScope) {
 	n.traversal.mu.Lock()
 	defer n.traversal.mu.Unlock()
 	for _, p := range peers {
-		if len(p.relays) == 0 {
-			continue
-		}
 		if len(n.traversal.routes) >= 4096 {
 			clear(n.traversal.routes)
 		}
-		n.traversal.routes[p.id] = slices.Clone(p.relays)
+		n.traversal.routes[p.id] = sourceRoute{slices.Clone(p.relays), scope}
 	}
 }
 
 // redial brings a queued source back at its recheck time (§12.5): the
-// peer at the address of the old connection and through its relays.
+// peer at the address of the old connection and through its relays, which
+// came from unsigned source records: counted under the file's dial limits
+// (ip-diversity.md §2.5, review D1 item 5). A source not dialled for a
+// file recently is redialled as a node.
 func (n *Node) redial(ctx context.Context, old *protocol.Session) (*protocol.Session, error) {
 	id := kad.ID(old.PeerNodeID())
 	var eps []netip.AddrPort
@@ -303,9 +491,9 @@ func (n *Node) redial(ctx context.Context, old *protocol.Session) (*protocol.Ses
 		eps = append(eps, ep)
 	}
 	n.traversal.mu.Lock()
-	relays := slices.Clone(n.traversal.routes[id])
+	route := n.traversal.routes[id]
 	n.traversal.mu.Unlock()
-	return n.reachPeer(ctx, dialScope{}, id, eps, relays)
+	return n.reachPeer(ctx, route.scope, id, eps, slices.Clone(route.relays))
 }
 
 // keptSession returns the session kept in place of old after old lost to

@@ -56,10 +56,10 @@ type traversal struct {
 
 	mu         sync.Mutex
 	marks      map[kad.ID]punchMark
-	retryAfter map[[2]kad.ID]time.Time  // (R, T)
-	local      [2]uint64                // local address changes by family
-	routes     map[kad.ID][]kad.Contact // relays of recent sources, for redials
-	socket     [2]netip.AddrPort        // socket's address by family (§9.2)
+	retryAfter map[[2]kad.ID]time.Time // (R, T)
+	local      [2]uint64               // local address changes by family
+	routes     map[kad.ID]sourceRoute  // relays and file of recent sources, for redials
+	socket     [2]netip.AddrPort       // socket's address by family (§9.2)
 
 	// budget holds the dial limits of ip-diversity.md §2.5 (review D1).
 	budget dialBudget
@@ -78,7 +78,7 @@ func (t *traversal) init(ctx context.Context, probes <-chan transport.Probe, nam
 	t.timing = defaultTiming
 	t.marks = make(map[kad.ID]punchMark)
 	t.retryAfter = make(map[[2]kad.ID]time.Time)
-	t.routes = make(map[kad.ID][]kad.Contact)
+	t.routes = make(map[kad.ID]sourceRoute)
 	t.budget.exemptPrivate = named
 }
 

@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"mymule/ed3k/filehash"
 	"mymule/ed3k/kad"
 	"mymule/ed3k/link"
 	"mymule/ed3k/node"
@@ -65,6 +66,8 @@ type Bridge struct {
 	client  *http.Client
 	mu      sync.Mutex
 	running map[string]context.CancelFunc
+	// resumeFile is the node's Resume; tests replace it.
+	resumeFile func(context.Context, []kad.Contact, filehash.Digest, uint64, transfer.Storage, io.ReaderAt) error
 }
 
 func New(n *node.Node, c Config) (*Bridge, error) {
@@ -78,7 +81,7 @@ func New(n *node.Node, c Config) (*Bridge, error) {
 		return nil, err
 	}
 	client := &http.Client{Transport: &http.Transport{DisableCompression: true, IdleConnTimeout: time.Minute}, Timeout: 3 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	return &Bridge{cfg: c, node: n, client: client, running: make(map[string]context.CancelFunc)}, nil
+	return &Bridge{cfg: c, node: n, client: client, running: make(map[string]context.CancelFunc), resumeFile: n.Resume}, nil
 }
 
 type Request struct {
@@ -144,7 +147,7 @@ func (b *Bridge) Fetch(ctx context.Context, r Request) (Result, error) {
 	if err = dst.Truncate(int64(f.Size)); err != nil {
 		return Result{}, err
 	}
-	if err = b.node.Resume(ctx, sources, f.Root, f.Size, dst, legacy); err != nil {
+	if err = b.resume(ctx, sources, f, dst, legacy); err != nil {
 		return Result{}, err
 	}
 	if err = dst.Sync(); err != nil {
@@ -169,6 +172,33 @@ func (b *Bridge) Fetch(ctx context.Context, r Request) (Result, error) {
 	alias := checked.ED2K()
 	result := Result{id, hex.EncodeToString(alias[:]), f.ED2K != nil && *f.ED2K != alias}
 	return result, os.Remove(part)
+}
+
+// keptWait and keptRounds bound how long Fetch waits for sources kept by a
+// dial limit (ip-diversity.md §2.5) before it answers: a retry due within
+// keptWait is waited for, at most keptRounds times; a later one is left to
+// the client, which posts the download again from retryAt on. The staging
+// file keeps what was verified (review D1 item 1).
+var (
+	keptWait   = 2 * time.Minute
+	keptRounds = 3
+)
+
+func (b *Bridge) resume(ctx context.Context, sources []kad.Contact, f link.File, dst *os.File, legacy io.ReaderAt) error {
+	for round := 0; ; round++ {
+		err := b.resumeFile(ctx, sources, f.Root, f.Size, dst, legacy)
+		var kept *node.SourcesKeptError
+		if !errors.As(err, &kept) || round+1 >= keptRounds || time.Until(kept.Retry) > keptWait {
+			return err
+		}
+		timer := time.NewTimer(max(time.Until(kept.Retry), 0))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
 }
 
 func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -233,7 +263,11 @@ func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		result, err := b.Fetch(r.Context(), request)
 		if err != nil {
 			w.WriteHeader(422)
-			json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			answer := map[string]string{"error": err.Error()}
+			if kept := (*node.SourcesKeptError)(nil); errors.As(err, &kept) {
+				answer["retryAt"] = kept.Retry.UTC().Format(time.RFC3339)
+			}
+			json.NewEncoder(w).Encode(answer)
 			return
 		}
 		json.NewEncoder(w).Encode(result)

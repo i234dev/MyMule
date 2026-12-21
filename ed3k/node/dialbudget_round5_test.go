@@ -2,16 +2,90 @@ package node
 
 import (
 	"context"
+	"errors"
+	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"testing"
 	"time"
 
 	"mymule/ed3k/filehash"
+	"mymule/ed3k/internal/endpoint"
 	"mymule/ed3k/kad"
 	wire "mymule/ed3k/proto"
 	"mymule/ed3k/protocol"
+	"mymule/ed3k/transfer"
 )
+
+// Review D1 item 1: false source records alone, all at one host, cost the
+// file 2 dials there; Resume then returns at once, handing the kept sources
+// and their retry time back, instead of waiting hour after hour.
+func TestResumeEndsWithKeptSources(t *testing.T) {
+	client, _ := testNode(t, false)
+	client.traversal.budget.exemptPrivate = false
+	client.traversal.timing.direct = 200 * time.Millisecond
+	client.traversal.timing.gather = 100 * time.Millisecond
+	victim, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2)})
+	if err != nil {
+		t.Skip("127.0.0.2 unavailable:", err)
+	}
+	defer victim.Close()
+	vep, err := endpoint.UDP(victim.LocalAddr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sources []kad.Contact
+	for i := range 5 {
+		sources = append(sources, kad.Contact{ID: kad.ID{0xee, byte(i)}, Endpoint: netip.AddrPortFrom(vep.Addr(), vep.Port()+uint16(i))})
+	}
+	dst, err := os.CreateTemp(t.TempDir(), "dl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	start := time.Now()
+	err = client.Resume(ctx, sources, filehash.Digest{1}, 1000, dst, nil)
+	var kept *SourcesKeptError
+	if !errors.As(err, &kept) || !errors.Is(err, transfer.ErrIncomplete) {
+		t.Fatalf("after %v: %v", time.Since(start), err)
+	}
+	if kept.Kept != 3 || len(kept.Sources) != 3 || kept.Retry.Before(start.Add(50*time.Minute)) {
+		t.Fatalf("%d kept (%d endpoints), retry %v", kept.Kept, len(kept.Sources), kept.Retry)
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("Resume took %v", took)
+	}
+}
+
+// Review D1 item 2, §2.5: refused Punches count at a relay's address also
+// on a connection open before, and a relay over its limit by them is not
+// asked: 20 false peers naming one connected relay cost it 2 Punches.
+func TestDialBudgetConnectedRelayOverLimit(t *testing.T) {
+	f := newFakeNet()
+	d := f.dialer()
+	d.timing.tries = 1
+	budget, _ := newTestBudget()
+	d.budget, d.scope = budget, fileA
+	d.connected = func(kad.Contact) bool { return true }
+	f.answer = func(kad.Contact, uint64) ([]netip.AddrPort, error) {
+		return nil, &protocol.RemoteError{Code: wire.Error_NOT_FOUND}
+	}
+	for i := range 20 {
+		d.connect(t.Context(), kad.ID{0x99, byte(i)}, nil, []kad.Contact{relA})
+	}
+	if len(f.punches) != dialFileHost {
+		t.Fatalf("%d Punches to the connected relay, limit %d", len(f.punches), dialFileHost)
+	}
+	// Another file has its own count.
+	d.scope = fileB
+	d.connect(t.Context(), kad.ID{0x98}, nil, []kad.Contact{relA})
+	if len(f.punches) != dialFileHost+1 {
+		t.Fatalf("other file's Punch withheld: %d", len(f.punches))
+	}
+}
 
 // Review D1 item 3, §2.5 "Limit is per file": one file's failed dials fill
 // only that file's share; other files and node dials go on. Past the
@@ -63,33 +137,6 @@ func TestDialBudgetCapPerFile(t *testing.T) {
 	}
 	if b.total > 2*dialBudgetCap || len(b.files[filehash.Digest{heavy, 1}]) != 500 {
 		t.Fatalf("%d attempts; heavy file holds %d", b.total, len(b.files[filehash.Digest{heavy, 1}]))
-	}
-}
-
-// Review D1 item 2, §2.5: refused Punches count at a relay's address also
-// on a connection open before, and a relay over its limit by them is not
-// asked: 20 false peers naming one connected relay cost it 2 Punches.
-func TestDialBudgetConnectedRelayOverLimit(t *testing.T) {
-	f := newFakeNet()
-	d := f.dialer()
-	d.timing.tries = 1
-	budget, _ := newTestBudget()
-	d.budget, d.scope = budget, fileA
-	d.connected = func(kad.Contact) bool { return true }
-	f.answer = func(kad.Contact, uint64) ([]netip.AddrPort, error) {
-		return nil, &protocol.RemoteError{Code: wire.Error_NOT_FOUND}
-	}
-	for i := range 20 {
-		d.connect(t.Context(), kad.ID{0x99, byte(i)}, nil, []kad.Contact{relA})
-	}
-	if len(f.punches) != dialFileHost {
-		t.Fatalf("%d Punches to the connected relay, limit %d", len(f.punches), dialFileHost)
-	}
-	// Another file has its own count.
-	d.scope = fileB
-	d.connect(t.Context(), kad.ID{0x98}, nil, []kad.Contact{relA})
-	if len(f.punches) != dialFileHost+1 {
-		t.Fatalf("other file's Punch withheld: %d", len(f.punches))
 	}
 }
 
@@ -210,5 +257,71 @@ func TestRestartAfterOldAttemptWon(t *testing.T) {
 	}
 	if got := budget.counted(); len(got) != 0 {
 		t.Fatalf("%d attempts counted after a completed one", len(got))
+	}
+}
+
+// Review D1 item 5, §2.5: a redial of a queued source counts under its
+// file's limits, its relays coming from unsigned records; a slot offer's
+// callback is a dial for a node, in the over-all-files row only.
+func TestRedialAndCallbackScope(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	client, _ := testNode(t, false)
+	_, source := testNode(t, false)
+	client.traversal.budget.exemptPrivate = false
+	old, err := client.Connect(ctx, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.rememberRoutes([]*sourcePeer{{id: source.ID, eps: []netip.AddrPort{source.Endpoint}}}, fileA)
+	old.Close()
+	<-old.Context().Done()
+	for client.liveSession(source.ID) != nil {
+		time.Sleep(5 * time.Millisecond)
+	}
+	other := netip.AddrPortFrom(source.Endpoint.Addr(), 1)
+	mustBegin(t, &client.traversal.budget, fileA, other, 1).done(false)
+	mustBegin(t, &client.traversal.budget, fileA, other, 2).done(false)
+	if _, err := client.redial(ctx, old); err == nil {
+		t.Fatal("redial dialled past its file's limit")
+	} else if _, ok := deferredUntil(err); !ok {
+		t.Fatal("redial not kept:", err)
+	}
+	s, err := client.callback(ctx, source.ID, source.Endpoint, nil, nil)
+	if err != nil || s.PeerNodeID() != source.ID {
+		t.Fatal("callback held by a file's limit:", err)
+	}
+}
+
+// Review D1 item 9: once 16 sources answered, the dials still running end
+// rather than dial on for a download that no longer reads them.
+func TestDialSourcesStopsAfterSixteen(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	client, _ := testNode(t, false)
+	client.traversal.timing.direct = time.Minute
+	client.traversal.timing.gather = 5 * time.Second
+	silent, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+	slow, err := endpoint.UDP(silent.LocalAddr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	peers := []*sourcePeer{{id: kad.ID{0x5}, eps: []netip.AddrPort{slow}}}
+	for range activeSources {
+		_, c := testNode(t, false)
+		peers = append(peers, &sourcePeer{id: c.ID, eps: []netip.AddrPort{c.Endpoint}})
+	}
+	dials := client.dialSources(ctx, fileA, peers)
+	if len(dials.sessions) != activeSources || dials.late != nil {
+		t.Fatalf("%d sessions, late %v", len(dials.sessions), dials.late != nil)
+	}
+	select {
+	case <-dials.ended:
+	case <-time.After(3 * time.Second):
+		t.Fatal("silent source still dialled after 16 answered")
 	}
 }

@@ -152,9 +152,14 @@ func searchTerms(text string) (target string, all []string, ok bool) {
 	return words[at], all, true
 }
 
+// kadFallbackHits is how many hits from the index node make a search skip
+// Kad: fewer, and Kad is asked too (§10.5 fallback).
+const kadFallbackHits = 10
+
 // Search returns verified keyword claims. Sizes and aliases still require
 // verification against file contents. Bound paging and deduplicate by root.
-// It asks the index node in use; Kad is the fallback (§10.5).
+// It asks the index node in use; Kad is the fallback (§10.5) when that
+// gives fewer than kadFallbackHits hits.
 func (n *Node) Search(ctx context.Context, text string) ([]*wire.FileInfo, error) {
 	word, others, ok := searchTerms(text)
 	if len(text) > 255 || len(others) > 64 || !ok {
@@ -214,7 +219,12 @@ func (n *Node) Search(ctx context.Context, text string) ([]*wire.FileInfo, error
 			}
 		}
 	}
-	if !answered {
+	// Kad is the fallback (§10.5): asked when no index node answered, and
+	// when the one that did gave few hits. An index node has what was
+	// published there, Kad what was published in Kad (§11 What a searcher
+	// sees), so a file published only in Kad is still found (review router
+	// b).
+	if !answered || len(results) < kadFallbackHits {
 		target := kad.KeywordTarget(word, 0)
 		for _, v6 := range []bool{false, true} {
 			hits, err := n.Lookup(ctx, &wire.KadRequest{Kind: wire.Kind_KEYWORD, Target: target[:], Search: &wire.Query{All: others}}, v6, nil)

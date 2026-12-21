@@ -26,8 +26,12 @@ type Config struct {
 	Index              bool
 	// MaxRecords is how many records the store holds; 0 sizes it from
 	// memory (docs/store-eviction.md §2). Each publisher host address, site
-	// and block may hold 1/16, 1/8 and 1/4 of it.
+	// and block may hold a share of it (see recordStore).
 	MaxRecords int
+	// LevelSize is the files one keyword target holds before FULL (§10.8);
+	// 0 = the default of the role: 100,000 at a Kad router (the spec's
+	// initial value), 1,024 at an index node (operator's choice, §11).
+	LevelSize int
 }
 
 // Node serves core Kad requests and keeps separate verified routing tables.
@@ -64,7 +68,8 @@ func NewNode(config Config) *Node {
 	if !node.v6.SetAddress(config.Address6) {
 		node.config.Address6 = netip.AddrPort{}
 	}
-	node.records.init(storeCapacity(config.MaxRecords))
+	node.records.init(config)
+	node.rate.index = config.Index
 	node.refresh = make(chan struct{}, refreshLookups)
 	if !config.Index {
 		node.records.far = node.farFunc
@@ -202,7 +207,7 @@ func (n *Node) responsible(target ID, ipv6 bool, own ID, adopted bool) bool {
 // target of also (§10.3): records not of the request's kind are REJECTED
 // rather than left out, so later entries do not shift and read as STORED.
 func (n *Node) storeRecords(session *protocol.Session, r *wire.KadRequest, encoded signedEncodings, now time.Time) ([]wire.StoreResult, error) {
-	s, target := r.Store, ID(r.Target)
+	s := r.Store
 	switch {
 	case r.Kind == wire.Kind_SOURCE && s.Source == nil,
 		r.Kind == wire.Kind_KEYWORD && len(s.Files) == 0,
@@ -236,28 +241,8 @@ func (n *Node) storeRecords(session *protocol.Session, r *wire.KadRequest, encod
 	}
 	peer, _ := endpoint.UDP(session.RemoteAddr())
 	forwarded := len(s.Signer) != 0
-	// Cheap checks come before the Ed25519 verification (review K27): the
-	// sender's rate per kind, its store-wide share, the record's encoding
-	// and content, and a copy of the record held.
 	signed := func(record *wire.Signed, original []byte) wire.StoreResult {
-		if original == nil || r.Kind == wire.Kind_KEYWORD && r.Level > 15 || CheckSignedWire(original) != nil {
-			return wire.StoreResult_REJECTED
-		}
-		if !n.rate.allow(peer.Addr(), r.Kind, now) {
-			return wire.StoreResult_BUSY // over its request rate (§10.3)
-		}
-		if !n.records.admits(peer.Addr()) {
-			return wire.StoreResult_REJECTED
-		}
-		if key, ok := heldKey(pub, r.Kind, target, uint8(r.Level), record); ok &&
-			n.records.identical(recordTarget{target, r.Kind}, key, record, forwarded, now) {
-			return wire.StoreResult_OLDER // byte-identical to the one held (§11 Load)
-		}
-		body, clean, err := VerifyRecord(pub, r.Kind, target, uint8(r.Level), record, now, true)
-		if err != nil {
-			return wire.StoreResult_REJECTED
-		}
-		return n.records.putSigned(recordTarget{target, r.Kind}, [32]byte(pub), peer.Addr(), clean, body, uint8(r.Level), forwarded, now)
+		return n.storeSigned(r, pub, peer.Addr(), forwarded, record, original, now)
 	}
 	for i, record := range s.Files {
 		answer(func() wire.StoreResult {
@@ -289,6 +274,35 @@ func (n *Node) storeRecords(session *protocol.Session, r *wire.KadRequest, encod
 		results = append(results, sourceResults[1:]...)
 	}
 	return results, nil
+}
+
+// storeSigned answers one KEYWORD or NOTE record of a Store. Cheap checks
+// come before the Ed25519 verification (review K27): the sender's rate per
+// kind, a copy of the record held, and the store-wide share of the sending
+// address. A valid record not newer than the held one is OLDER before any
+// address limit is consulted (ip-diversity.md §2.4, Protocol.md §10.8): the
+// share is checked here only for a key not held, and putSigned judges a held
+// one, OLDER first, so the Store path and putSigned agree (review K40).
+func (n *Node) storeSigned(r *wire.KadRequest, pub []byte, peer netip.Addr, forwarded bool, record *wire.Signed, original []byte, now time.Time) wire.StoreResult {
+	target := ID(r.Target)
+	if original == nil || r.Kind == wire.Kind_KEYWORD && r.Level > 15 || CheckSignedWire(original) != nil {
+		return wire.StoreResult_REJECTED
+	}
+	if !n.rate.allow(peer, r.Kind, now) {
+		return wire.StoreResult_BUSY // over its request rate (§10.3)
+	}
+	key, keyed := heldKey(pub, r.Kind, target, uint8(r.Level), record)
+	if keyed && n.records.identical(recordTarget{target, r.Kind}, key, record, forwarded, now) {
+		return wire.StoreResult_OLDER // byte-identical to the one held (§11 Load)
+	}
+	if !n.records.admits(recordTarget{target, r.Kind}, key, keyed, peer, now) {
+		return wire.StoreResult_REJECTED
+	}
+	body, clean, err := VerifyRecord(pub, r.Kind, target, uint8(r.Level), record, now, true)
+	if err != nil {
+		return wire.StoreResult_REJECTED
+	}
+	return n.records.putSigned(recordTarget{target, r.Kind}, [32]byte(pub), peer, clean, body, uint8(r.Level), forwarded, now)
 }
 
 func (n *Node) answerContacts(table *Table, target, own ID) []byte {

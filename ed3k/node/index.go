@@ -154,11 +154,14 @@ func (n *Node) Announce(ctx context.Context, root filehash.Digest) error {
 	return err
 }
 
-// Coalesce address and reservation changes without blocking the network loop.
+// Coalesce address and reservation changes without blocking the network
+// loop; the index node and the Kad publisher each get the signal.
 func (n *Node) refreshShares() {
-	select {
-	case n.refresh <- struct{}{}:
-	default:
+	for _, c := range []chan struct{}{n.refresh, n.kadRefresh} {
+		select {
+		case c <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -299,11 +302,26 @@ func (n *Node) advertiseRound(ctx context.Context, roots []filehash.Digest, st *
 	}
 }
 
-// Advertise refreshes shares for the lifetime of the supplied context.
+// Advertise publishes and refreshes shares for the lifetime of the supplied
+// context: in Kad by the store walk of §10.4, with no index node needed,
+// and at the index node in use when index nodes are configured (§11).
 func (n *Node) Advertise(ctx context.Context, roots []filehash.Digest, report func(error)) {
-	if len(n.config.Indexes) == 0 || len(roots) == 0 {
+	if len(roots) == 0 {
 		return
 	}
+	if len(n.config.Indexes) > 0 {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			n.advertiseIndex(ctx, roots, report)
+		}()
+		defer func() { <-done }()
+	}
+	n.advertiseKad(ctx, roots, report)
+}
+
+// advertiseIndex refreshes shares at the index node in use (§11).
+func (n *Node) advertiseIndex(ctx context.Context, roots []filehash.Digest, report func(error)) {
 	st := &advertiseState{names: make(map[filehash.Digest]map[string]nameDue), busy: make(map[filehash.Digest]time.Time)}
 	var restore restoreSchedule
 	ticker := time.NewTicker(advertiseInterval)

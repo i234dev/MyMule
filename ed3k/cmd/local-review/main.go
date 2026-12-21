@@ -28,18 +28,21 @@ import (
 
 type settings struct {
 	PublishNames bool
-	Index        bool
-	Indexes      []string
-	Share        []string
-	Directory    string
-	Network      string
-	Bind         netip.Addr
-	TCPPort      uint16
-	KadPort      uint16
-	WebPort      uint16
-	MyMule       netip.AddrPort
-	Sources      []node.SeedSource
-	MaxBytes     uint64
+	// Index runs an index node (§11), off by default; Leaf opts out of
+	// the ROUTER role a node takes by default while open (§2).
+	Index     bool
+	Leaf      bool
+	Indexes   []string
+	Share     []string
+	Directory string
+	Network   string
+	Bind      netip.Addr
+	TCPPort   uint16
+	KadPort   uint16
+	WebPort   uint16
+	MyMule    netip.AddrPort
+	Sources   []node.SeedSource
+	MaxBytes  uint64
 }
 
 func run(ctx context.Context) error {
@@ -71,7 +74,7 @@ func run(ctx context.Context) error {
 		return err
 	}
 	defer pc.Close()
-	config := node.Config{PolicyPath: filepath.Join(c.Directory, "policy.dat"), NetworkName: c.Network, Agent: "MyMule private review", Index: c.Index, PublishNames: c.PublishNames, UploadSlots: 2}
+	config := node.Config{PolicyPath: filepath.Join(c.Directory, "policy.dat"), NetworkName: c.Network, Agent: "MyMule private review", Index: c.Index, Leaf: c.Leaf, PublishNames: c.PublishNames, PublishPath: filepath.Join(c.Directory, "publish.dat"), UploadSlots: 2}
 	if c.Index {
 		config.IndexPath = filepath.Join(c.Directory, "index.dat")
 		ep := netip.AddrPortFrom(c.Bind, c.TCPPort)

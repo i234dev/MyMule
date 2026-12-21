@@ -26,9 +26,13 @@ import (
 )
 
 type Config struct {
-	LegacyUDP          func(netip.AddrPort, []byte)
-	PolicyPath         string
-	PublishNames       bool
+	LegacyUDP    func(netip.AddrPort, []byte)
+	PolicyPath   string
+	PublishNames bool
+	// PublishPath, when set, keeps the times of the Kad stores over a
+	// restart (§10.4 step 1); without it the first stores after a start
+	// are spread over 4 h.
+	PublishPath        string
 	IndexPath          string
 	Indexes            []kad.Contact
 	NetworkName        string
@@ -57,7 +61,8 @@ type pendingDial struct {
 type Node struct {
 	inbound      map[*protocol.Session]bool
 	requests     sync.RWMutex
-	refresh      chan struct{}
+	refresh      chan struct{} // own Peer changed: the index node publisher
+	kadRefresh   chan struct{} // own Peer changed: the Kad publisher
 	relayWake    chan struct{} // a reservation ended: replace it at once (§9.4)
 	downloads    *transfer.Downloader
 	reservations []heldRelay                // relays holding our reservation by ID, newest first (§9.4)
@@ -97,7 +102,7 @@ func Start(pc net.PacketConn, key *identity.NodeKey, config Config) (*Node, erro
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	n := &Node{inbound: make(map[*protocol.Session]bool), refresh: make(chan struct{}, 1), relayWake: make(chan struct{}, 1), key: key, socket: socket, ctx: ctx, cancel: cancel, tr: tr, config: config,
+	n := &Node{inbound: make(map[*protocol.Session]bool), refresh: make(chan struct{}, 1), kadRefresh: make(chan struct{}, 1), relayWake: make(chan struct{}, 1), key: key, socket: socket, ctx: ctx, cancel: cancel, tr: tr, config: config,
 		id: key.NodeID(),
 		routing: kad.NewNode(kad.Config{ID: key.NodeID(), Named: config.NetworkName != "", Index: config.Index,
 			Address4: config.Address4, Address6: config.Address6}),

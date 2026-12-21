@@ -87,10 +87,12 @@ func TestDialBudgetConnectedRelayOverLimit(t *testing.T) {
 	}
 }
 
-// Review D1 item 3, §2.5 "Limit is per file": one file's failed dials fill
-// only that file's share; other files and node dials go on. Past the
-// memory backstop, a file holding its share is kept for later, others are
-// still dialled, and nothing is evicted.
+// Review D1 item 3, §2.5 "Limit is per file": one file's failed dials
+// count only under that file; other files and node dials go on. There is
+// no cap per file below the memory backstop (review6 dial low): false
+// records over any number of blocks leave a fresh block of the same file
+// dialable. Past the backstop, a file holding its even share is kept for
+// later, others are still dialled, and nothing is evicted.
 func TestDialBudgetCapPerFile(t *testing.T) {
 	b, _ := newTestBudget()
 	// One attempt per /16 and per host: only the caps can refuse.
@@ -102,13 +104,15 @@ func TestDialBudgetCapPerFile(t *testing.T) {
 		c.done(false)
 		return err
 	}
-	for j := range dialFileCap {
+	// The old cap was 512 attempts per file: 1,000 false ones over 1,000
+	// blocks no longer hold up an honest source in another block.
+	for j := range 1000 {
 		if err := begin(0, j); err != nil {
 			t.Fatalf("attempt %d refused: %v", j, err)
 		}
 	}
-	if err := begin(0, dialFileCap); err == nil {
-		t.Fatal("file over its cap dialled")
+	if err := begin(0, 1001); err != nil {
+		t.Fatal("honest source of a flooded file refused:", err)
 	}
 	if err := begin(1, 0); err != nil {
 		t.Fatal("other file refused:", err)
@@ -117,25 +121,39 @@ func TestDialBudgetCapPerFile(t *testing.T) {
 		t.Fatal("node dial refused:", err)
 	}
 
-	// Backstop: fill the budget with full files; a file holding most of
-	// its cap is now over its even share, a new file is not.
-	b, _ = newTestBudget()
+	// Backstop: fill the budget with files; a file holding most of the
+	// budget is now over its even share, a new file is not.
+	b, clock := newTestBudget()
 	const heavy = 250
-	for j := range 500 {
+	for j := range 4000 {
 		begin(heavy, j)
 	}
 	for f := 0; b.total < dialBudgetCap; f++ {
-		for j := range dialFileCap {
+		for j := range 512 {
 			begin(f, j)
 		}
 	}
-	if err := begin(heavy, 600); err == nil {
+	if err := begin(heavy, 4100); err == nil {
 		t.Fatal("file over its share dialled past the backstop")
 	}
 	if err := begin(200, 0); err != nil {
 		t.Fatal("new file refused at the backstop:", err)
 	}
-	if b.total > 2*dialBudgetCap || len(b.files[filehash.Digest{heavy, 1}]) != 500 {
+	if _, err := b.begin(dialScope{node: kad.ID{7}}, ap("12.0.0.3:1"), kad.ID{7}); err != nil {
+		t.Fatal("node dial refused at the backstop:", err)
+	}
+	// An address that answered with its node ID lately is dialled past
+	// the backstop: it is a node, not a victim of false records.
+	known := addr(heavy, 4200)
+	b.mu.Lock()
+	b.reachedLocked(known, kad.ID{heavy, 0x68}, clock.get())
+	b.mu.Unlock()
+	if c, err := b.begin(fileScope(filehash.Digest{heavy, 1}), known, kad.ID{heavy, 0x68}); err != nil {
+		t.Fatal("answering address refused at the backstop:", err)
+	} else {
+		c.done(true)
+	}
+	if b.total > 2*dialBudgetCap || len(b.files[filehash.Digest{heavy, 1}]) != 4000 {
 		t.Fatalf("%d attempts; heavy file holds %d", b.total, len(b.files[filehash.Digest{heavy, 1}]))
 	}
 }

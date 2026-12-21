@@ -26,15 +26,27 @@ const (
 	dialFileSite   = 4
 	dialFileBlock  = 8
 	dialGlobalHost = 8
-	// dialFileCap bounds the attempts remembered for one file, and for the
-	// node dials together: beyond it only that file's (or the node dials')
-	// addresses are kept for later, so one file's false answers cannot use
-	// up the attempts of other downloads (§2.5, review D1 item 3).
-	dialFileCap = 512
-	// dialBudgetCap is a memory backstop over all files: once reached, a
-	// file already holding its even share is kept for later. Nothing is
-	// ever evicted: that would let false answers free a victim's count.
+	// dialNodeCap bounds the attempts remembered for one dialled node
+	// (its endpoints, relays and PROBE sources): node dials have no row of
+	// their own but the over-all-files one (§2.5), so they share no count
+	// either, and one peer's failing addresses cannot hold up the dials of
+	// another (review6 dial MEDIUM). It bounds memory only: an honest peer
+	// has one endpoint per family and at most 2 relays per family.
+	dialNodeCap = 16
+	// dialBudgetCap is a memory backstop over all files and nodes: once
+	// reached, a scope (file or node) already holding its even share is
+	// kept for later, every other scope is still dialled. There is no cap
+	// per file below it: false records can spread over any number of
+	// blocks, so one would only hold up the file's honest sources (review6
+	// dial low). Nothing is ever evicted: that would let false answers
+	// free a victim's count.
 	dialBudgetCap = 16384
+	// dialReachedCap and dialReachedFor: an address that completed its
+	// handshake with its node ID within dialReachedFor is dialled past the
+	// memory caps (not past a limit of §2.5): it is a node that answers,
+	// not a victim of false records. Oldest forgotten first.
+	dialReachedCap = 4096
+	dialReachedFor = 24 * time.Hour
 	// dialPendingWake: a pending attempt's end is unknown; an address it
 	// blocks is looked at again after this long, or when the budget
 	// changes.
@@ -43,9 +55,12 @@ const (
 
 // dialScope says what an attempt is made for: a file's sources, or a node
 // (a slot offer's callback, a Punch asked for one node), which counts in
-// the over-all-files row only (ip-diversity.md §2.5).
+// the over-all-files row only (ip-diversity.md §2.5). A node scope's node
+// is filled in by the dialer with the node dialled: its attempts are
+// remembered per node, under dialNodeCap.
 type dialScope struct {
 	file   filehash.Digest
+	node   kad.ID
 	isFile bool
 }
 
@@ -108,7 +123,8 @@ type dialAttempt struct {
 	id      kad.ID
 	groups  dialGroups
 	files   []filehash.Digest
-	node    bool // made for a node: in the node dials' share of the memory
+	node    bool   // made for a node: remembered under target
+	target  kad.ID // the node it was made for, when node
 	at      time.Time
 	holders int
 	pending bool
@@ -124,8 +140,11 @@ type dialBudget struct {
 	mu    sync.Mutex
 	hosts map[netip.Prefix][]*dialAttempt
 	files map[filehash.Digest][]*dialAttempt
-	node  []*dialAttempt
+	nodes map[kad.ID][]*dialAttempt
 	total int
+	// reached: addresses whose handshake completed with their node ID,
+	// and when; at most dialReachedCap of them.
+	reached map[reachedAddr]time.Time
 	// expiry: the earliest end of a failed attempt's hour; zero: none.
 	expiry time.Time
 	// changed is closed, and replaced, when an attempt stops counting
@@ -181,13 +200,14 @@ func (b *dialBudget) addLocked(a *dialAttempt) {
 	if b.hosts == nil {
 		b.hosts = make(map[netip.Prefix][]*dialAttempt)
 		b.files = make(map[filehash.Digest][]*dialAttempt)
+		b.nodes = make(map[kad.ID][]*dialAttempt)
 	}
 	b.hosts[a.groups.host] = append(b.hosts[a.groups.host], a)
 	for _, f := range a.files {
 		b.files[f] = append(b.files[f], a)
 	}
 	if a.node {
-		b.node = append(b.node, a)
+		b.nodes[a.target] = append(b.nodes[a.target], a)
 	}
 	b.total++
 	if !a.pending {
@@ -227,7 +247,11 @@ func (b *dialBudget) removeLocked(a *dialAttempt) {
 		}
 	}
 	if a.node {
-		b.node = dropAttempt(b.node, a)
+		if l := dropAttempt(b.nodes[a.target], a); len(l) > 0 {
+			b.nodes[a.target] = l
+		} else {
+			delete(b.nodes, a.target)
+		}
 	}
 	b.total--
 	b.notifyLocked()
@@ -284,11 +308,73 @@ func freedAt(list []*dialAttempt, in func(*dialAttempt) bool, limit int, now tim
 	return ends[len(ends)-limit]
 }
 
-// overLocked reports whether one more attempt at g for scope exceeds a
-// limit, and from when every exceeded limit has room again (review D1
-// item 8). global is false when the attempt joins one already counted over
-// all files: only the file's own rows apply then.
-func (b *dialBudget) overLocked(g dialGroups, scope dialScope, global bool, now time.Time) (bool, time.Time) {
+// reachedAddr is an address and the node ID that completed a handshake
+// there.
+type reachedAddr struct {
+	ep netip.AddrPort
+	id kad.ID
+}
+
+// knownLocked reports whether ep completed its handshake with id within
+// dialReachedFor.
+func (b *dialBudget) knownLocked(ep netip.AddrPort, id kad.ID, now time.Time) bool {
+	at, ok := b.reached[reachedAddr{ep, id}]
+	return ok && now.Sub(at) < dialReachedFor
+}
+
+// reachedLocked notes that ep completed its handshake with id: when full,
+// the oldest address is forgotten. It is no count of §2.5, only what lets
+// a node that answers past the memory caps, so forgetting is safe.
+func (b *dialBudget) reachedLocked(ep netip.AddrPort, id kad.ID, now time.Time) {
+	key := reachedAddr{ep, id}
+	if b.reached == nil {
+		b.reached = make(map[reachedAddr]time.Time)
+	}
+	if _, ok := b.reached[key]; !ok && len(b.reached) >= dialReachedCap {
+		var oldest reachedAddr
+		var at time.Time
+		for k, t := range b.reached {
+			if at.IsZero() || t.Before(at) {
+				oldest, at = k, t
+			}
+		}
+		delete(b.reached, oldest)
+	}
+	b.reached[key] = now
+}
+
+// bucketLocked returns the attempts remembered for scope.
+func (b *dialBudget) bucketLocked(scope dialScope) []*dialAttempt {
+	if scope.isFile {
+		return b.files[scope.file]
+	}
+	return b.nodes[scope.node]
+}
+
+// fullLocked reports whether bucket, scope's attempts, is at a memory cap:
+// dialNodeCap for a node, or its even share once the backstop is reached.
+func (b *dialBudget) fullLocked(scope dialScope, bucket []*dialAttempt, now time.Time) time.Time {
+	all := func(*dialAttempt) bool { return true }
+	var wake time.Time
+	if !scope.isFile {
+		wake = freedAt(bucket, all, dialNodeCap, now)
+	}
+	if b.total >= dialBudgetCap {
+		// Memory backstop: refuses only scopes holding their even share
+		// already, so the others go on.
+		share := max(1, dialBudgetCap/(len(b.files)+len(b.nodes)+1))
+		if t := freedAt(bucket, all, share, now); t.After(wake) {
+			wake = t
+		}
+	}
+	return wake
+}
+
+// overLocked reports whether one more attempt at ep expecting id for scope
+// exceeds a limit, and from when every exceeded limit has room again
+// (review D1 item 8). global is false when the attempt joins one already
+// counted over all files: only the file's own rows apply then.
+func (b *dialBudget) overLocked(ep netip.AddrPort, id kad.ID, g dialGroups, scope dialScope, global bool, now time.Time) (bool, time.Time) {
 	var wake time.Time
 	later := func(t time.Time) {
 		if t.After(wake) {
@@ -299,23 +385,14 @@ func (b *dialBudget) overLocked(g dialGroups, scope dialScope, global bool, now 
 	if global {
 		later(freedAt(b.hosts[g.host], all, dialGlobalHost, now))
 	}
-	var bucket []*dialAttempt
-	switch {
-	case scope.isFile:
-		bucket = b.files[scope.file]
+	bucket := b.bucketLocked(scope)
+	if scope.isFile {
 		later(freedAt(bucket, func(a *dialAttempt) bool { return a.groups.host == g.host }, dialFileHost, now))
 		later(freedAt(bucket, func(a *dialAttempt) bool { return a.groups.site == g.site }, dialFileSite, now))
 		later(freedAt(bucket, func(a *dialAttempt) bool { return a.groups.block == g.block }, dialFileBlock, now))
-		later(freedAt(bucket, all, dialFileCap, now))
-	case global:
-		bucket = b.node
-		later(freedAt(bucket, all, dialFileCap, now))
 	}
-	if global && b.total >= dialBudgetCap {
-		// Memory backstop: refuses only files (or node dials) holding
-		// their even share already, so the others go on.
-		share := max(1, dialBudgetCap/(len(b.files)+1))
-		later(freedAt(bucket, all, share, now))
+	if global && !b.knownLocked(ep, id, now) {
+		later(b.fullLocked(scope, bucket, now))
 	}
 	if wake.IsZero() {
 		return false, time.Time{}
@@ -326,10 +403,10 @@ func (b *dialBudget) overLocked(g dialGroups, scope dialScope, global bool, now 
 	return true, wake
 }
 
-// check reports whether one more attempt at ep for scope would exceed a
+// check reports whether one more attempt at ep expecting id for scope would exceed a
 // limit, without counting one: for a relay this node is connected to
 // already, whose refused Punches still count (§2.5, review D1 item 2).
-func (b *dialBudget) check(scope dialScope, ep netip.AddrPort) error {
+func (b *dialBudget) check(scope dialScope, ep netip.AddrPort, id kad.ID) error {
 	if b == nil || b.exempt(ep.Addr()) {
 		return nil
 	}
@@ -337,7 +414,7 @@ func (b *dialBudget) check(scope dialScope, ep netip.AddrPort) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.pruneLocked(now)
-	if over, wake := b.overLocked(dialGroupsOf(ep.Addr()), scope, true, now); over {
+	if over, wake := b.overLocked(ep, id, dialGroupsOf(ep.Addr()), scope, true, now); over {
 		return &dialDeferred{wake}
 	}
 	return nil
@@ -361,7 +438,7 @@ func (b *dialBudget) begin(scope dialScope, ep netip.AddrPort, id kad.ID) (*dial
 		}
 		// The same dial for another caller: counted over all files once.
 		if scope.isFile && !slices.Contains(a.files, scope.file) {
-			if over, wake := b.overLocked(g, scope, false, now); over {
+			if over, wake := b.overLocked(ep, id, g, scope, false, now); over {
 				return nil, &dialDeferred{wake}
 			}
 			a.files = append(a.files, scope.file)
@@ -370,10 +447,10 @@ func (b *dialBudget) begin(scope dialScope, ep netip.AddrPort, id kad.ID) (*dial
 		a.holders++
 		return &dialCharge{b: b, a: a}, nil
 	}
-	if over, wake := b.overLocked(g, scope, true, now); over {
+	if over, wake := b.overLocked(ep, id, g, scope, true, now); over {
 		return nil, &dialDeferred{wake}
 	}
-	a := &dialAttempt{ep: ep, id: id, groups: g, at: now, holders: 1, pending: true, node: !scope.isFile}
+	a := &dialAttempt{ep: ep, id: id, groups: g, at: now, holders: 1, pending: true, node: !scope.isFile, target: scope.node}
 	if scope.isFile {
 		a.files = []filehash.Digest{scope.file}
 	}
@@ -393,14 +470,10 @@ func (b *dialBudget) failed(scope dialScope, ep netip.AddrPort, id kad.ID) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.pruneLocked(now)
-	bucket := b.node
-	if scope.isFile {
-		bucket = b.files[scope.file]
-	}
-	if len(bucket) >= dialFileCap || b.total >= dialBudgetCap && len(bucket) >= max(1, dialBudgetCap/(len(b.files)+1)) {
+	if !b.knownLocked(ep, id, now) && !b.fullLocked(scope, b.bucketLocked(scope), now).IsZero() {
 		return
 	}
-	a := &dialAttempt{ep: ep, id: id, groups: dialGroupsOf(ep.Addr()), at: now, node: !scope.isFile}
+	a := &dialAttempt{ep: ep, id: id, groups: dialGroupsOf(ep.Addr()), at: now, node: !scope.isFile, target: scope.node}
 	if scope.isFile {
 		a.files = []filehash.Digest{scope.file}
 	}
@@ -421,6 +494,7 @@ func (c *dialCharge) done(completed bool) {
 		defer b.mu.Unlock()
 		a := c.a
 		if completed {
+			b.reachedLocked(a.ep, a.id, b.clock())
 			b.removeLocked(a)
 			return
 		}

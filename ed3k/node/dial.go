@@ -327,6 +327,19 @@ func (n *Node) families() (v4, v6 bool) {
 	return ip.IsUnspecified(), true
 }
 
+// forNode returns d dialling node id: a dialer for a node rather than a
+// file remembers its attempts under id, so each dialled node has its own
+// memory cap and no shared count (ip-diversity.md §2.5: node dials count in
+// the over-all-files row only; review6 dial MEDIUM).
+func (d *dialer) forNode(id kad.ID) *dialer {
+	if d.scope.isFile || d.scope.node == id {
+		return d
+	}
+	own := *d
+	own.scope.node = id
+	return &own
+}
+
 // connect makes up to the configured number of tries (§9.5 step 5).
 func (d *dialer) connect(ctx context.Context, id kad.ID, eps []netip.AddrPort, relays []kad.Contact) (*protocol.Session, error) {
 	marked := d.book != nil && len(relays) > 0 && d.book.marked(id, d.own(), time.Now())
@@ -692,6 +705,7 @@ func (r *race) direct(eps []netip.AddrPort) {
 // try is one try of §9.5: direct attempts, then after relayAfter (at once
 // without endpoints) T's relays one by one while direct attempts go on.
 func (d *dialer) try(ctx context.Context, id kad.ID, eps []netip.AddrPort, relays []kad.Contact) (*protocol.Session, tryOutcome) {
+	d = d.forNode(id)
 	r := d.newRace(ctx, id)
 	defer r.cancel()
 	var out tryOutcome
@@ -797,7 +811,7 @@ func (d *dialer) admitRelay(relay kad.Contact) (charge *dialCharge, connected bo
 		return nil, false, nil
 	}
 	if d.connected != nil && d.connected(relay) {
-		return nil, true, d.budget.check(d.scope, relay.Endpoint)
+		return nil, true, d.budget.check(d.scope, relay.Endpoint, relay.ID)
 	}
 	charge, err = d.budget.begin(d.scope, relay.Endpoint, relay.ID)
 	return charge, false, err

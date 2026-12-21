@@ -439,9 +439,9 @@ func (n *Node) reachSource(ctx context.Context, scope dialScope, p *sourcePeer, 
 func (n *Node) retryTime(scope dialScope, p *sourcePeer, until time.Time) time.Time {
 	budget := &n.traversal.budget
 	var first time.Time
-	check := func(ep netip.AddrPort) {
+	check := func(ep netip.AddrPort, id kad.ID) {
 		t := budget.clock()
-		if at, ok := deferredUntil(budget.check(scope, ep)); ok {
+		if at, ok := deferredUntil(budget.check(scope, ep, id)); ok {
 			t = at
 		}
 		if first.IsZero() || t.Before(first) {
@@ -449,10 +449,10 @@ func (n *Node) retryTime(scope dialScope, p *sourcePeer, until time.Time) time.T
 		}
 	}
 	for _, ep := range p.eps {
-		check(ep)
+		check(ep, p.id)
 	}
 	for _, r := range p.relays {
-		check(r.Endpoint)
+		check(r.Endpoint, r.ID)
 	}
 	if first.IsZero() {
 		return until

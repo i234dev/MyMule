@@ -108,7 +108,7 @@
   },
   "ed3k_spec": {
     "repo": "https://github.com/ed3k-protocol/ed3k-spec",
-    "commit": "68fb3331659cdd2fa81367f4736e8a18b6ba02f0",
+    "commit": "8eddfc0bc1f156a8abb8c4f8621dc7c14a045417",
     "version": "draft 0.2, wire version 1",
     "license": "public domain",
     "protobuf": {

@@ -32,12 +32,35 @@ type candidate struct {
 }
 
 // Lookup walks one family using table contacts and supplied bootstrap peers.
+// It returns the family's closest set (§10.4).
 func (n *Node) Lookup(ctx context.Context, request *wire.KadRequest, ipv6 bool, seeds []Contact, connect Connect) ([]Result, error) {
+	set, err := n.LookupSet(ctx, request, ipv6, seeds, connect)
+	return set.Closest, err
+}
+
+// LookupResult is what a lookup in one family ends with (§10.4).
+type LookupResult struct {
+	// Closest is the closest set: up to R verified ROUTERs that answered,
+	// for a kind also responsible, closest first, within the limits of
+	// ip-diversity.md §2.3.
+	Closest []Result
+	// Further are responsible ROUTERs the walk asked past the closest
+	// set's furthest member (α, minimum walk) that answered, closest
+	// first; Unqueried the candidates there it never asked. Both stay
+	// within the diversity limits counted over the set plus them, for the
+	// further nodes of §10.4 Declined stores.
+	Further   []Result
+	Unqueried []Contact
+}
+
+// LookupSet is Lookup returning the further nodes of §10.4 Declined stores
+// beside the closest set.
+func (n *Node) LookupSet(ctx context.Context, request *wire.KadRequest, ipv6 bool, seeds []Contact, connect Connect) (LookupResult, error) {
 	if request == nil || connect == nil {
-		return nil, protocol.ErrMalformed
+		return LookupResult{}, protocol.ErrMalformed
 	}
 	if err := validateRequest(request); err != nil {
-		return nil, err
+		return LookupResult{}, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
@@ -146,12 +169,58 @@ walk:
 		}
 	}
 	selected := closestAnswers(candidates, setSize, setSize/2, table, r.Kind)
-	var results []Result
+	var out LookupResult
+	var limits diversity
+	inSet := make(map[ID]bool)
 	for _, c := range selected {
-		results = append(results, Result{c.contact, c.result})
+		out.Closest = append(out.Closest, Result{c.contact, c.result})
+		inSet[c.contact.ID] = true
+		if !table.exempt(c.contact.Endpoint) {
+			limits.add(groups(c.contact.Endpoint.Addr()), 2, setSize/2)
+		}
 	}
-	return results, ctx.Err()
+	if len(selected) > 0 {
+		furthest := selected[len(selected)-1].position
+		for _, c := range candidates {
+			if inSet[c.contact.ID] || !closer(furthest, c.position, target) {
+				continue
+			}
+			further := c.result != nil && c.router && c.result.Responsible
+			if !further && (c.asked || answered[c.contact.ID]) {
+				continue
+			}
+			if !table.exempt(c.contact.Endpoint) && !limits.add(groups(c.contact.Endpoint.Addr()), 2, setSize/2) {
+				continue
+			}
+			inSet[c.contact.ID] = true
+			if further {
+				out.Further = append(out.Further, Result{c.contact, c.result})
+			} else {
+				out.Unqueried = append(out.Unqueried, c.contact)
+			}
+		}
+	}
+	return out, ctx.Err()
 }
+
+// Ask sends one request to one contact outside a lookup: a batch of §10.4
+// to a closest-set member, or a store to a further node (§10.4 Declined
+// stores). It counts failed attempts as a lookup's query does (§10.2). The
+// answer of a node not responsible carries no records (§10.3); router
+// reports its Hello saying ROUTER and nat = 1. An Error answer comes back
+// as a *protocol.RemoteError.
+func (n *Node) Ask(ctx context.Context, request *wire.KadRequest, c Contact, connect Connect) (answer *wire.KadAnswer, router bool, err error) {
+	if request == nil || connect == nil || validateRequest(request) != nil {
+		return nil, false, protocol.ErrMalformed
+	}
+	answer, router, _, err, _ = n.ask(ctx, request, c, connect, false)
+	if answer == nil && err == nil {
+		err = errNoAnswer
+	}
+	return answer, router, err
+}
+
+var errNoAnswer = errors.New("ed3k kad: no valid answer")
 
 func closestAnswers(candidates []*candidate, n, block int, table *Table, kind wire.Kind) []*candidate {
 	// Candidate order already follows distance. At most one authenticated

@@ -81,11 +81,13 @@ func (n *Node) SaveIndex(file checkpoint.File, now time.Time) error {
 	return file.Save(state)
 }
 
-// LoadIndex runs before Listen. Rebuild through admission, preserving original
-// expiry even when the remaining lifetime is less than a full refresh period.
-// The checkpoint as a whole is authenticated; a single record that no longer
-// passes admission (clock change, rotated keep rank, changed limits) is
-// skipped rather than discarding everything else (review K15).
+// LoadIndex runs before Listen. It puts back the records held before the
+// restart, each until its own end (§10.3 Restart), bounded only by the
+// capacity: they were admitted when stored, so neither the store-wide
+// shares nor the per-target limits are judged again (internal review 5,
+// item 3). The checkpoint as a whole is authenticated; a single record that
+// is no longer valid (clock change, malformed) is skipped rather than
+// discarding everything else (review K15).
 func (n *Node) LoadIndex(file checkpoint.File, now time.Time) error {
 	var state savedIndex
 	if err := file.Load(&state); errors.Is(err, os.ErrNotExist) {
@@ -97,7 +99,7 @@ func (n *Node) LoadIndex(file checkpoint.File, now time.Time) error {
 	// The authenticated snapshot can predate a lower memory limit.
 	// Keep the format bounds independent of the current admission limit.
 	limit := max(capacity, maxStoreRecords)
-	if len(state.Records) > limit || len(state.Spill) > limit || len(state.Quota) > 2*limit {
+	if len(state.Records) > limit || len(state.Spill) > limit || len(state.Quota) > holdsPerRecord*limit {
 		return checkpoint.ErrInvalid
 	}
 	cfg := n.config
@@ -112,19 +114,16 @@ func (n *Node) LoadIndex(file checkpoint.File, now time.Time) error {
 			continue
 		}
 		target := recordTarget{r.Target, r.Kind}
+		origin := tmp.records.origin(r.Host)
+		record := storedRecord{pub: r.Publisher, host: origin.host, site: origin.site, block: origin.block,
+			expires: r.Expires, stored: now, level: r.Level, forwarded: r.Forwarded}
 		if r.Kind == wire.Kind_SOURCE {
 			p := new(wire.Peer)
 			if proto.Unmarshal(r.Data, p) != nil || !n.validSource(p) || r.Expires.After(now.Add(5*time.Hour)) || len(r.Name) > 255 {
 				continue
 			}
-			if tmp.records.putSource(target, p, r.Name, r.Host, now) != wire.StoreResult_STORED {
-				continue
-			}
-			key := recordKey{pub: r.Publisher}
-			if saved, ok := tmp.records.sets[target][key]; ok {
-				saved.expires = r.Expires
-				tmp.records.sets[target][key] = saved
-			}
+			record.source, record.name, record.pub = p, r.Name, [32]byte{}
+			copy(record.pub[:], p.Id) // keyed by node ID, as putSource
 		} else {
 			envelope := new(wire.Signed)
 			if proto.Unmarshal(r.Data, envelope) != nil {
@@ -134,8 +133,12 @@ func (n *Node) LoadIndex(file checkpoint.File, now time.Time) error {
 			if err != nil || !r.Expires.Equal(time.Unix(int64(body.Expires), 0)) {
 				continue
 			}
-			tmp.records.putSigned(target, r.Publisher, r.Host, clean, body, r.Level, r.Forwarded, now)
+			record.signed, record.file = clean, body.File
+			if body.File != nil {
+				record.root = [32]byte(body.File.Root)
+			}
 		}
+		tmp.records.restore(target, recordKey{pub: record.pub, root: record.root}, record)
 	}
 	// The holds keep the ends they had, not one charged anew from now; a
 	// hold whose record is gone lapses as it would have.
@@ -148,7 +151,7 @@ func (n *Node) LoadIndex(file checkpoint.File, now time.Time) error {
 		target, k := recordTarget{q.Target, q.Kind}, quotaKey{q.Pub, q.Site, q.Root}
 		if _, found := t.ledgers[target][k]; found {
 			t.setUntil(target, k, later(q.Until, t.heldUntil(target, k, now)))
-		} else if t.ledgerCount < 2*capacity {
+		} else if t.ledgerCount < holdsPerRecord*capacity {
 			var g addressGroups
 			if q.Host.IsValid() {
 				g = t.origin(q.Host)
@@ -168,4 +171,31 @@ func (n *Node) LoadIndex(file checkpoint.File, now time.Time) error {
 	n.records.sets, n.records.count, n.records.usage, n.records.roots = t.sets, t.count, t.usage, t.roots
 	n.records.ledgers, n.records.files, n.records.lapse, n.records.ledgerCount = t.ledgers, t.files, t.lapse, t.ledgerCount
 	return nil
+}
+
+// restore puts back a record admitted before a restart (§10.3 Restart),
+// bounded by capacity alone: the shares, the per-target limits and the keep
+// places of §10.8 were met when it was stored, and judging them again in
+// whatever order the checkpoint lists the records would drop some (internal
+// review 5, item 3). A KEYWORD record gets its quota holds back, each lasting
+// at least as long as the record.
+func (s *recordStore) restore(target recordTarget, key recordKey, r storedRecord) bool {
+	if s.count >= s.capacity {
+		return false
+	}
+	if _, held := s.sets[target][key]; held {
+		return false
+	}
+	s.add(target, key, r)
+	if target.kind != wire.Kind_KEYWORD {
+		return true
+	}
+	for _, k := range []quotaKey{{pub: key.pub, root: key.root}, {site: r.site, root: key.root}} {
+		if h, found := s.ledgers[target][k]; !found {
+			s.charge(target, k, r.expires, r.groups())
+		} else if r.expires.After(h.until) {
+			s.setUntil(target, k, r.expires)
+		}
+	}
+	return true
 }

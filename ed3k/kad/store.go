@@ -24,16 +24,24 @@ import (
 // keyword volume never refuses its SOURCE records (review K41).
 //
 // A Kad router sees a fraction of all targets: 1/16, 1/8 and 1/4 of its
-// store per host, site and block, enforced only once the store is half full
+// store per host, site and block once the store is half full
 // (docs/store-eviction.md §5), so in a small network a large honest
-// publisher is not refused while the node has room. An index node holds
-// every target, so it MUST bound them always (§11): up to indexHostRecords
-// per host, as the reference index, and is sized larger from memory (1/8
-// of it, or 524,288 records where memory is not read).
+// publisher is not refused while the node has room. Below half full a looser
+// bound still holds, 1/4, 1/4 and 1/2 of the store, so one host never takes
+// a router's store or its quota ledger at any fill level. Half full counts
+// the records held and the quota holds (at most 2 per record), whichever is
+// fuller: holds outlive the records that charged them, so a host replacing
+// its own record under fresh publisher keys fills the ledger, not the store
+// (internal review 5, item 1). An index node holds every target, so it MUST
+// bound them always (§11): up to indexHostRecords per host, as the
+// reference index, and is sized larger from memory (1/8 of it, or 524,288
+// records where memory is not read).
 const (
 	minStoreRecords  = 32768
 	maxStoreRecords  = 1 << 22
 	recordMemory     = 2048    // bytes one held record may take, maps included
+	holdMemory       = 512     // bytes one quota hold may take, ledger, files and heap
+	holdsPerRecord   = 2       // the ledger holds at most 2 quota holds per record of capacity
 	storeMemory      = 32      // a router's store takes at most 1/32 of the memory
 	indexMemory      = 8       // an index node's at most 1/8
 	minIndexRecords  = 1 << 19 // an index node's store where memory is not read
@@ -95,8 +103,10 @@ type recordStore struct {
 	// named: private addresses are exempt from every address limit
 	// (ip-diversity.md §1), as Table.exempt (review K42).
 	named bool
-	// host, site and block are the store-wide shares, in records.
+	// host, site and block are the store-wide shares, in records; the
+	// loose ones bound a router below half full.
 	hostLimit, siteLimit, blockLimit int
+	looseHost, looseSite, looseBlock int
 	// levelSize is the level size of §10.8.
 	levelSize int
 	spill     map[recordTarget]time.Time
@@ -141,7 +151,8 @@ func storeCapacity(configured int, index bool) int {
 	if memory == 0 {
 		return unknown
 	}
-	return int(min(max(memory/share/recordMemory, minStoreRecords), maxStoreRecords))
+	// Each record of capacity comes with up to two quota holds (§10.8).
+	return int(min(max(memory/share/(recordMemory+holdsPerRecord*holdMemory), minStoreRecords), maxStoreRecords))
 }
 
 // Level sizes of §10.8: the initial 100,000 at a Kad router; at an index
@@ -163,6 +174,7 @@ func (s *recordStore) init(config Config) {
 		s.levelSize = indexLevelSize
 	}
 	s.hostLimit, s.siteLimit, s.blockLimit = max(s.hostLimit, 1), max(s.siteLimit, 1), max(s.blockLimit, 1)
+	s.looseHost, s.looseSite, s.looseBlock = max(capacity/4, s.hostLimit), max(capacity/4, s.siteLimit), max(capacity/2, s.blockLimit)
 	if config.LevelSize > 0 {
 		s.levelSize = config.LevelSize
 	}
@@ -231,22 +243,44 @@ func (s *recordStore) origin(ip netip.Addr) addressGroups {
 
 // overShare reports a host, site or block at its share of a pool. A level
 // where except holds the same prefix is not checked: the record or hold
-// moves within it. A router enforces the shares only once its store is half
-// full (docs/store-eviction.md §5).
+// moves within it.
 func (s *recordStore) overShare(pl pool, g addressGroups, except addressGroups) bool {
-	if s.exempt(g.host) || !s.index && s.count < s.capacity/2 {
+	if s.exempt(g.host) {
 		return false
 	}
+	host, site, block := s.shares()
 	limits := []struct {
 		p, except netip.Prefix
 		limit     int
-	}{{g.host, except.host, s.hostLimit}, {g.site, except.site, s.siteLimit}, {g.block, except.block, s.blockLimit}}
+	}{{g.host, except.host, host}, {g.site, except.site, site}, {g.block, except.block, block}}
 	for _, l := range limits {
 		if l.p.IsValid() && l.p != l.except && s.usage[usageKey{pl, l.p}] >= l.limit {
 			return true
 		}
 	}
 	return false
+}
+
+// shares returns the store-wide shares in force: at an index node always the
+// index ones; at a router 1/16, 1/8 and 1/4 once the store is half full
+// (docs/store-eviction.md §5) by records or by quota holds, and the loose
+// ones below that.
+func (s *recordStore) shares() (host, site, block int) {
+	if s.index || 2*s.count >= s.capacity || s.ledgerCount >= holdsPerRecord*s.capacity/2 {
+		return s.hostLimit, s.siteLimit, s.blockLimit
+	}
+	return s.looseHost, s.looseSite, s.looseBlock
+}
+
+// overShareNow is overShare after dropping what has expired, so a sender
+// is not refused for records that already lapsed (sweep at most once per
+// sweepPause).
+func (s *recordStore) overShareNow(pl pool, g, except addressGroups, now time.Time) bool {
+	if !s.overShare(pl, g, except) {
+		return false
+	}
+	s.sweep(now)
+	return s.overShare(pl, g, except)
 }
 
 // add stores a record under a key not held.
@@ -351,7 +385,11 @@ func (s *recordStore) putSource(target recordTarget, source *wire.Peer, name str
 	if hostCount >= 8 || siteCount >= 32 {
 		return wire.StoreResult_REJECTED
 	}
-	if _, held := set[key]; !held && len(set) >= 10000 {
+	old, held := set[key]
+	if s.overShareNow(poolSource, origin, old.groups(), now) {
+		return wire.StoreResult_REJECTED // the store-wide share before the target's room (ip-diversity.md §2.4)
+	}
+	if !held && len(set) >= 10000 {
 		return s.full(target, now)
 	}
 	return s.insert(target, key, storedRecord{pub: key.pub, host: origin.host, site: origin.site, block: origin.block,
@@ -428,6 +466,13 @@ func (s *recordStore) putSigned(target recordTarget, pub [32]byte, ip netip.Addr
 		}
 		if hosts >= 4 || sites >= 8 {
 			return wire.StoreResult_REJECTED
+		}
+		var except addressGroups
+		if held {
+			except = old.groups()
+		}
+		if s.overShareNow(poolSigned, origin, except, now) {
+			return wire.StoreResult_REJECTED // before the target's room (ip-diversity.md §2.4)
 		}
 		if !held && len(set) >= 64 {
 			return s.full(target, now)
@@ -515,8 +560,10 @@ func (s *recordStore) placeKeyword(target recordTarget, key recordKey, record st
 		}
 		victim = worst
 	}
-	if s.ledgerCount+charges > 2*s.capacity {
-		// Only many sites together get here: each is bounded by its share.
+	if s.ledgerCount+charges > holdsPerRecord*s.capacity {
+		// Only many hosts together get here: each host's per-key holds count
+		// in its share at every fill level, and the strict shares apply
+		// once the ledger is half full (shares).
 		return wire.StoreResult_BUSY
 	}
 	var displaced storedRecord

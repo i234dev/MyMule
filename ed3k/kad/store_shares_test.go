@@ -116,28 +116,47 @@ func TestSourceSharesApartFromKeywords(t *testing.T) {
 	}
 }
 
-// docs/store-eviction.md §5: a Kad router enforces the shares only once its
-// store is half full, so in a small network a large honest publisher is not
-// refused while the node has room.
+// docs/store-eviction.md §5: a Kad router enforces the shares of 1/16, 1/8
+// and 1/4 once its store is half full, so in a small network a large honest
+// publisher is not refused while the node has room; below half full a looser
+// bound of 1/4 per host still holds, so one host never takes half of every
+// router's store (internal review 5, item 2).
 func TestRouterSharesAboveHalfFull(t *testing.T) {
 	n := NewNode(Config{MaxRecords: 1600})
 	now := time.Now()
-	put := func(ip netip.Addr, i int) wire.StoreResult {
+	next := 0
+	put := func(ip netip.Addr) wire.StoreResult {
+		i := next
+		next++
 		p := &wire.Peer{Id: make([]byte, 16), Ep4: []byte{8, 8, 8, 8, 1, 1}}
 		binary.BigEndian.PutUint32(p.Id, uint32(i))
 		return n.records.putSource(recordTarget{ID{byte(i), byte(i >> 8)}, wire.Kind_SOURCE}, p, "", ip, now)
 	}
-	host := netip.MustParseAddr("8.1.1.1")
-	for i := range 800 {
-		if r := put(host, i); r != wire.StoreResult_STORED {
+	a, b, c := netip.MustParseAddr("8.1.1.1"), netip.MustParseAddr("9.1.1.1"), netip.MustParseAddr("12.1.1.1")
+	for i := range 400 {
+		if r := put(a); r != wire.StoreResult_STORED {
 			t.Fatal(i, r)
 		}
 	}
-	if r := put(host, 800); r != wire.StoreResult_REJECTED {
+	if r := put(a); r != wire.StoreResult_REJECTED || n.records.count != 400 {
+		t.Fatal("over 1/4 of a store below half full:", r, n.records.count)
+	}
+	for i := range 400 {
+		if r := put(b); r != wire.StoreResult_STORED {
+			t.Fatal("another host below half full:", i, r)
+		}
+	}
+	// Half full: a host holds at most 1/16.
+	for i := range 100 {
+		if r := put(c); r != wire.StoreResult_STORED {
+			t.Fatal("third host within 1/16:", i, r)
+		}
+	}
+	if r := put(c); r != wire.StoreResult_REJECTED {
 		t.Fatal("over its share in a half-full store:", r)
 	}
-	if r := put(netip.MustParseAddr("9.1.1.1"), 801); r != wire.StoreResult_STORED {
-		t.Fatal("another host:", r)
+	if r := put(netip.MustParseAddr("11.1.1.1")); r != wire.StoreResult_STORED {
+		t.Fatal("a fourth host:", r)
 	}
 }
 

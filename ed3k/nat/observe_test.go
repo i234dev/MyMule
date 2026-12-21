@@ -247,3 +247,38 @@ func TestSocketAddressAdopted(t *testing.T) {
 		t.Fatalf("lead did not replace the socket address: %+v", s)
 	}
 }
+
+// Review router 1: an observation reports an own address change only when
+// it changed the adopted endpoint, not for every report counted, so that
+// each outbound connection does not re-store every SOURCE record.
+func TestObserveReportsOnlyRealChanges(t *testing.T) {
+	var o Observer
+	own := netip.MustParseAddrPort("81.40.12.7:4662")
+	now := time.Now()
+	changes := 0
+	report := func(peer netip.AddrPort, ep netip.AddrPort, at time.Time) {
+		recorded, changed := o.observe(peer, ep, at)
+		if !recorded {
+			t.Fatalf("report from %v not counted", peer)
+		}
+		if changed {
+			changes++
+		}
+	}
+	for i := range 6 {
+		report(netip.AddrPortFrom(netip.AddrFrom4([4]byte{62, byte(10 + i), 3, 1}), 4662), own, now.Add(time.Duration(i)*time.Second))
+	}
+	for i := range 4 {
+		report(netip.MustParseAddrPort("62.10.3.1:4662"), own, now.Add(time.Minute+time.Duration(i)*time.Second))
+	}
+	if changes != 1 || o.Changes(false) != 1 {
+		t.Fatalf("10 reports of one endpoint: %d changes reported, %d adopted; want 1 and 1", changes, o.Changes(false))
+	}
+	moved := netip.MustParseAddrPort("81.40.99.7:4662")
+	for i := range 6 {
+		report(netip.AddrPortFrom(netip.AddrFrom4([4]byte{62, byte(10 + i), 3, 1}), 4662), moved, now.Add(2*time.Minute+time.Duration(i)*time.Second))
+	}
+	if changes != 2 || o.Changes(false) != 2 || o.State(false, now.Add(3*time.Minute)).Endpoint != moved {
+		t.Fatalf("moved endpoint: %d changes reported, %d adopted, own %v", changes, o.Changes(false), o.State(false, now.Add(3*time.Minute)).Endpoint)
+	}
+}

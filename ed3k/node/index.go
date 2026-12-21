@@ -338,6 +338,10 @@ func (n *Node) Advertise(ctx context.Context, roots []filehash.Digest, report fu
 func (n *Node) advertiseIndex(ctx context.Context, roots []filehash.Digest, shares *shareQueue, report func(error)) {
 	st := &advertiseState{names: make(map[filehash.Digest]map[string]nameDue), busy: make(map[filehash.Digest]time.Time)}
 	var restore restoreSchedule
+	// last is the own Peer of the last full round, or the last change: a
+	// signal re-stores only when the Peer really differs from it (§10.4
+	// Own address changed, review router 1).
+	var last *wire.Peer
 	ticker := time.NewTicker(advertiseInterval)
 	defer ticker.Stop()
 	nextRound := time.Now().Add(advertiseInterval)
@@ -353,6 +357,7 @@ func (n *Node) advertiseIndex(ctx context.Context, roots []filehash.Digest, shar
 			} else {
 				restore.pending = false
 			}
+			last = n.sourcePeer()
 			n.advertiseRound(ctx, roots, st, report, nextRound, false)
 			if restoring {
 				restore.done(time.Now())
@@ -370,7 +375,10 @@ func (n *Node) advertiseIndex(ctx context.Context, roots []filehash.Digest, shar
 			due = true
 			nextRound = now.Add(advertiseInterval)
 		case <-n.refresh:
-			restore.change(time.Now())
+			if current := n.sourcePeer(); peerChanged(last, current) {
+				last = current
+				restore.change(time.Now())
+			}
 		case <-shares.wake:
 			// A new file goes out at once, out of turn (§10.4); a removed
 			// one is no longer renewed.

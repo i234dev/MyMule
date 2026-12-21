@@ -91,7 +91,10 @@ func (o *Observer) DeclareOpen(ep netip.AddrPort, named bool) bool {
 	return true
 }
 
-// Observe counts an observation received on a direct session the node opened.
+// Observe counts an observation received on a direct session the node
+// opened. It reports an own address change: true only when the report
+// changed the adopted endpoint or address of its family (§9.2), not for
+// every report it counted (review router 1).
 func (o *Observer) Observe(session *protocol.Session, now time.Time) bool {
 	if !session.Initiated() {
 		return false
@@ -101,7 +104,11 @@ func (o *Observer) Observe(session *protocol.Session, now time.Time) bool {
 		return false
 	}
 	observed, err := endpoint.Parse(session.PeerHello().Observed)
-	return err == nil && o.record(peer, observed, now)
+	if err != nil {
+		return false
+	}
+	_, changed := o.observe(peer, observed, now)
+	return changed
 }
 
 func reportSite(ip netip.Addr) netip.Prefix {
@@ -120,9 +127,17 @@ func (o *Observer) site(ip netip.Addr) netip.Prefix {
 	return reportSite(ip)
 }
 
+// record counts a report and reports whether it was counted.
 func (o *Observer) record(peer, observed netip.AddrPort, now time.Time) bool {
+	recorded, _ := o.observe(peer, observed, now)
+	return recorded
+}
+
+// observe counts a report; changed reports that it changed the adopted
+// endpoint or address of its family (Changes rose).
+func (o *Observer) observe(peer, observed netip.AddrPort, now time.Time) (recorded, changed bool) {
 	if !endpoint.Allowed(peer, false) || !endpoint.Allowed(observed, false) || peer.Addr().Is6() != observed.Addr().Is6() {
-		return false
+		return false, false
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -134,11 +149,12 @@ func (o *Observer) record(peer, observed netip.AddrPort, now time.Time) bool {
 	site := reportSite(peer.Addr())
 	previous, exists := f.reports[site]
 	if exists && previous.at.After(now) || !exists && len(f.reports) >= 4096 {
-		return false
+		return false, false
 	}
+	before := f.changes
 	f.reports[site] = observation{observed, now}
 	f.update(now)
-	return true
+	return true, f.changes != before
 }
 
 func (f *family) prune(now time.Time) {

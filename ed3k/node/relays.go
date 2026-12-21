@@ -360,7 +360,7 @@ func (n *Node) callback(ctx context.Context, id kad.ID, ep netip.AddrPort, r4, r
 	for _, route := range n.routes(&wire.Peer{Id: id[:], Relays4: r4, Relays6: r6}) {
 		relays = append(relays, route.via)
 	}
-	return n.reachPeer(ctx, id, eps, relays)
+	return n.reachPeer(ctx, dialScope{}, id, eps, relays)
 }
 
 // wakeRelays asks Maintain to replace a lost reservation at once (§9.4).

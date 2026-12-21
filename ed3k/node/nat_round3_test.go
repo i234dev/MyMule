@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"mymule/ed3k/filehash"
 	"mymule/ed3k/identity"
 	"mymule/ed3k/internal/endpoint"
 	"mymule/ed3k/kad"
@@ -173,7 +174,7 @@ func TestDialRaceSharesInbound(t *testing.T) {
 	if got := a.liveSession(bAddr.ID); got != in {
 		t.Fatalf("liveSession missed the peer's connection: %p, want %p", got, in)
 	}
-	got, err := a.reachPeer(ctx, bAddr.ID, nil, nil)
+	got, err := a.reachPeer(ctx, dialScope{}, bAddr.ID, nil, nil)
 	if err != nil || got != in {
 		t.Fatalf("reachPeer dialled anew: %v", err)
 	}
@@ -429,7 +430,7 @@ func TestDialSourcesDoesNotWaitForSlowSource(t *testing.T) {
 	client.traversal.timing.direct = time.Minute
 	start := time.Now()
 	dialCtx, stopDials := context.WithCancel(ctx)
-	sessions, late := client.dialSources(dialCtx, []*sourcePeer{
+	sessions, late := client.dialSources(dialCtx, fileScope(filehash.Digest{1}), []*sourcePeer{
 		{id: fast.ID, eps: []netip.AddrPort{fast.Endpoint}},
 		{id: kad.ID{0x5}, eps: []netip.AddrPort{slowEp}},
 	})

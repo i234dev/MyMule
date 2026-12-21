@@ -169,7 +169,7 @@ func (n *Node) Resume(ctx context.Context, sources []kad.Contact, root filehash.
 	}
 	peers := sourcePeers(n.id, sources, routes)
 	n.rememberRoutes(peers)
-	sessions, late := n.dialSources(ctx, peers)
+	sessions, late := n.dialSources(ctx, fileScope(root), peers)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -188,15 +188,16 @@ func (n *Node) Resume(ctx context.Context, sources []kad.Contact, root filehash.
 // running go on: their sessions come on late, which is closed once they all
 // ended or 16 answered in all, and nil when nothing is left to wait for. The
 // dials and late end with ctx.
-func (n *Node) dialSources(ctx context.Context, peers []*sourcePeer) ([]*protocol.Session, <-chan *protocol.Session) {
+//
+// Every address dialled counts under the dial limits of the file
+// (ip-diversity.md §2.5): a source whose addresses are over a limit is
+// kept and dialled again once one of them may be, so false source records
+// cannot aim more than a few attempts an hour at one address (review D1).
+func (n *Node) dialSources(ctx context.Context, scope dialScope, peers []*sourcePeer) ([]*protocol.Session, <-chan *protocol.Session) {
 	results := make(chan *protocol.Session, len(peers))
 	for _, p := range peers {
 		go func() {
-			s, err := n.reachPeer(ctx, p.id, p.eps, p.relays)
-			if err != nil {
-				s = nil
-			}
-			results <- s
+			results <- n.reachSource(ctx, scope, p)
 		}()
 	}
 	var sessions []*protocol.Session
@@ -252,6 +253,32 @@ collect:
 
 const activeSources = 16 // sessions of one Assemble
 
+// reachSource reaches one source, waiting while its addresses are over a
+// dial limit; nil when it cannot be reached or ctx ends.
+func (n *Node) reachSource(ctx context.Context, scope dialScope, p *sourcePeer) *protocol.Session {
+	for {
+		s, err := n.reachPeer(ctx, scope, p.id, p.eps, p.relays)
+		if err == nil {
+			return s
+		}
+		until, deferred := deferredUntil(err)
+		if !deferred || ctx.Err() != nil {
+			return nil
+		}
+		wait := until.Sub(n.traversal.budget.clock())
+		if poll := n.traversal.timing.deferPoll; poll > 0 && poll < wait {
+			wait = poll
+		}
+		timer := time.NewTimer(max(wait, 10*time.Millisecond))
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return nil
+		}
+	}
+}
+
 // rememberRoutes keeps the relays of recent sources for redials.
 func (n *Node) rememberRoutes(peers []*sourcePeer) {
 	n.traversal.mu.Lock()
@@ -278,7 +305,7 @@ func (n *Node) redial(ctx context.Context, old *protocol.Session) (*protocol.Ses
 	n.traversal.mu.Lock()
 	relays := slices.Clone(n.traversal.routes[id])
 	n.traversal.mu.Unlock()
-	return n.reachPeer(ctx, id, eps, relays)
+	return n.reachPeer(ctx, dialScope{}, id, eps, relays)
 }
 
 // keptSession returns the session kept in place of old after old lost to

@@ -1,6 +1,7 @@
 package kad
 
 import (
+	"encoding/binary"
 	"mymule/ed3k/identity"
 	"mymule/ed3k/internal/checkpoint"
 	wire "mymule/ed3k/proto"
@@ -215,5 +216,59 @@ func TestIndexRestartWithSmallerCapacity(t *testing.T) {
 		if got := smaller.records.ledgerCount; got != 2*test.want {
 			t.Errorf("restored %d holds, want %d", got, 2*test.want)
 		}
+	}
+}
+
+// Internal review 5, item 3: a restart keeps every record held, also those
+// of a host over the share that applies once the store is half full
+// (§10.3 Restart); only the capacity bounds it.
+func TestRestartKeepsRecordsOverShare(t *testing.T) {
+	key, err := identity.GenerateNodeKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := checkpoint.File{Key: key, Network: "test", Purpose: "index", Path: filepath.Join(t.TempDir(), "index")}
+	now := time.Now().Truncate(time.Second)
+	n := NewNode(Config{MaxRecords: 1600})
+	put := func(ip netip.Addr, count int) {
+		for range count {
+			i := n.records.count
+			p := &wire.Peer{Id: make([]byte, 16), Ep4: []byte{8, 8, 8, 8, 1, 1}}
+			binary.BigEndian.PutUint32(p.Id, uint32(i))
+			if r := n.records.putSource(recordTarget{ID{byte(i), byte(i >> 8)}, wire.Kind_SOURCE}, p, "", ip, now); r != wire.StoreResult_STORED {
+				t.Fatal(i, r)
+			}
+		}
+	}
+	put(netip.MustParseAddr("8.1.1.1"), 400)
+	put(netip.MustParseAddr("9.1.1.1"), 400)
+	put(netip.MustParseAddr("12.1.1.1"), 100)
+	// A keyword record and its holds come back too.
+	target := KeywordTarget("example", 0)
+	body := &wire.Record{Expires: uint64(now.Add(24 * time.Hour).Unix()), File: &wire.FileInfo{Name: "example.txt", Root: make([]byte, 32), Size: 10}}
+	msg, err := SignRecord(key, wire.Kind_KEYWORD, target, 0, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := n.records.putSigned(recordTarget{target, wire.Kind_KEYWORD}, [32]byte(key.Public()), netip.MustParseAddr("13.1.1.1"), msg, body, 0, false, now); r != wire.StoreResult_STORED {
+		t.Fatal(r)
+	}
+	if err := n.SaveIndex(file, now); err != nil {
+		t.Fatal(err)
+	}
+	for range 5 { // map order differs between runs
+		restarted := NewNode(Config{MaxRecords: 1600})
+		if err := restarted.LoadIndex(file, now.Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		if restarted.records.count != 901 || restarted.records.ledgerCount != 2 ||
+			restarted.records.usage[usageKey{poolSource, groups(netip.MustParseAddr("8.1.1.1")).host}] != 400 {
+			t.Fatalf("restored %d of 901 records, %d holds", restarted.records.count, restarted.records.ledgerCount)
+		}
+	}
+	// Capacity still bounds it.
+	smaller := NewNode(Config{MaxRecords: 500})
+	if err := smaller.LoadIndex(file, now.Add(time.Minute)); err != nil || smaller.records.count != 500 {
+		t.Fatal(err, smaller.records.count)
 	}
 }

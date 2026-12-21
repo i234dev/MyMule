@@ -179,7 +179,7 @@ func (n *Node) answer(session *protocol.Session, r *wire.KadRequest, encoded sig
 	}
 	if declined {
 		if r.Store != nil {
-			results, err := declineStore(r.Store)
+			results, err := declineStore(r.Kind, r.Store)
 			if err != nil {
 				return nil, err
 			}
@@ -250,9 +250,16 @@ func (n *Node) storeRecords(session *protocol.Session, r *wire.KadRequest, encod
 	if len(s.Signer) != 0 {
 		pub = s.Signer
 	}
-	peer, _ := endpoint.UDP(session.RemoteAddr())
+	peer, err := endpoint.UDP(session.RemoteAddr())
+	// A peer reached over an address not acceptable in this network (a LAN
+	// peer over a private address on the public network) stores no record
+	// (ip-diversity.md §1, Protocol.md §8.2 (8)); SOURCE checks it in source.
+	acceptable := err == nil && endpoint.Allowed(peer, n.config.Named)
 	forwarded := len(s.Signer) != 0
 	signed := func(record *wire.Signed, original []byte) wire.StoreResult {
+		if !acceptable {
+			return wire.StoreResult_REJECTED
+		}
 		return n.storeSigned(r, pub, peer.Addr(), forwarded, record, original, now)
 	}
 	for i, record := range s.Files {
@@ -408,6 +415,13 @@ func (n *Node) storeSource(session *protocol.Session, r *wire.KadRequest, now ti
 				results[i] = wire.StoreResult_FAR
 				continue
 			}
+		}
+		// Each target is a record stored: one sender's SOURCE records are
+		// bounded per second like its signed ones (§10.3; internal review 5,
+		// item 2).
+		if !n.rate.allow(observed.Addr(), wire.Kind_SOURCE, now) {
+			results[i] = wire.StoreResult_BUSY
+			continue
 		}
 		var name string
 		if i < len(r.Store.FileNames) {

@@ -59,6 +59,8 @@ type traversal struct {
 	retryAfter map[[2]kad.ID]time.Time // (R, T)
 	local      [2]uint64               // local address changes by family
 	routes     map[kad.ID]sourceRoute  // relays and file of recent sources, for redials
+	routeOrder []routeEntry            // routes oldest first; stale entries skipped
+	routeSeq   uint64                  // number of the last route remembered
 	socket     [2]netip.AddrPort       // socket's address by family (§9.2)
 
 	// budget holds the dial limits of ip-diversity.md §2.5 (review D1).
@@ -325,6 +327,19 @@ func (n *Node) families() (v4, v6 bool) {
 		return true, false
 	}
 	return ip.IsUnspecified(), true
+}
+
+// forNode returns d dialling node id: a dialer for a node rather than a
+// file remembers its attempts under id, so each dialled node has its own
+// memory cap and no shared count (ip-diversity.md §2.5: node dials count in
+// the over-all-files row only; review6 dial MEDIUM).
+func (d *dialer) forNode(id kad.ID) *dialer {
+	if d.scope.isFile || d.scope.node == id {
+		return d
+	}
+	own := *d
+	own.scope.node = id
+	return &own
 }
 
 // connect makes up to the configured number of tries (§9.5 step 5).
@@ -692,6 +707,7 @@ func (r *race) direct(eps []netip.AddrPort) {
 // try is one try of §9.5: direct attempts, then after relayAfter (at once
 // without endpoints) T's relays one by one while direct attempts go on.
 func (d *dialer) try(ctx context.Context, id kad.ID, eps []netip.AddrPort, relays []kad.Contact) (*protocol.Session, tryOutcome) {
+	d = d.forNode(id)
 	r := d.newRace(ctx, id)
 	defer r.cancel()
 	var out tryOutcome
@@ -797,7 +813,7 @@ func (d *dialer) admitRelay(relay kad.Contact) (charge *dialCharge, connected bo
 		return nil, false, nil
 	}
 	if d.connected != nil && d.connected(relay) {
-		return nil, true, d.budget.check(d.scope, relay.Endpoint)
+		return nil, true, d.budget.check(d.scope, relay.Endpoint, relay.ID)
 	}
 	charge, err = d.budget.begin(d.scope, relay.Endpoint, relay.ID)
 	return charge, false, err

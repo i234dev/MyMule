@@ -113,7 +113,7 @@ func validateRequest(r *wire.KadRequest) error {
 		return protocol.ErrMalformed
 	}
 	if s := r.Store; s != nil {
-		if (r.Kind == wire.Kind_KEYWORD || r.Kind == wire.Kind_NOTE) && len(s.Signer) != 0 && len(s.Signer) != 32 {
+		if signedKind(r.Kind) && len(s.Signer) != 0 && len(s.Signer) != 32 {
 			return protocol.ErrMalformed
 		}
 		if r.Kind == wire.Kind_SOURCE {
@@ -167,8 +167,19 @@ func (n *Node) answer(session *protocol.Session, r *wire.KadRequest, encoded sig
 			answer.Nodes6 = n.answerContacts(n.v6, target, own)
 		}
 	}
-	answer.Responsible = storedKind(r) && n.responsible(target, ipv6, own, adopted)
+	declined := declinedKind(r.Kind) && !n.config.Index // an index node answers them not responsible (§11)
+	answer.Responsible = (storedKind(r) || declined) && n.responsible(target, ipv6, own, adopted)
 	if !answer.Responsible || r.Kind == wire.Kind_NONE {
+		return answer, nil
+	}
+	if declined {
+		if r.Store != nil {
+			results, err := declineStore(r.Store)
+			if err != nil {
+				return nil, err
+			}
+			answer.Results = results
+		}
 		return answer, nil
 	}
 	defer n.records.status(recordTarget{target, r.Kind}, answer, now)

@@ -87,6 +87,12 @@ type Node struct {
 	traversal    traversal
 	netWatch     netWatch // used by Start, then by Maintain only
 
+	shareMu    sync.Mutex
+	shareWatch map[*shareQueue]bool // running publishers (AddShare)
+
+	seedMu sync.Mutex
+	seeds  [2][]kad.Contact // closest set of the last search lookup per family (§10.4)
+
 	mu      sync.Mutex
 	live    map[kad.Contact]*protocol.Session
 	pending map[kad.Contact]*pendingDial
@@ -399,11 +405,28 @@ func (n *Node) familySession(ctx context.Context, contact kad.Contact) *protocol
 }
 
 // Lookup walks one address family, starting with configured or learned peers.
+// A search without seeds of its own starts also from the closest set of the
+// last search in that family (§10.4 Searching sources for many files): where
+// two targets share closest nodes, the second asks them on open connections.
 func (n *Node) Lookup(ctx context.Context, request *wire.KadRequest, ipv6 bool, seeds []kad.Contact) ([]kad.Result, error) {
-	return n.routing.Lookup(ctx, request, ipv6, seeds, func(ctx context.Context, contact kad.Contact) (*protocol.Session, func(), error) {
-		session, err := n.Connect(ctx, contact)
-		return session, nil, err
-	})
+	f := familyIndex(ipv6)
+	search := request != nil && request.Search != nil && seeds == nil
+	if search {
+		n.seedMu.Lock()
+		seeds = slices.Clone(n.seeds[f])
+		n.seedMu.Unlock()
+	}
+	results, err := n.routing.Lookup(ctx, request, ipv6, seeds, n.kadConnect())
+	if search && len(results) > 0 {
+		closest := make([]kad.Contact, 0, len(results))
+		for _, r := range results {
+			closest = append(closest, r.Contact)
+		}
+		n.seedMu.Lock()
+		n.seeds[f] = closest
+		n.seedMu.Unlock()
+	}
+	return results, err
 }
 
 // Download verifies a file block by block over an authenticated session.

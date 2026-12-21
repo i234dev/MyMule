@@ -3,6 +3,8 @@ package node
 import (
 	"context"
 	"errors"
+	"slices"
+	"sync"
 	"time"
 
 	"mymule/ed3k/filehash"
@@ -10,6 +12,7 @@ import (
 	"mymule/ed3k/nat"
 	wire "mymule/ed3k/proto"
 	"mymule/ed3k/protocol"
+	"mymule/ed3k/transfer"
 )
 
 // kadRouter reports whether this node's Hello in a family says ROUTER and
@@ -167,10 +170,12 @@ func (n *Node) refreshShares() {
 
 // restoreSchedule paces the re-stores after an own Peer change (§10.4 Own
 // address changed): the first at once, each further one 10 min after the
-// last, the wait doubling up to 4 h, back to 10 min after 4 h without a
-// change. A change during the wait is deferred to its end, not dropped.
+// last has ended (review router 9), the wait doubling up to 4 h, back to
+// 10 min after 4 h without a change. A change during a re-store or the
+// wait is deferred to its end, not dropped.
 type restoreSchedule struct {
 	pending    bool
+	running    bool
 	next       time.Time
 	wait       time.Duration
 	lastChange time.Time
@@ -188,10 +193,16 @@ func (s *restoreSchedule) change(now time.Time) {
 	s.lastChange, s.pending = now, true
 }
 
-func (s *restoreSchedule) ready(now time.Time) bool { return s.pending && !now.Before(s.next) }
+func (s *restoreSchedule) ready(now time.Time) bool {
+	return s.pending && !s.running && !now.Before(s.next)
+}
+
+// start begins a re-store; done ends it, and the wait for the next one
+// runs from then.
+func (s *restoreSchedule) start() { s.pending, s.running = false, true }
 
 func (s *restoreSchedule) done(now time.Time) {
-	s.pending = false
+	s.running = false
 	s.next = now.Add(s.wait)
 	s.wait = min(2*s.wait, restoreMax)
 }
@@ -305,23 +316,26 @@ func (n *Node) advertiseRound(ctx context.Context, roots []filehash.Digest, st *
 // Advertise publishes and refreshes shares for the lifetime of the supplied
 // context: in Kad by the store walk of §10.4, with no index node needed,
 // and at the index node in use when index nodes are configured (§11).
+// Files shared or unshared meanwhile with AddShare and RemoveShare are
+// published at once, out of turn, or no longer renewed (§10.4).
 func (n *Node) Advertise(ctx context.Context, roots []filehash.Digest, report func(error)) {
-	if len(roots) == 0 {
-		return
-	}
+	kadShares := n.watchShares()
+	defer n.unwatchShares(kadShares)
 	if len(n.config.Indexes) > 0 {
+		indexShares := n.watchShares()
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			n.advertiseIndex(ctx, roots, report)
+			defer n.unwatchShares(indexShares)
+			n.advertiseIndex(ctx, slices.Clone(roots), indexShares, report)
 		}()
 		defer func() { <-done }()
 	}
-	n.advertiseKad(ctx, roots, report)
+	n.advertiseKad(ctx, roots, kadShares, report)
 }
 
 // advertiseIndex refreshes shares at the index node in use (§11).
-func (n *Node) advertiseIndex(ctx context.Context, roots []filehash.Digest, report func(error)) {
+func (n *Node) advertiseIndex(ctx context.Context, roots []filehash.Digest, shares *shareQueue, report func(error)) {
 	st := &advertiseState{names: make(map[filehash.Digest]map[string]nameDue), busy: make(map[filehash.Digest]time.Time)}
 	var restore restoreSchedule
 	ticker := time.NewTicker(advertiseInterval)
@@ -333,12 +347,16 @@ func (n *Node) advertiseIndex(ctx context.Context, roots []filehash.Digest, repo
 	for {
 		now := time.Now()
 		if due || restore.ready(now) {
-			if restore.ready(now) {
-				restore.done(now)
+			restoring := restore.ready(now)
+			if restoring {
+				restore.start()
 			} else {
 				restore.pending = false
 			}
 			n.advertiseRound(ctx, roots, st, report, nextRound, false)
+			if restoring {
+				restore.done(time.Now())
+			}
 			due = false
 		} else if st.retryDue(now) {
 			n.advertiseRound(ctx, roots, st, report, nextRound, true)
@@ -353,6 +371,23 @@ func (n *Node) advertiseIndex(ctx context.Context, roots []filehash.Digest, repo
 			nextRound = now.Add(advertiseInterval)
 		case <-n.refresh:
 			restore.change(time.Now())
+		case <-shares.wake:
+			// A new file goes out at once, out of turn (§10.4); a removed
+			// one is no longer renewed.
+			var added []filehash.Digest
+			for _, c := range shares.take() {
+				roots = slices.DeleteFunc(roots, func(r filehash.Digest) bool { return r == c.root })
+				delete(st.names, c.root)
+				delete(st.busy, c.root)
+				added = slices.DeleteFunc(added, func(r filehash.Digest) bool { return r == c.root })
+				if c.add {
+					roots = append(roots, c.root)
+					added = append(added, c.root)
+				}
+			}
+			if len(added) > 0 {
+				n.advertiseRound(ctx, added, st, report, nextRound, false)
+			}
 		case <-poll.C:
 			// Held records go out once a relay is held or a family is no
 			// longer proven closed; a round that lost its index node is
@@ -365,4 +400,76 @@ func (n *Node) advertiseIndex(ctx context.Context, roots []filehash.Digest, repo
 			}
 		}
 	}
+}
+
+// shareChange is a file AddShare added or RemoveShare removed.
+type shareChange struct {
+	root filehash.Digest
+	add  bool
+}
+
+// shareQueue hands share changes to one running publisher, in order and
+// without blocking the caller.
+type shareQueue struct {
+	mu      sync.Mutex
+	changes []shareChange
+	wake    chan struct{}
+}
+
+func (q *shareQueue) push(c shareChange) {
+	q.mu.Lock()
+	q.changes = append(q.changes, c)
+	q.mu.Unlock()
+	select {
+	case q.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (q *shareQueue) take() []shareChange {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	out := q.changes
+	q.changes = nil
+	return out
+}
+
+func (n *Node) watchShares() *shareQueue {
+	q := &shareQueue{wake: make(chan struct{}, 1)}
+	n.shareMu.Lock()
+	defer n.shareMu.Unlock()
+	if n.shareWatch == nil {
+		n.shareWatch = make(map[*shareQueue]bool)
+	}
+	n.shareWatch[q] = true
+	return q
+}
+
+func (n *Node) unwatchShares(q *shareQueue) {
+	n.shareMu.Lock()
+	defer n.shareMu.Unlock()
+	delete(n.shareWatch, q)
+}
+
+func (n *Node) shareChanged(c shareChange) {
+	n.shareMu.Lock()
+	defer n.shareMu.Unlock()
+	for q := range n.shareWatch {
+		q.push(c)
+	}
+}
+
+// AddShare shares file and has every running Advertise publish it at once,
+// out of turn (§10.4 A new file is stored at once), with no restart of
+// Advertise.
+func (n *Node) AddShare(file *transfer.SharedFile) {
+	n.Share(file)
+	n.shareChanged(shareChange{root: file.Root(), add: true})
+}
+
+// RemoveShare stops sharing root; running Advertise calls no longer renew
+// its records, which run out (§10.4).
+func (n *Node) RemoveShare(root filehash.Digest) {
+	n.Unshare(root)
+	n.shareChanged(shareChange{root: root})
 }

@@ -281,7 +281,7 @@ func TestRefusedHandshakesCountInBothRows(t *testing.T) {
 		t.Fatalf("eleventh handshake against a full host: close=%d, ban=%v", code, ban)
 	}
 	if code, _ := admit(b, [identity.NodeIDSize]byte{0xfe}, addr, at.Add(time.Minute)); code != CodeClosed {
-		t.Fatal("refused attempts extended the full host window")
+		t.Fatal("host still full a minute after the window filled")
 	}
 
 	// A banned node's handshake uses up its host's budget.
@@ -508,4 +508,33 @@ func TestAgedOutgoingLosesWithoutProbeToLowerOpener(t *testing.T) {
 		t.Fatal("kept connection not reported")
 	}
 	roundTrip(t, replacement, accepted)
+}
+
+// Review T14: every completed handshake counts in the host row, also one
+// refused because the row is full; the newest 30 are kept (§4.6). A host
+// retrying against its full row stays refused until a quiet minute.
+func TestRefusedHandshakesExtendFullHostRow(t *testing.T) {
+	b := newConnectionBudget([identity.NodeIDSize]byte{}, false)
+	at := time.Unix(100, 0)
+	addr := netip.MustParseAddr("192.0.2.1")
+	for i := range hostRate {
+		if code, _ := admit(b, [identity.NodeIDSize]byte{byte(i)}, addr, at); code != CodeClosed {
+			t.Fatal(code)
+		}
+	}
+	later := at.Add(30 * time.Second)
+	for i := range hostRate {
+		if code, _ := admit(b, [identity.NodeIDSize]byte{byte(i), 1}, addr, later); code != CodeBusy {
+			t.Fatal("over the host budget:", code)
+		}
+	}
+	if n := len(b.hosts[netip.PrefixFrom(addr, 32)]); n != hostRate {
+		t.Fatalf("host row keeps %d times, want %d", n, hostRate)
+	}
+	if code, _ := admit(b, [identity.NodeIDSize]byte{0xfe}, addr, at.Add(time.Minute)); code != CodeBusy {
+		t.Fatal("refused handshakes not counted in the host row:", code)
+	}
+	if code, _ := admit(b, [identity.NodeIDSize]byte{0xfd}, addr, later.Add(time.Minute+time.Millisecond)); code != CodeClosed {
+		t.Fatal("host not admitted after its newest 30 lie a minute back:", code)
+	}
 }

@@ -151,7 +151,7 @@ func (n *Node) LoadIndex(file checkpoint.File, now time.Time) error {
 		} else if t.ledgerCount < 2*capacity {
 			var g addressGroups
 			if q.Host.IsValid() {
-				g = groups(q.Host)
+				g = t.origin(q.Host)
 			}
 			t.charge(target, k, q.Until, g)
 		}

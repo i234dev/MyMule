@@ -35,8 +35,8 @@ func TestLedgerFloodRefusesOnlyFlooder(t *testing.T) {
 	if results[wire.StoreResult_BUSY] != 0 || results[wire.StoreResult_REJECTED] == 0 {
 		t.Fatalf("flooder results %v", results)
 	}
-	if limit := n.records.capacity / hostShare; n.records.usage[groups(attacker).host] > limit {
-		t.Fatalf("flooder holds %d, share %d", n.records.usage[groups(attacker).host], limit)
+	if limit, used := n.records.hostLimit, n.records.usage[usageKey{poolSigned, groups(attacker).host}]; used > limit {
+		t.Fatalf("flooder holds %d, share %d", used, limit)
 	}
 	honest := recordTarget{KeywordTarget("honest", 0), wire.Kind_KEYWORD}
 	rec := keywordRecord(9, now.Add(7*24*time.Hour))
@@ -60,6 +60,7 @@ func TestLedgerFloodRefusesOnlyFlooder(t *testing.T) {
 // over all targets and kinds, so a few sites can no longer fill it.
 func TestStoreSharesPerHostSiteBlock(t *testing.T) {
 	n := NewNode(Config{Index: true, MaxRecords: 1600})
+	n.records.hostLimit, n.records.siteLimit, n.records.blockLimit = 1600/hostShare, 1600/siteShare, 1600/blockShare
 	now := time.Now()
 	next := 0
 	put := func(ip string) wire.StoreResult {

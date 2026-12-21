@@ -10,25 +10,59 @@ import (
 	"time"
 
 	"mymule/ed3k/identity"
+	"mymule/ed3k/internal/endpoint"
 	wire "mymule/ed3k/proto"
 )
 
 // Store-wide bounds (docs/store-eviction.md §2, §5; §11 Limits over all
 // targets). The store holds capacity records, sized from memory unless
 // configured. One publisher host address, site and block may each hold
-// only a share of it, over all targets and kinds together, quota holds of
-// §10.8 included: a record beyond its share is REJECTED, not BUSY, so one
-// address range can no longer fill the node for everyone (review K23, K24).
+// only a share of it over all targets, quota holds of §10.8 included: a
+// record beyond its share is REJECTED, not BUSY, so one address range can
+// no longer fill the node for everyone (review K23, K24). SOURCE records and
+// signed records (KEYWORD holds, NOTE) are counted apart, so a host's
+// keyword volume never refuses its SOURCE records (review K41).
+//
+// A Kad router sees a fraction of all targets: 1/16, 1/8 and 1/4 of its
+// store per host, site and block, enforced only once the store is half full
+// (docs/store-eviction.md §5), so in a small network a large honest
+// publisher is not refused while the node has room. An index node holds
+// every target, so it MUST bound them always (§11): up to indexHostRecords
+// per host, as the reference index, and is sized larger from memory (1/8
+// of it, or 524,288 records where memory is not read).
 const (
-	minStoreRecords = 32768
-	maxStoreRecords = 1 << 22
-	recordMemory    = 2048 // bytes one held record may take, maps included
-	storeMemory     = 32   // the store takes at most 1/32 of the memory
-	hostShare       = 16   // a host address holds at most 1/16 of capacity
-	siteShare       = 8    // a site at most 1/8
-	blockShare      = 4    // a block (/16, /32) at most 1/4
-	sweepPause      = 10 * time.Second
+	minStoreRecords  = 32768
+	maxStoreRecords  = 1 << 22
+	recordMemory     = 2048    // bytes one held record may take, maps included
+	storeMemory      = 32      // a router's store takes at most 1/32 of the memory
+	indexMemory      = 8       // an index node's at most 1/8
+	minIndexRecords  = 1 << 19 // an index node's store where memory is not read
+	indexHostRecords = 100000  // records one host may hold at an index node
+	hostShare        = 16      // at a router a host address holds at most 1/16 of capacity
+	siteShare        = 8       // a site at most 1/8
+	blockShare       = 4       // a block (/16, /32) at most 1/4
+	sweepPause       = 10 * time.Second
 )
+
+// A pool is counted apart in the store-wide shares.
+type pool uint8
+
+const (
+	poolSource pool = iota // SOURCE records
+	poolSigned             // NOTE records and KEYWORD quota holds
+)
+
+func poolOf(kind wire.Kind) pool {
+	if kind == wire.Kind_SOURCE {
+		return poolSource
+	}
+	return poolSigned
+}
+
+type usageKey struct {
+	pool   pool
+	prefix netip.Prefix
+}
 
 type recordTarget struct {
 	target ID
@@ -56,10 +90,20 @@ func (r storedRecord) groups() addressGroups { return addressGroups{r.host, r.si
 
 type recordStore struct {
 	capacity int
-	spill    map[recordTarget]time.Time
-	// usage counts, per host, site and block, the records held that are
-	// not KEYWORD, and the quota holds (which stand for keyword records).
-	usage  map[netip.Prefix]int
+	// index: an index node, which bounds the shares always and wider.
+	index bool
+	// named: private addresses are exempt from every address limit
+	// (ip-diversity.md §1), as Table.exempt (review K42).
+	named bool
+	// host, site and block are the store-wide shares, in records.
+	hostLimit, siteLimit, blockLimit int
+	// levelSize is the level size of §10.8.
+	levelSize int
+	spill     map[recordTarget]time.Time
+	// usage counts, per pool and per host, site and block, the records held
+	// that are not KEYWORD, and the per-key quota holds (which stand for
+	// keyword records, one each).
+	usage  map[usageKey]int
 	mu     sync.Mutex
 	sets   map[recordTarget]map[recordKey]storedRecord
 	count  int
@@ -85,21 +129,45 @@ type recordStore struct {
 }
 
 // storeCapacity is the configured capacity, else one sized from memory.
-func storeCapacity(configured int) int {
+func storeCapacity(configured int, index bool) int {
 	if configured > 0 {
 		return configured
 	}
+	share, unknown := uint64(storeMemory), 2*minStoreRecords
+	if index {
+		share, unknown = indexMemory, minIndexRecords
+	}
 	memory := systemMemory()
 	if memory == 0 {
-		return 2 * minStoreRecords
+		return unknown
 	}
-	return int(min(max(memory/storeMemory/recordMemory, minStoreRecords), maxStoreRecords))
+	return int(min(max(memory/share/recordMemory, minStoreRecords), maxStoreRecords))
 }
 
-func (s *recordStore) init(capacity int) {
-	s.capacity = capacity
+// Level sizes of §10.8: the initial 100,000 at a Kad router; at an index
+// node the operator's choice (§11), by default smaller.
+const (
+	routerLevelSize = 100000
+	indexLevelSize  = 1024
+)
+
+func (s *recordStore) init(config Config) {
+	capacity := storeCapacity(config.MaxRecords, config.Index)
+	s.capacity, s.index, s.named = capacity, config.Index, config.Named
+	s.hostLimit, s.siteLimit, s.blockLimit = capacity/hostShare, capacity/siteShare, capacity/blockShare
+	s.levelSize = routerLevelSize
+	if config.Index {
+		s.hostLimit = max(min(indexHostRecords, capacity/4), capacity/hostShare)
+		s.siteLimit = max(min(2*s.hostLimit, capacity/2), s.hostLimit)
+		s.blockLimit = max(capacity/2, s.siteLimit)
+		s.levelSize = indexLevelSize
+	}
+	s.hostLimit, s.siteLimit, s.blockLimit = max(s.hostLimit, 1), max(s.siteLimit, 1), max(s.blockLimit, 1)
+	if config.LevelSize > 0 {
+		s.levelSize = config.LevelSize
+	}
 	s.sets = make(map[recordTarget]map[recordKey]storedRecord)
-	s.usage = make(map[netip.Prefix]int)
+	s.usage = make(map[usageKey]int)
 	s.roots = make(map[recordTarget]map[[32]byte]map[[32]byte]bool)
 	s.ledgers = make(map[recordTarget]map[quotaKey]hold)
 	s.files = make(map[recordTarget]map[quotaKey]int)
@@ -130,28 +198,51 @@ func (s *recordStore) sweep(now time.Time) {
 	s.pruneLedgers(now)
 }
 
-func (s *recordStore) adjust(g addressGroups, delta int) {
+func (s *recordStore) adjust(pl pool, g addressGroups, delta int) {
 	for _, p := range []netip.Prefix{g.host, g.site, g.block} {
 		if !p.IsValid() {
 			continue
 		}
-		s.usage[p] += delta
-		if s.usage[p] <= 0 {
-			delete(s.usage, p)
+		k := usageKey{pl, p}
+		s.usage[k] += delta
+		if s.usage[k] <= 0 {
+			delete(s.usage, k)
 		}
 	}
 }
 
-// overShare reports a host, site or block at its share of the store. A
-// level where except holds the same prefix is not checked: the record or
-// hold moves within it.
-func (s *recordStore) overShare(g addressGroups, except addressGroups) bool {
+// exempt reports a private address of a named network: exempt from every
+// address limit (ip-diversity.md §1), as Table.exempt (review K42).
+func (s *recordStore) exempt(host netip.Prefix) bool {
+	return s.named && host.IsValid() && endpoint.Private(host.Addr())
+}
+
+// origin returns the groups a Store's address counts in. A private address
+// of a named network, exempt from the limits, is still told apart by site
+// (keep rank, per-site files of §10.8): as its own host, site and block,
+// IPv4 /32 or IPv6 /128 (ip-diversity.md §1).
+func (s *recordStore) origin(ip netip.Addr) addressGroups {
+	if s.named && endpoint.Private(ip) {
+		own := netip.PrefixFrom(ip, ip.BitLen())
+		return addressGroups{own, own, own}
+	}
+	return groups(ip)
+}
+
+// overShare reports a host, site or block at its share of a pool. A level
+// where except holds the same prefix is not checked: the record or hold
+// moves within it. A router enforces the shares only once its store is half
+// full (docs/store-eviction.md §5).
+func (s *recordStore) overShare(pl pool, g addressGroups, except addressGroups) bool {
+	if s.exempt(g.host) || !s.index && s.count < s.capacity/2 {
+		return false
+	}
 	limits := []struct {
 		p, except netip.Prefix
-		share     int
-	}{{g.host, except.host, hostShare}, {g.site, except.site, siteShare}, {g.block, except.block, blockShare}}
+		limit     int
+	}{{g.host, except.host, s.hostLimit}, {g.site, except.site, s.siteLimit}, {g.block, except.block, s.blockLimit}}
 	for _, l := range limits {
-		if l.p.IsValid() && l.p != l.except && s.usage[l.p] >= max(s.capacity/l.share, 1) {
+		if l.p.IsValid() && l.p != l.except && s.usage[usageKey{pl, l.p}] >= l.limit {
 			return true
 		}
 	}
@@ -168,7 +259,7 @@ func (s *recordStore) add(target recordTarget, key recordKey, r storedRecord) {
 	set[key] = r
 	s.count++
 	if target.kind != wire.Kind_KEYWORD {
-		s.adjust(r.groups(), 1)
+		s.adjust(poolOf(target.kind), r.groups(), 1)
 		return
 	}
 	files := s.roots[target]
@@ -195,7 +286,7 @@ func (s *recordStore) remove(target recordTarget, key recordKey) storedRecord {
 	}
 	s.count--
 	if target.kind != wire.Kind_KEYWORD {
-		s.adjust(r.groups(), -1)
+		s.adjust(poolOf(target.kind), r.groups(), -1)
 		return r
 	}
 	if files := s.roots[target]; files != nil {
@@ -217,7 +308,7 @@ func (s *recordStore) insert(target recordTarget, key recordKey, record storedRe
 	if found {
 		except = old.groups()
 	}
-	over := func() bool { return counted && s.overShare(record.groups(), except) }
+	over := func() bool { return counted && s.overShare(poolOf(target.kind), record.groups(), except) }
 	if over() || !found && s.count >= s.capacity {
 		s.sweep(now)
 		if over() {
@@ -244,10 +335,10 @@ func (s *recordStore) putSource(target recordTarget, source *wire.Peer, name str
 	if name == "" {
 		name = set[key].name
 	}
-	origin := groups(ip)
+	origin := s.origin(ip)
 	hostCount, siteCount := 0, 0
 	for other, record := range set {
-		if other == key {
+		if other == key || s.exempt(origin.host) {
 			continue
 		}
 		if record.host == origin.host {
@@ -287,12 +378,23 @@ func (s *recordStore) identical(target recordTarget, key recordKey, signed *wire
 	return true
 }
 
-// admits reports whether a host may store now, before any signature is
-// verified: one at its share gets REJECTED whatever its records say.
-func (s *recordStore) admits(ip netip.Addr) bool {
+// admits reports whether a host may store a signed record now, before its
+// signature is verified: one at its share gets REJECTED. A key already held
+// under the target, as a record or a per-key quota hold, is let through:
+// putSigned answers OLDER before any address limit and judges a renewal by
+// where the held record came from (ip-diversity.md §2.4; review K40).
+func (s *recordStore) admits(target recordTarget, key recordKey, keyed bool, ip netip.Addr, now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return !s.overShare(groups(ip), addressGroups{})
+	if keyed {
+		if r, held := s.sets[target][key]; held && now.Before(r.expires) {
+			return true
+		}
+		if h, held := s.ledgers[target][quotaKey{pub: key.pub, root: key.root}]; held && now.Before(h.until) {
+			return true
+		}
+	}
+	return !s.overShare(poolOf(target.kind), s.origin(ip), addressGroups{})
 }
 
 func (s *recordStore) putSigned(target recordTarget, pub [32]byte, ip netip.Addr, signed *wire.Signed, body *wire.Record, level uint8, forwarded bool, now time.Time) wire.StoreResult {
@@ -303,7 +405,7 @@ func (s *recordStore) putSigned(target recordTarget, pub [32]byte, ip netip.Addr
 		key.root = [32]byte(body.File.Root)
 	}
 	set := s.set(target, now)
-	origin := groups(ip)
+	origin := s.origin(ip)
 	expiry := time.Unix(int64(body.Expires), 0)
 	old, held := set[key]
 	if held && (old.expires.After(expiry) || old.expires.Equal(expiry) && (!old.forwarded || forwarded)) {
@@ -314,7 +416,7 @@ func (s *recordStore) putSigned(target recordTarget, pub [32]byte, ip netip.Addr
 	if target.kind == wire.Kind_NOTE {
 		hosts, sites := 0, 0
 		for other, r := range set {
-			if other == key {
+			if other == key || s.exempt(origin.host) {
 				continue
 			}
 			if r.host == origin.host {
@@ -385,12 +487,12 @@ func (s *recordStore) placeKeyword(target recordTarget, key recordKey, record st
 		if !found {
 			charges++
 		}
-		if (!found || h.g != record.groups()) && s.overShare(record.groups(), h.g) {
+		if k.charged() && (!found || h.g != record.groups()) && s.overShare(poolSigned, record.groups(), h.g) {
 			return wire.StoreResult_REJECTED
 		}
 	}
 	_, held := set[key]
-	if kept == 0 && !held && len(s.roots[target]) >= levelSize {
+	if kept == 0 && !held && len(s.roots[target]) >= s.levelSize {
 		return s.full(target, now)
 	}
 	noPlace := wire.StoreResult_STORED
@@ -453,6 +555,11 @@ type quotaKey struct {
 // who is the publisher key or site of a quotaKey, without the file.
 func (k quotaKey) who() quotaKey { return quotaKey{pub: k.pub, site: k.site} }
 
+// charged: a per-key hold counts in the store-wide share of its address,
+// one per keyword record; the per-site hold beside it does not, so a
+// keyword record costs one unit, not two (review K41).
+func (k quotaKey) charged() bool { return !k.site.IsValid() }
+
 // A hold keeps a file counted for a key or site (§10.8) until it lapses,
 // and counts in the store-wide shares of the address that stored it.
 type hold struct {
@@ -484,10 +591,12 @@ func (s *recordStore) charge(target recordTarget, k quotaKey, until time.Time, g
 			s.files[target] = files
 		}
 		files[k.who()]++
-	} else {
-		s.adjust(h.g, -1)
+	} else if k.charged() {
+		s.adjust(poolSigned, h.g, -1)
 	}
-	s.adjust(g, 1)
+	if k.charged() {
+		s.adjust(poolSigned, g, 1)
+	}
 	if until.After(h.until) {
 		h.until = until
 		heap.Push(&s.lapse, lapsing{h.until, target, k})
@@ -518,7 +627,9 @@ func (s *recordStore) dropHold(target recordTarget, k quotaKey) {
 		delete(s.ledgers, target)
 	}
 	s.ledgerCount--
-	s.adjust(h.g, -1)
+	if k.charged() {
+		s.adjust(poolSigned, h.g, -1)
+	}
 	files := s.files[target]
 	if files[k.who()]--; files[k.who()] <= 0 {
 		delete(files, k.who())
@@ -654,13 +765,9 @@ func matchesQuery(q *wire.Query, f *wire.FileInfo) bool {
 	return true
 }
 
-// levelSize is the level size of §10.8: the files one keyword target holds
-// before FULL. It is smaller than the initial 100,000 there, at an index
-// node (operator-chosen, §11) and at a Kad router alike. It is per target;
-// the store as a whole running out of room is BUSY, never FULL, and never a
+// full answers FULL for a target at its level size (§10.8), per target: the
+// store as a whole running out of room is BUSY, never FULL, and never a
 // hint to change levels.
-const levelSize = 1024
-
 func (s *recordStore) full(target recordTarget, now time.Time) wire.StoreResult {
 	lifetime := 7 * 24 * time.Hour
 	if target.kind == wire.Kind_SOURCE {
@@ -688,7 +795,7 @@ func (s *recordStore) status(target recordTarget, a *wire.KadAnswer, now time.Ti
 		return
 	}
 	s.set(target, now)
-	a.Load = uint32(len(s.roots[target]) * 100 / levelSize)
+	a.Load = uint32(len(s.roots[target]) * 100 / s.levelSize)
 }
 
 // heldUntil is the latest end of a record held that the hold stands for.

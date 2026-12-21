@@ -65,7 +65,7 @@ func TestIndexRestart(t *testing.T) {
 }
 
 func TestAddressQuotaAcrossTargets(t *testing.T) {
-	n := NewNode(Config{Index: true, MaxRecords: 2048 * hostShare})
+	n := NewNode(Config{Index: true, MaxRecords: 2048 * 4}) // a host holds 1/4 at an index node
 	now := time.Now()
 	ip := netip.MustParseAddr("8.8.8.8")
 	p := &wire.Peer{Id: make([]byte, 16), Ep4: []byte{8, 8, 8, 8, 1, 1}}
@@ -170,7 +170,9 @@ func TestIndexRestartKeepsHoldEnds(t *testing.T) {
 			t.Fatalf("hold %v ends %v (want %v), host %v", k, h.until, want, h.g.host)
 		}
 	}
-	if n.records.usage[groups(ip).host] != 2 {
+	// The per-key hold counts once for the record; the per-site hold
+	// beside it does not (review K41).
+	if n.records.usage[usageKey{poolSigned, groups(ip).host}] != 1 {
 		t.Fatal("holds not counted for their host", n.records.usage)
 	}
 }

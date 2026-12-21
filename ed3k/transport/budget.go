@@ -200,11 +200,18 @@ func recentHandshakes(history []time.Time, now time.Time) []time.Time {
 	return history
 }
 
-// record retains at most limit recent handshakes. A full window stays
-// unchanged so an attempt that did not reserve a place cannot extend it.
+// record counts one completed handshake and reports whether the row was
+// already at limit. Every completed handshake counts, also one then refused
+// (§4.6, review T14): a full row drops its oldest time and keeps the newest
+// limit, so it holds no more memory and a peer retrying against it stays
+// refused until a minute passes without limit handshakes.
 func record[K comparable](history map[K][]time.Time, key K, now time.Time, limit int) bool {
 	recent := recentHandshakes(history[key], now)
 	if len(recent) >= limit {
+		copy(recent, recent[len(recent)-limit+1:])
+		recent = recent[:limit]
+		recent[limit-1] = now
+		history[key] = recent
 		return true
 	}
 	history[key] = append(recent, now)
@@ -310,8 +317,9 @@ func (b *connectionBudget) noteClosed(link *connectionLink, cause error, now tim
 // charge is called with the budget mutex held, only after TLS Finished.
 // Every completed handshake counts in both rows, also one this section then
 // closes (spec 4e1f73e §4.6): a peer retrying against a full host budget or
-// open-connection limit uses up its node-ID budget too. A full host window
-// is not extended, so the address is admitted again as the minute moves on.
+// open-connection limit uses up its node-ID budget too, and a refused one
+// counts in the host row as well (review T14): the address is admitted again
+// once its last 30 handshakes lie a minute back.
 func (b *connectionBudget) charge(id [identity.NodeIDSize]byte, addr netip.Addr, now time.Time) (CloseCode, bool) {
 	b.prune(now)
 	host, site := addressGroups(addr)

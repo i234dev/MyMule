@@ -97,10 +97,11 @@ func TestKadPublishWithoutIndex(t *testing.T) {
 			t.Fatal("stored in a family without contacts")
 		}
 	}
-	if len(p.names) == 0 {
+	if p.names.len() == 0 {
 		t.Fatal("no keyword records")
 	}
-	for k, at := range p.names {
+	for k, r := range p.names.all {
+		at := r.at
 		// 7 days, stored again 2 h before expires (§10.3).
 		if d := at.Sub(start); d < keywordExpiry-keywordRenewal-time.Minute || d > keywordExpiry-keywordRenewal+time.Minute {
 			t.Fatalf("keyword %q next store in %v", k.word, d)

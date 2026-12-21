@@ -11,6 +11,8 @@ import (
 	"sync"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"mymule/ed3k/filehash"
 	"mymule/ed3k/internal/checkpoint"
 	"mymule/ed3k/kad"
@@ -41,6 +43,8 @@ const (
 	maxAlso          = 256              // targets in also, records in a Store (§10.3)
 	publishWorkers   = 4                // SOURCE lookups at once per family
 	nameWorkers      = 2                // keyword Stores at once
+	nameWorkersMore  = 8                // keyword Stores at once while renewals queue (review router low)
+	nameBacklog      = 30 * time.Minute // a renewal waiting this long calls in nameWorkersMore
 	publishStatePurp = "kad-publish"
 )
 
@@ -65,6 +69,9 @@ type sourceTarget struct {
 	own     bool      // waits for its own lookup (step 4)
 	restore bool      // to be stored again after an own address change
 	busy    bool      // a job has it
+	// peer is the own Peer of the last successful store, nil when not
+	// known: the record out there names it (review router 1, 2).
+	peer *wire.Peer
 }
 
 // sourceFamily holds the SOURCE targets of one family in sorted order.
@@ -90,6 +97,235 @@ type nameKey struct {
 	word string
 }
 
+// nameRecord is when one keyword record is stored next.
+type nameRecord struct {
+	at time.Time
+	// renew: the record is out and lapses 2 h after at (§10.3 7-day
+	// records); a record never stored has no such deadline.
+	renew bool
+}
+
+// priority orders due keyword records: a renewal by when it is due, 2 h
+// before it lapses; a record not out yet as if it lapsed 2 h after it is
+// due, so that a backlog of new records does not hold back renewals
+// (review router low).
+func (r nameRecord) priority() time.Time {
+	if r.renew {
+		return r.at
+	}
+	return r.at.Add(keywordRenewal)
+}
+
+// nameSet holds the keyword records by keyword and by file, and for each
+// keyword the earliest renewal and the earliest new record in two heaps,
+// so that the scheduler finds the next keyword without scanning every
+// record (review router improvement). A change marks its keyword; flush
+// brings the heaps up to date.
+type nameSet struct {
+	byWord map[string]map[filehash.Digest]nameRecord
+	byRoot map[filehash.Digest]map[string]bool
+	count  int
+	dirty  map[string]bool
+	renew  wordQueue // per keyword the earliest at of its renewals
+	fresh  wordQueue // per keyword the earliest at of its other records
+}
+
+func newNameSet() *nameSet {
+	return &nameSet{
+		byWord: make(map[string]map[filehash.Digest]nameRecord),
+		byRoot: make(map[filehash.Digest]map[string]bool),
+		dirty:  make(map[string]bool),
+		renew:  wordQueue{index: make(map[string]int)},
+		fresh:  wordQueue{index: make(map[string]int)},
+	}
+}
+
+func (s *nameSet) len() int { return s.count }
+
+func (s *nameSet) get(k nameKey) (nameRecord, bool) {
+	r, ok := s.byWord[k.word][k.root]
+	return r, ok
+}
+
+func (s *nameSet) set(k nameKey, r nameRecord) {
+	records := s.byWord[k.word]
+	if records == nil {
+		records = make(map[filehash.Digest]nameRecord)
+		s.byWord[k.word] = records
+	}
+	if _, ok := records[k.root]; !ok {
+		s.count++
+		if s.byRoot[k.root] == nil {
+			s.byRoot[k.root] = make(map[string]bool)
+		}
+		s.byRoot[k.root][k.word] = true
+	}
+	records[k.root] = r
+	s.dirty[k.word] = true
+}
+
+func (s *nameSet) del(k nameKey) {
+	records := s.byWord[k.word]
+	if _, ok := records[k.root]; !ok {
+		return
+	}
+	s.count--
+	delete(records, k.root)
+	if len(records) == 0 {
+		delete(s.byWord, k.word)
+	}
+	if words := s.byRoot[k.root]; words != nil {
+		delete(words, k.word)
+		if len(words) == 0 {
+			delete(s.byRoot, k.root)
+		}
+	}
+	s.dirty[k.word] = true
+}
+
+// deleteRoot removes every keyword record of root.
+func (s *nameSet) deleteRoot(root filehash.Digest) {
+	for word := range s.byRoot[root] {
+		s.del(nameKey{root, word})
+	}
+}
+
+// all yields every keyword record.
+func (s *nameSet) all(yield func(nameKey, nameRecord) bool) {
+	for word, records := range s.byWord {
+		for root, r := range records {
+			if !yield(nameKey{root, word}, r) {
+				return
+			}
+		}
+	}
+}
+
+// words returns the keywords of root's records.
+func (s *nameSet) words(root filehash.Digest) []string {
+	var out []string
+	for w := range s.byRoot[root] {
+		out = append(out, w)
+	}
+	return out
+}
+
+// flush brings the heaps up to date with the changed keywords.
+func (s *nameSet) flush() {
+	for word := range s.dirty {
+		var renew, fresh time.Time
+		for _, r := range s.byWord[word] {
+			switch {
+			case r.renew && (renew.IsZero() || r.at.Before(renew)):
+				renew = r.at
+			case !r.renew && (fresh.IsZero() || r.at.Before(fresh)):
+				fresh = r.at
+			}
+		}
+		s.renew.update(word, renew)
+		s.fresh.update(word, fresh)
+	}
+	clear(s.dirty)
+}
+
+// wordQueue is a min-heap of keywords by a time, ties in keyword order.
+type wordQueue struct {
+	items []wordItem
+	index map[string]int
+}
+
+type wordItem struct {
+	word string
+	at   time.Time
+}
+
+func (q *wordQueue) less(i, j int) bool {
+	a, b := q.items[i], q.items[j]
+	if c := a.at.Compare(b.at); c != 0 {
+		return c < 0
+	}
+	return a.word < b.word
+}
+
+func (q *wordQueue) swap(i, j int) {
+	q.items[i], q.items[j] = q.items[j], q.items[i]
+	q.index[q.items[i].word] = i
+	q.index[q.items[j].word] = j
+}
+
+func (q *wordQueue) up(i int) {
+	for i > 0 {
+		parent := (i - 1) / 2
+		if !q.less(i, parent) {
+			return
+		}
+		q.swap(i, parent)
+		i = parent
+	}
+}
+
+func (q *wordQueue) down(i int) {
+	for {
+		least := i
+		for _, c := range []int{2*i + 1, 2*i + 2} {
+			if c < len(q.items) && q.less(c, least) {
+				least = c
+			}
+		}
+		if least == i {
+			return
+		}
+		q.swap(i, least)
+		i = least
+	}
+}
+
+// update sets word's time; a zero time removes it.
+func (q *wordQueue) update(word string, at time.Time) {
+	i, ok := q.index[word]
+	switch {
+	case !ok && at.IsZero():
+		return
+	case !ok:
+		q.items = append(q.items, wordItem{word, at})
+		q.index[word] = len(q.items) - 1
+		q.up(len(q.items) - 1)
+	case at.IsZero():
+		last := len(q.items) - 1
+		q.swap(i, last)
+		q.items = q.items[:last]
+		delete(q.index, word)
+		if i < last {
+			q.down(i)
+			q.up(i)
+		}
+	default:
+		q.items[i].at = at
+		q.down(i)
+		q.up(i)
+	}
+}
+
+// first returns the earliest keyword not in busy. Busy keywords, at most
+// the running keyword Stores, are taken off and put back.
+func (q *wordQueue) first(busy map[string]bool) (wordItem, bool) {
+	var off []wordItem
+	defer func() {
+		for _, it := range off {
+			q.update(it.word, it.at)
+		}
+	}()
+	for len(q.items) > 0 {
+		top := q.items[0]
+		if !busy[top.word] {
+			return top, true
+		}
+		off = append(off, top)
+		q.update(top.word, time.Time{})
+	}
+	return wordItem{}, false
+}
+
 // kadPublisher is the state of Advertise's Kad publishing. mu guards every
 // field below it; jobs hold it only between their network exchanges.
 type kadPublisher struct {
@@ -99,12 +335,16 @@ type kadPublisher struct {
 
 	mu       sync.Mutex
 	families [2]*sourceFamily
-	names    map[nameKey]time.Time // next store of each keyword record
-	words    map[string]bool       // keywords a job is storing
+	names    *nameSet        // next store of each keyword record
+	words    map[string]bool // keywords a job is storing
 	nameJobs int
 	restore  restoreSchedule
-	dirty    bool
-	jobs     sync.WaitGroup
+	// peer is the own Peer the last own address change was judged by:
+	// a signal re-stores only when sourcePeer really differs from it
+	// (§10.4 Own address changed, review router 1).
+	peer  *wire.Peer
+	dirty bool
+	jobs  sync.WaitGroup
 }
 
 func (n *Node) publishFile() checkpoint.File {
@@ -123,8 +363,15 @@ type publishState struct {
 	// next one, each as uint32 Unix seconds, 0 = none: n × 16 B.
 	Sources []byte
 	// Names: per root, a count byte, then per keyword a length byte, the
-	// keyword and its next store as uint32 Unix seconds.
+	// keyword and its next store as uint32 Unix seconds. A keyword over
+	// 255 B is kept by its first 255 B.
 	Names []byte
+	// Peers: the distinct own Peers, deterministically marshalled, that
+	// the SOURCE records were last stored with; PeerOf: per root, per
+	// family, 1 + its index in Peers, 0 = not known (review router 1, 2).
+	// Both may be missing: then no Peer is known.
+	Peers  [][]byte `json:",omitempty"`
+	PeerOf []byte   `json:",omitempty"`
 }
 
 const publishStateVersion = 2
@@ -146,7 +393,14 @@ func fromSeconds(s uint32) time.Time {
 // savedTarget is what the state says of one root.
 type savedTarget struct {
 	sources [2][2]time.Time // per family: stored, due
+	peers   [2]*wire.Peer   // per family: Peer of the last store, nil = not known
 	names   map[string]time.Time
+}
+
+// name returns the saved next store of word, kept by its first 255 B.
+func (s *savedTarget) name(word string) (time.Time, bool) {
+	at, ok := s.names[word[:min(len(word), 255)]]
+	return at, ok
 }
 
 func decodePublishState(s publishState) (map[filehash.Digest]*savedTarget, bool) {
@@ -156,11 +410,26 @@ func decodePublishState(s publishState) (map[filehash.Digest]*savedTarget, bool)
 	}
 	out := make(map[filehash.Digest]*savedTarget, count)
 	names := s.Names
+	var peers []*wire.Peer
+	if len(s.PeerOf) == 2*count {
+		for _, b := range s.Peers {
+			peer := new(wire.Peer)
+			if proto.Unmarshal(b, peer) != nil {
+				peer = nil // not known: treated as another Peer
+			}
+			peers = append(peers, peer)
+		}
+	}
 	for i := range count {
 		saved := &savedTarget{names: make(map[string]time.Time)}
 		for f := range 2 {
 			at := s.Sources[16*i+8*f:]
 			saved.sources[f] = [2]time.Time{fromSeconds(binary.BigEndian.Uint32(at)), fromSeconds(binary.BigEndian.Uint32(at[4:]))}
+			if peers != nil {
+				if k := int(s.PeerOf[2*i+f]); k > 0 && k <= len(peers) {
+					saved.peers[f] = peers[k-1]
+				}
+			}
 		}
 		if len(names) < 1 {
 			return nil, false
@@ -181,7 +450,7 @@ func decodePublishState(s publishState) (map[filehash.Digest]*savedTarget, bool)
 }
 
 func newKadPublisher(n *Node, roots []filehash.Digest, report func(error), now time.Time) *kadPublisher {
-	p := &kadPublisher{n: n, names: make(map[nameKey]time.Time), words: make(map[string]bool), report: report, wake: make(chan struct{}, 1)}
+	p := &kadPublisher{n: n, names: newNameSet(), words: make(map[string]bool), report: report, wake: make(chan struct{}, 1), peer: n.sourcePeer()}
 	var saved map[filehash.Digest]*savedTarget
 	persisted := false
 	if n.config.PublishPath != "" {
@@ -217,7 +486,7 @@ func newKadPublisher(n *Node, roots []filehash.Digest, report func(error), now t
 			if s := saved[root]; s != nil {
 				// A known root keeps its deadline, also one never
 				// stored yet (review router 4).
-				t.stored, t.due = s.sources[f][0], s.sources[f][1]
+				t.stored, t.due, t.peer = s.sources[f][0], s.sources[f][1], s.peers[f]
 				if t.due.IsZero() {
 					t.due = now
 				}
@@ -246,15 +515,17 @@ func newKadPublisher(n *Node, roots []filehash.Digest, report func(error), now t
 		})
 		for i, word := range words {
 			for _, root := range byWord[word] {
-				due := spread(i, len(words))
+				r := nameRecord{at: spread(i, len(words))}
 				if s := saved[root]; s != nil {
-					if at, ok := s.names[word]; ok && !at.IsZero() {
-						due = at
+					if at, ok := s.name(word); ok && !at.IsZero() {
+						// Persisted: taken as out there, lapsing 2 h
+						// after it falls due.
+						r = nameRecord{at: at, renew: true}
 					} else {
-						due = now
+						r.at = now
 					}
 				}
-				p.names[nameKey{root, word}] = due
+				p.names.set(nameKey{root, word}, r)
 			}
 		}
 	}
@@ -277,9 +548,24 @@ func (p *kadPublisher) warn(err error) {
 // encode returns the state to save; p.mu held.
 func (p *kadPublisher) encode() publishState {
 	state := publishState{Version: publishStateVersion}
-	words := make(map[filehash.Digest][]string)
-	for k := range p.names {
-		words[k.root] = append(words[k.root], k.word)
+	peerIndex := make(map[string]byte)
+	peerOf := func(peer *wire.Peer) byte {
+		if peer == nil {
+			return 0
+		}
+		b, err := proto.MarshalOptions{Deterministic: true}.Marshal(peer)
+		if err != nil {
+			return 0
+		}
+		if k, ok := peerIndex[string(b)]; ok {
+			return k
+		}
+		if len(state.Peers) == 255 {
+			return 0
+		}
+		state.Peers = append(state.Peers, b)
+		peerIndex[string(b)] = byte(len(state.Peers))
+		return byte(len(state.Peers))
 	}
 	var roots []filehash.Digest
 	for _, t := range p.families[0].targets {
@@ -289,22 +575,32 @@ func (p *kadPublisher) encode() publishState {
 		state.Roots = append(state.Roots, root[:]...)
 		for _, fam := range p.families {
 			var stored, due time.Time
+			var peer *wire.Peer
 			if i := fam.find(kad.ID(root[:16])); i >= 0 {
-				stored, due = fam.targets[i].stored, fam.targets[i].due
+				stored, due, peer = fam.targets[i].stored, fam.targets[i].due, fam.targets[i].peer
 			}
 			state.Sources = binary.BigEndian.AppendUint32(state.Sources, unixSeconds(stored))
 			state.Sources = binary.BigEndian.AppendUint32(state.Sources, unixSeconds(due))
+			state.PeerOf = append(state.PeerOf, peerOf(peer))
 		}
-		list := words[root]
+		list := p.names.words(root)
 		slices.Sort(list)
 		list = list[:min(len(list), 255)]
 		state.Names = append(state.Names, byte(len(list)))
 		for _, w := range list {
-			w = w[:min(len(w), 255)]
-			state.Names = append(state.Names, byte(len(w)))
-			state.Names = append(state.Names, w...)
-			state.Names = binary.BigEndian.AppendUint32(state.Names, unixSeconds(p.names[nameKey{root, w}]))
+			// A keyword over 255 B is kept by its first 255 B, with its
+			// own time; newKadPublisher finds it by them (review router
+			// low: it was saved without a time and stored again at
+			// every restart).
+			r, _ := p.names.get(nameKey{root, w})
+			short := w[:min(len(w), 255)]
+			state.Names = append(state.Names, byte(len(short)))
+			state.Names = append(state.Names, short...)
+			state.Names = binary.BigEndian.AppendUint32(state.Names, unixSeconds(r.at))
 		}
+	}
+	if len(state.Peers) == 0 {
+		state.PeerOf = nil
 	}
 	return state
 }
@@ -523,7 +819,6 @@ func (p *kadPublisher) sourceJob(ctx context.Context, fam *sourceFamily, t *sour
 	}
 	p.mu.Lock()
 	seeds := slices.Clone(fam.seeds)
-	restoring := t.restore
 	p.mu.Unlock()
 	set, err := n.routing.LookupSet(ctx, request, fam.ipv6, seeds, n.kadConnect())
 	if ctx.Err() != nil {
@@ -536,6 +831,7 @@ func (p *kadPublisher) sourceJob(ctx context.Context, fam *sourceFamily, t *sour
 		more = n.further(ctx, set, request, []int{0}).tally(0)
 	}
 	now := time.Now()
+	current := n.sourcePeer()
 	p.mu.Lock()
 	p.dirty = true
 	if len(set.Closest) > 0 {
@@ -544,13 +840,10 @@ func (p *kadPublisher) sourceJob(ctx context.Context, fam *sourceFamily, t *sour
 			fam.seeds = append(fam.seeds, r.Contact)
 		}
 	}
-	switch {
-	case t.restore && !restoring:
-		// The own Peer changed while this store was out: stored again
-		// with the new one, at once.
-	case sourceSucceeded(count, more):
-		t.stored, t.due, t.own, t.restore = now, now.Add(sourceRenew), false, false
-	default:
+	if sourceSucceeded(count, more) {
+		t.own = false
+		p.stored(t, peer, current, now)
+	} else {
 		t.due, t.restore = now.Add(storeRetry), false
 	}
 	var batch []*sourceTarget
@@ -559,8 +852,55 @@ func (p *kadPublisher) sourceJob(ctx context.Context, fam *sourceFamily, t *sour
 	}
 	p.mu.Unlock()
 	if len(batch) > 0 {
-		p.batch(ctx, fam, t, batch, set, peer)
+		p.batch(ctx, fam, t, batch, set)
 	}
+}
+
+// stored records a successful store of t with peer; p.mu held. The
+// deadline runs from it (§10.4 Deadline), unless the own Peer is current
+// no longer: one that changed while the store was out (review router 2).
+// Then t goes out again with a running re-store, at once, or else starts
+// the next re-store, paced by §10.4 Own address changed.
+func (p *kadPublisher) stored(t *sourceTarget, peer, current *wire.Peer, now time.Time) {
+	t.stored, t.peer, t.due, t.restore = now, peer, now.Add(sourceRenew), false
+	if !peerChanged(peer, current) {
+		return
+	}
+	if p.restore.running {
+		t.restore, t.due = true, now
+		return
+	}
+	p.peer = current
+	p.restore.change(now)
+}
+
+// peerChanged reports an own address change between the Peer a record was
+// stored with and the current one (§10.4 Own address changed): an endpoint
+// changed, or a family gained or lost its endpoint; every relay of a
+// published list is gone; relays where there were none. A new relay list
+// that keeps one of the old relays is no change. A Peer not known (nil)
+// is taken as changed.
+func peerChanged(old, current *wire.Peer) bool {
+	if old == nil {
+		return true
+	}
+	return !bytes.Equal(old.Ep4, current.Ep4) || !bytes.Equal(old.Ep6, current.Ep6) ||
+		relaysGone(old.Relays4, current.Relays4, 16+6) || relaysGone(old.Relays6, current.Relays6, 16+18)
+}
+
+// relaysGone compares two compact relay lists of entries of size bytes.
+func relaysGone(old, current []byte, size int) bool {
+	if len(old) == 0 || len(current) == 0 {
+		return len(old) != len(current)
+	}
+	for i := 0; i+size <= len(old); i += size {
+		for j := 0; j+size <= len(current); j += size {
+			if bytes.Equal(old[i:i+size], current[j:j+size]) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // finish ends a job: release under p.mu, then wake the scheduler.
@@ -629,7 +969,7 @@ func (p *kadPublisher) pickBatch(fam *sourceFamily, primary *sourceTarget, set k
 // request with want = 0 (§10.4 step 3), and the targets short with
 // DECLINED among the answers to the further nodes, then judges each target
 // by step 4.
-func (p *kadPublisher) batch(ctx context.Context, fam *sourceFamily, primary *sourceTarget, batch []*sourceTarget, set kad.LookupResult, peer *wire.Peer) {
+func (p *kadPublisher) batch(ctx context.Context, fam *sourceFamily, primary *sourceTarget, batch []*sourceTarget, set kad.LookupResult) {
 	n := p.n
 	defer func() {
 		p.mu.Lock()
@@ -638,6 +978,9 @@ func (p *kadPublisher) batch(ctx context.Context, fam *sourceFamily, primary *so
 		}
 		p.mu.Unlock()
 	}()
+	// The own Peer is read as the batch goes out, not before the lookup:
+	// a change while the lookup ran is in it (review router 2).
+	peer := n.sourcePeer()
 	request := func(first *sourceTarget, rest []*sourceTarget) *wire.KadRequest {
 		s := &wire.Store{Source: peer}
 		names := []string{""} // entry 0 left as stored by the lookup
@@ -657,12 +1000,6 @@ func (p *kadPublisher) batch(ctx context.Context, fam *sourceFamily, primary *so
 	for _, r := range set.Closest {
 		members = append(members, r.Contact)
 	}
-	p.mu.Lock()
-	restoring := make([]bool, len(batch))
-	for i, t := range batch {
-		restoring[i] = t.restore
-	}
-	p.mu.Unlock()
 	answers := n.askAll(ctx, request(primary, batch), members)
 	if ctx.Err() != nil {
 		return
@@ -701,16 +1038,14 @@ func (p *kadPublisher) batch(ctx context.Context, fam *sourceFamily, primary *so
 		return
 	}
 	now := time.Now()
+	current := n.sourcePeer()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.dirty = true
 	for i, t := range batch {
-		if t.restore && !restoring[i] {
-			continue // the own Peer changed meanwhile: stored again at once
-		}
 		switch judgeBatch(len(members), counts[i], more[i]) {
 		case batchStored:
-			t.stored, t.due, t.restore = now, now.Add(sourceRenew), false
+			p.stored(t, peer, current, now)
 		case batchBusy:
 			// BUSY is transient: the target keeps its deadline.
 		default:
@@ -733,33 +1068,58 @@ func (p *kadPublisher) fileName(root filehash.Digest) string {
 // every record of it due within the next 2 h, so the records of one keyword
 // go out together and none lapses before the next Store (§10.3 7-day
 // records, §10.5; review router 2); p.mu held.
+//
+// Among due keywords a renewal comes first by when it falls due, 2 h
+// before it lapses; a keyword with only new records as if it lapsed 2 h
+// after it fell due, so that a bulk AddShare does not hold renewals back
+// past their end (review router low). Within the 256, too, records go by
+// that order. The heaps of p.names find the keyword without a scan of
+// every record (review router improvement); p.names flushed.
 func (p *kadPublisher) nextWord(now time.Time) (string, []nameKey) {
-	word := ""
-	var first time.Time
-	for k, at := range p.names {
-		if at.After(now) || p.words[k.word] {
-			continue
+	renew, okRenew := p.names.renew.first(p.words)
+	fresh, okFresh := p.names.fresh.first(p.words)
+	okRenew = okRenew && !renew.at.After(now)
+	okFresh = okFresh && !fresh.at.After(now)
+	var word string
+	switch {
+	case okRenew && okFresh:
+		word = renew.word
+		freshAt := fresh.at.Add(keywordRenewal)
+		if freshAt.Before(renew.at) || freshAt.Equal(renew.at) && fresh.word < renew.word {
+			word = fresh.word
 		}
-		if word == "" || at.Before(first) || at.Equal(first) && k.word < word {
-			word, first = k.word, at
-		}
-	}
-	if word == "" {
+	case okRenew:
+		word = renew.word
+	case okFresh:
+		word = fresh.word
+	default:
 		return "", nil
 	}
+	records := p.names.byWord[word]
 	var keys []nameKey
-	for k, at := range p.names {
-		if k.word == word && !at.After(now.Add(keywordRenewal)) {
-			keys = append(keys, k)
+	for root, r := range records {
+		if !r.at.After(now.Add(keywordRenewal)) {
+			keys = append(keys, nameKey{root, word})
 		}
 	}
 	slices.SortFunc(keys, func(a, b nameKey) int {
-		if c := p.names[a].Compare(p.names[b]); c != 0 {
+		if c := records[a.root].priority().Compare(records[b.root].priority()); c != 0 {
 			return c
 		}
 		return bytes.Compare(a.root[:], b.root[:])
 	})
 	return word, keys[:min(len(keys), maxAlso)]
+}
+
+// nameWorkers is how many keyword Stores may run at once: more while a due
+// renewal has waited nameBacklog, so that a backlog does not let records
+// lapse (§10.3 7-day records, review router low); p.mu held, p.names
+// flushed.
+func (p *kadPublisher) nameWorkers(now time.Time) int {
+	if r, ok := p.names.renew.first(p.words); ok && now.Sub(r.at) >= nameBacklog {
+		return nameWorkersMore
+	}
+	return nameWorkers
 }
 
 // keywordExpires is the expires to sign for records of word stored now:
@@ -768,8 +1128,9 @@ func (p *kadPublisher) nextWord(now time.Time) (string, []nameKey) {
 // 7-day records); p.mu held.
 func (p *kadPublisher) keywordExpires(word string, taken map[nameKey]bool, now time.Time) time.Time {
 	var group time.Time
-	for k, at := range p.names {
-		if k.word != word || taken[k] || at.Before(now.Add(keywordShortest-keywordRenewal)) {
+	for root, r := range p.names.byWord[word] {
+		at := r.at
+		if taken[nameKey{root, word}] || at.Before(now.Add(keywordShortest-keywordRenewal)) {
 			continue
 		}
 		if group.IsZero() || at.Before(group) {
@@ -835,19 +1196,23 @@ func (p *kadPublisher) nameJob(ctx context.Context, word string, keys []nameKey,
 			return
 		}
 	}
+	stored := make(map[nameKey]bool)
 	for i, k := range signed {
 		if retry[i] {
 			next[k] = now.Add(storeRetry)
 		} else {
 			next[k] = expires.Add(-keywordRenewal)
+			stored[k] = true
 		}
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.dirty = true
 	for k, at := range next {
-		if _, ok := p.names[k]; ok { // not removed meanwhile
-			p.names[k] = at
+		if r, ok := p.names.get(k); ok { // not removed meanwhile
+			// Stored or refused: out until expires, renewed 2 h before.
+			// A retry stays what it was: a renewal keeps its lapse.
+			p.names.set(k, nameRecord{at: at, renew: r.renew || stored[k]})
 		}
 	}
 }
@@ -883,6 +1248,7 @@ func (n *Node) judgeKeywords(ctx context.Context, set kad.LookupResult, request 
 func (p *kadPublisher) dispatch(ctx context.Context, now time.Time) {
 	n := p.n
 	held := n.unreachableSource()
+	current := n.sourcePeer()
 	var active [2]bool
 	var families []bool
 	for f, fam := range p.families {
@@ -894,16 +1260,24 @@ func (p *kadPublisher) dispatch(ctx context.Context, now time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.restore.ready(now) && !held {
-		// Own Peer changed: every SOURCE record out again, out of turn,
-		// those stored less than 2 h ago included (§10.4). A target never
-		// stored has no record with the old Peer.
-		p.restore.start()
+		// Own Peer changed: every SOURCE record stored with another Peer
+		// out again, out of turn, those stored less than 2 h ago included
+		// (§10.4). A target never stored has no record with the old Peer;
+		// one in a store now is judged when that store ends. When none
+		// differs (the Peer came back), this is no re-store: the wait
+		// does not grow (review router 1).
+		flagged := false
 		for f, fam := range p.families {
 			for _, t := range fam.targets {
-				if active[f] && !t.stored.IsZero() {
-					t.restore, t.due = true, now
+				if active[f] && !t.stored.IsZero() && peerChanged(t.peer, current) {
+					t.restore, t.due, flagged = true, now, true
 				}
 			}
+		}
+		if flagged {
+			p.restore.start()
+		} else {
+			p.restore.pending = false
 		}
 	}
 	restoring := false
@@ -937,7 +1311,8 @@ func (p *kadPublisher) dispatch(ctx context.Context, now time.Time) {
 	if len(families) == 0 {
 		return
 	}
-	for p.nameJobs < nameWorkers {
+	p.names.flush()
+	for p.nameJobs < p.nameWorkers(now) {
 		word, keys := p.nextWord(now)
 		if word == "" {
 			break
@@ -946,6 +1321,19 @@ func (p *kadPublisher) dispatch(ctx context.Context, now time.Time) {
 		p.nameJobs++
 		p.jobs.Add(1)
 		go p.nameJob(ctx, word, keys, families)
+	}
+}
+
+// ownPeer takes a signal of an own Peer change: a re-store is due only
+// when current really differs from the Peer the last change was judged by
+// (§10.4 Own address changed; review router 1: every outbound connection
+// signalled one, re-storing every SOURCE record in a burst every 4 h).
+func (p *kadPublisher) ownPeer(current *wire.Peer, now time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if peerChanged(p.peer, current) {
+		p.peer = current
+		p.restore.change(now)
 	}
 }
 
@@ -992,15 +1380,11 @@ func (p *kadPublisher) share(c shareChange, now time.Time) {
 			fam.targets = slices.Delete(fam.targets, i, i+1)
 		}
 	}
-	for k := range p.names {
-		if k.root == c.root {
-			delete(p.names, k)
-		}
-	}
+	p.names.deleteRoot(c.root)
 	if c.add && p.n.config.PublishNames {
 		if info := p.n.uploads.Info(c.root); info != nil {
 			for _, word := range publicationWords(info.Name) {
-				p.names[nameKey{c.root, word}] = now
+				p.names.set(nameKey{c.root, word}, nameRecord{at: now})
 			}
 		}
 	}
@@ -1031,9 +1415,7 @@ func (n *Node) advertiseKad(ctx context.Context, roots []filehash.Digest, shares
 		case <-ctx.Done():
 			return
 		case <-n.kadRefresh:
-			p.mu.Lock()
-			p.restore.change(time.Now())
-			p.mu.Unlock()
+			p.ownPeer(n.sourcePeer(), time.Now())
 		case <-shares.wake:
 			for _, c := range shares.take() {
 				p.share(c, time.Now())

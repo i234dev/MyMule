@@ -154,7 +154,7 @@ func TestBatchScripted(t *testing.T) {
 	for _, c := range members {
 		set.Closest = append(set.Closest, kad.Result{Contact: c, Answer: &wire.KadAnswer{Responsible: true}})
 	}
-	p.batch(ctx, fam, targets["primary"], []*sourceTarget{targets["x"], targets["z"], targets["w"], targets["q"]}, set, &wire.Peer{})
+	p.batch(ctx, fam, targets["primary"], []*sourceTarget{targets["x"], targets["z"], targets["w"], targets["q"]}, set)
 	switch {
 	case targets["x"].stored.IsZero():
 		t.Fatal("8 STORED: not stored")
@@ -166,7 +166,7 @@ func TestBatchScripted(t *testing.T) {
 		t.Fatal("3 STORED, 5 FULL: no own lookup")
 	}
 	silent.Store(true)
-	p.batch(ctx, fam, targets["primary"], []*sourceTarget{targets["y"]}, set, &wire.Peer{})
+	p.batch(ctx, fam, targets["primary"], []*sourceTarget{targets["y"]}, set)
 	if y := targets["y"]; !y.own || !y.stored.IsZero() {
 		t.Fatal("1 STORED, 1 REJECTED, 6 silent: no own lookup")
 	}
@@ -230,7 +230,8 @@ func TestKeywordGroupsPerWord(t *testing.T) {
 	p := newKadPublisher(n, roots, nil, now)
 	var first time.Time
 	count := 0
-	for k, at := range p.names {
+	for k, r := range p.names.all {
+		at := r.at
 		if k.word != "common" {
 			continue
 		}
@@ -242,6 +243,7 @@ func TestKeywordGroupsPerWord(t *testing.T) {
 		}
 		count++
 	}
+	p.names.flush()
 	word, keys := p.nextWord(first)
 	if count != 40 || word != "common" && len(keys) != 1 {
 		t.Fatal(count, word, len(keys))
@@ -251,16 +253,17 @@ func TestKeywordGroupsPerWord(t *testing.T) {
 	}
 	// Renewals of a keyword due within 2 h go together.
 	for i, root := range roots[:10] {
-		p.names[nameKey{root, "common"}] = now.Add(time.Duration(i) * 10 * time.Minute)
+		p.names.set(nameKey{root, "common"}, nameRecord{at: now.Add(time.Duration(i) * 10 * time.Minute)})
 	}
 	for _, root := range roots[10:] {
-		p.names[nameKey{root, "common"}] = now.Add(3 * 24 * time.Hour)
+		p.names.set(nameKey{root, "common"}, nameRecord{at: now.Add(3 * 24 * time.Hour)})
 	}
-	for k := range p.names {
+	for k := range p.names.all {
 		if k.word != "common" {
-			delete(p.names, k)
+			p.names.del(k)
 		}
 	}
+	p.names.flush()
 	if word, keys := p.nextWord(now); word != "common" || len(keys) != 10 {
 		t.Fatal("renewals due within 2 h", word, len(keys))
 	}
@@ -269,7 +272,7 @@ func TestKeywordGroupsPerWord(t *testing.T) {
 		t.Fatal("expires not aligned with the keyword's records:", got.Sub(now))
 	}
 	for _, root := range roots[1:] {
-		p.names[nameKey{root, "common"}] = now.Add(10 * time.Hour)
+		p.names.set(nameKey{root, "common"}, nameRecord{at: now.Add(10 * time.Hour)})
 	}
 	if got := p.keywordExpires("common", taken, now); !got.Equal(now.Add(keywordExpiry)) {
 		t.Fatal("expires under 24 h to align:", got.Sub(now))
@@ -311,7 +314,7 @@ func TestNextSourceRegions(t *testing.T) {
 func TestPublishStateCompact(t *testing.T) {
 	n, _ := testNode(t, false)
 	now := time.Unix(1_800_000_000, 0)
-	p := &kadPublisher{n: n, names: make(map[nameKey]time.Time)}
+	p := &kadPublisher{n: n, names: newNameSet()}
 	for f := range p.families {
 		p.families[f] = &sourceFamily{ipv6: f == 1, regions: map[byte]int{}}
 	}
@@ -322,7 +325,7 @@ func TestPublishStateCompact(t *testing.T) {
 			fam.targets = append(fam.targets, &sourceTarget{root: root, id: kad.ID(root[:16]), due: now.Add(time.Duration(i) * time.Second), stored: now})
 		}
 		for w := range 5 {
-			p.names[nameKey{root, fmt.Sprintf("keyword%d", w)}] = now.Add(time.Hour)
+			p.names.set(nameKey{root, fmt.Sprintf("keyword%d", w)}, nameRecord{at: now.Add(time.Hour)})
 		}
 	}
 	state := p.encode()

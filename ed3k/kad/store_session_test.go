@@ -19,8 +19,12 @@ func TestSourceStoreRate(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	dialed, node, peer := routerSession(t, ctx, true)
+	// Drain the bucket a minute ahead, so it does not refill at 200/s
+	// before the request arrives on a slow runner (CI macOS, run
+	// 50753282140): later calls with an earlier time add no tokens.
+	ahead := time.Now().Add(time.Minute)
 	for range storeRateBurst {
-		node.rate.allow(peer, wire.Kind_SOURCE, time.Now())
+		node.rate.allow(peer, wire.Kind_SOURCE, ahead)
 	}
 	target, also := ID{1}, ID{2}
 	answer := new(wire.KadAnswer)

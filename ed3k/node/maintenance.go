@@ -237,6 +237,7 @@ func (n *Node) Maintain(ctx context.Context, d Discovery) {
 		}()
 	}
 	var nextSave, nextIndex time.Time
+	var saveFailure string
 	join := joinState{delay: 5 * time.Minute}
 	retry := make(map[kad.Contact]time.Time)
 	var probes [2]probeSchedule
@@ -247,7 +248,15 @@ func (n *Node) Maintain(ctx context.Context, d Discovery) {
 		if (n.config.Index || n.router()) && !now.Before(nextIndex) {
 			// A ROUTER keeps its records over a restart too (§10.3
 			// Restart, review router 6); Close saves them once more.
-			warn(n.saveIndex())
+			// A failing save is reported once when it starts failing or
+			// fails otherwise, not at every interval (internal review 6,
+			// kad 2).
+			if err := n.saveIndex(); err == nil {
+				saveFailure = ""
+			} else if err.Error() != saveFailure {
+				saveFailure = err.Error()
+				warn(err)
+			}
 			nextIndex = now.Add(storeSaveInterval(n.config.Index))
 		}
 		n.watchNetwork(&n.netWatch, now)

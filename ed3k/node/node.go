@@ -26,9 +26,13 @@ import (
 )
 
 type Config struct {
-	LegacyUDP          func(netip.AddrPort, []byte)
-	PolicyPath         string
-	PublishNames       bool
+	LegacyUDP    func(netip.AddrPort, []byte)
+	PolicyPath   string
+	PublishNames bool
+	// PublishPath, when set, keeps the times of the Kad stores over a
+	// restart (§10.4 step 1); without it the first stores after a start
+	// are spread over 4 h.
+	PublishPath        string
 	IndexPath          string
 	Indexes            []kad.Contact
 	NetworkName        string
@@ -36,12 +40,15 @@ type Config struct {
 	Index              bool
 	Address4, Address6 netip.AddrPort
 	UploadSlots        int
-	// Router advertises ROUTER while open (§2) and serves relays then
-	// (§9.4). Experimental, off by default: a ROUTER must store every
-	// version-1 record kind, extensions' included (§10.3), which kad/
-	// does not yet do. Start refuses it unless built with the tag
-	// ed3k_router (ErrRouterUnsupported).
-	Router bool
+	// Leaf opts out of the ROUTER role. By default a node advertises
+	// ROUTER while open in ≥ 1 family (§2): it may be placed in routing
+	// tables, stores SOURCE, KEYWORD and NOTE records for the targets it is
+	// responsible for (§10.3), and offers the relay service then, setting
+	// RELAY unless out of slots (§9.4). Kinds of the optional extensions
+	// are declined as a whole (kad.declinedKind). A Leaf node, and an index
+	// node (Index, §2 and §11 Kad duty), never sets ROUTER: it uses Kad as
+	// a client only.
+	Leaf bool
 }
 
 type pendingDial struct {
@@ -54,7 +61,8 @@ type pendingDial struct {
 type Node struct {
 	inbound      map[*protocol.Session]bool
 	requests     sync.RWMutex
-	refresh      chan struct{}
+	refresh      chan struct{} // own Peer changed: the index node publisher
+	kadRefresh   chan struct{} // own Peer changed: the Kad publisher
 	relayWake    chan struct{} // a reservation ended: replace it at once (§9.4)
 	downloads    *transfer.Downloader
 	reservations []heldRelay                // relays holding our reservation by ID, newest first (§9.4)
@@ -85,9 +93,6 @@ func Start(pc net.PacketConn, key *identity.NodeKey, config Config) (*Node, erro
 	if pc == nil {
 		return nil, errors.New("ed3k node: nil UDP socket")
 	}
-	if config.Router && !routerAllowed {
-		return nil, ErrRouterUnsupported
-	}
 	config.Indexes = append([]kad.Contact(nil), config.Indexes...)
 	socket := &trackedSocket{PacketConn: pc, sent: make(map[netip.Prefix]time.Time), named: config.NetworkName != ""}
 	tr, err := transport.NewTransport(socket, key, transport.Config{LegacyUDP: config.LegacyUDP, NetworkName: config.NetworkName, Index: config.Index, KnownIndex: func(id kad.ID) bool {
@@ -97,7 +102,7 @@ func Start(pc net.PacketConn, key *identity.NodeKey, config Config) (*Node, erro
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	n := &Node{inbound: make(map[*protocol.Session]bool), refresh: make(chan struct{}, 1), relayWake: make(chan struct{}, 1), key: key, socket: socket, ctx: ctx, cancel: cancel, tr: tr, config: config,
+	n := &Node{inbound: make(map[*protocol.Session]bool), refresh: make(chan struct{}, 1), kadRefresh: make(chan struct{}, 1), relayWake: make(chan struct{}, 1), key: key, socket: socket, ctx: ctx, cancel: cancel, tr: tr, config: config,
 		id: key.NodeID(),
 		routing: kad.NewNode(kad.Config{ID: key.NodeID(), Named: config.NetworkName != "", Index: config.Index,
 			Address4: config.Address4, Address6: config.Address6}),
@@ -182,7 +187,7 @@ func (n *Node) hello(ipv6 bool) *wire.Hello {
 		local.Nat = uint32(v6.Class)
 	}
 	open := v4.Class == nat.Open || v6.Class == nat.Open
-	if n.config.Router && open {
+	if n.router() && open {
 		local.Caps |= 1 << 0 // §2: ROUTER while open in ≥ 1 family
 	}
 	if n.config.Index {
@@ -194,6 +199,10 @@ func (n *Node) hello(ipv6 bool) *wire.Hello {
 	return local
 }
 
+// router reports whether this node takes the ROUTER role while open: on by
+// default, off for an index node and for a Leaf (§2).
+func (n *Node) router() bool { return !n.config.Leaf && !n.config.Index }
+
 // servesRelay: a ROUTER offers the relay service (§9), an index node
 // offers it too (§11).
 func (n *Node) servesRelay() bool {
@@ -201,7 +210,7 @@ func (n *Node) servesRelay() bool {
 		return true
 	}
 	now := time.Now()
-	return n.config.Router && (n.observed.State(false, now).Class == nat.Open || n.observed.State(true, now).Class == nat.Open)
+	return n.router() && (n.observed.State(false, now).Class == nat.Open || n.observed.State(true, now).Class == nat.Open)
 }
 
 // advertised is the endpoint the node advertises in a family (§9.2), or

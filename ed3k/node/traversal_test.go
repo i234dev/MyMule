@@ -134,20 +134,28 @@ func TestRelaySameFamilyReservation(t *testing.T) {
 	}
 }
 
-// Review N1, §2: ROUTER while open with the opt-in, RELAY while open with
-// a free slot; never ROUTER or RELAY while not open.
+// Review N1, §2, scope gap of review 4: ROUTER by default while open, RELAY
+// while open with a free slot; never ROUTER or RELAY while not open (a
+// leaf); a Leaf opts out, an index node leaves ROUTER unset.
 func TestHelloRouterAndRelayBits(t *testing.T) {
-	router, _ := testNodeAt(t, net.IPv4(127, 0, 0, 1), Config{Router: true, Address4: netip.MustParseAddrPort("127.0.0.1:4662")})
+	router, _ := testNodeAt(t, net.IPv4(127, 0, 0, 1), Config{Address4: netip.MustParseAddrPort("127.0.0.1:4662")})
 	if caps := router.hello(false).Caps; caps&3 != 3 {
 		t.Fatalf("open router caps %b", caps)
 	}
-	closed, _ := testNodeAt(t, net.IPv4(127, 0, 0, 1), Config{Router: true})
+	closed, _ := testNodeAt(t, net.IPv4(127, 0, 0, 1), Config{})
 	if caps := closed.hello(false).Caps; caps&3 != 0 {
 		t.Fatalf("router not open set caps %b", caps)
 	}
-	leaf, _ := testNodeAt(t, net.IPv4(127, 0, 0, 1), Config{Address4: netip.MustParseAddrPort("127.0.0.1:4662")})
-	if caps := leaf.hello(false).Caps; caps&3 != 0 {
-		t.Fatalf("node without the opt-in set caps %b", caps)
+	if closed.kadRouter(false) || !router.kadRouter(false) {
+		t.Fatal("responsibility does not follow the advertised ROUTER bit")
+	}
+	leaf, _ := testNodeAt(t, net.IPv4(127, 0, 0, 1), Config{Leaf: true, Address4: netip.MustParseAddrPort("127.0.0.1:4662")})
+	if caps := leaf.hello(false).Caps; caps&3 != 0 || leaf.kadRouter(false) {
+		t.Fatalf("Leaf set caps %b", caps)
+	}
+	index, _ := testNodeAt(t, net.IPv4(127, 0, 0, 1), Config{Index: true, Address4: netip.MustParseAddrPort("127.0.0.1:4662")})
+	if caps := index.hello(false).Caps; caps&1 != 0 {
+		t.Fatalf("index node set ROUTER by default: caps %b", caps)
 	}
 }
 

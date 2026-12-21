@@ -45,7 +45,7 @@ func openRouterAt(t *testing.T, ip net.IP) (*Node, kad.Contact) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n, err := Start(pc, key, Config{NetworkName: "runtime-test", Router: true, Address4: address})
+	n, err := Start(pc, key, Config{NetworkName: "runtime-test", Address4: address})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -125,9 +125,10 @@ func TestSearchTerms(t *testing.T) {
 	}
 }
 
-func TestKeywordExpirySwitch(t *testing.T) {
-	if keywordExpiry(sevenDaySwitch.Add(-time.Second)) != 24*time.Hour || keywordExpiry(sevenDaySwitch) != 7*24*time.Hour {
-		t.Fatal("7-day switch")
+// Spec 8eddfc0 §10.3: publishers sign 7 days, no date switch.
+func TestKeywordExpirySevenDays(t *testing.T) {
+	if keywordExpiry != 7*24*time.Hour {
+		t.Fatal("keyword lifetime", keywordExpiry)
 	}
 }
 

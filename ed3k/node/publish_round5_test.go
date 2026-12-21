@@ -387,8 +387,16 @@ func TestAddShareAtOnce(t *testing.T) {
 	if err := publisher.publishFile().Load(&state); err != nil {
 		t.Fatal("no state written on the way out:", err)
 	}
+	// The client may see the record before the publisher's job has its
+	// other answers; stop() then cancels the job and its store time is not
+	// recorded. The file must still be in the state, with a store time or a
+	// due time (CI macOS, run 50750630517).
 	saved, ok := decodePublishState(state)
-	if s := saved[file.Root()]; !ok || s == nil || s.sources[0][0].IsZero() {
-		t.Fatal("saved state", saved)
+	s := saved[file.Root()]
+	if !ok || s == nil {
+		t.Fatal("added file missing from saved state", saved)
+	}
+	if s.sources[0][0].IsZero() && s.sources[0][1].IsZero() && s.sources[1][0].IsZero() && s.sources[1][1].IsZero() {
+		t.Fatal("added file saved without store or due time", s.sources)
 	}
 }

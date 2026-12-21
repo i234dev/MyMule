@@ -75,6 +75,10 @@ func run(ctx context.Context) error {
 	}
 	defer pc.Close()
 	config := node.Config{PolicyPath: filepath.Join(c.Directory, "policy.dat"), NetworkName: c.Network, Agent: "MyMule private review", Index: c.Index, Leaf: c.Leaf, PublishNames: c.PublishNames, PublishPath: filepath.Join(c.Directory, "publish.dat"), UploadSlots: 2}
+	if !c.Leaf && !c.Index {
+		// A ROUTER keeps the records it holds over a restart (§10.3 Restart).
+		config.IndexPath = filepath.Join(c.Directory, "store.dat")
+	}
 	if c.Index {
 		config.IndexPath = filepath.Join(c.Directory, "index.dat")
 		ep := netip.AddrPortFrom(c.Bind, c.TCPPort)
@@ -131,13 +135,19 @@ func run(ctx context.Context) error {
 	}
 	defer listener.Close()
 	ctx, cancel := context.WithCancel(ctx)
-	go n.Advertise(ctx, roots, func(err error) { log.Print(err) })
+	// Advertise writes its publish state on the way out: wait for it, and
+	// for Maintain, before the node closes.
+	advertised := make(chan struct{})
+	go func() {
+		defer close(advertised)
+		n.Advertise(ctx, roots, func(err error) { log.Print(err) })
+	}()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		n.Maintain(ctx, node.Discovery{Cache: filepath.Join(c.Directory, "contacts.json"), Sources: c.Sources, OnError: func(err error) { log.Print(err) }})
 	}()
-	defer func() { cancel(); <-done }()
+	defer func() { cancel(); <-done; <-advertised }()
 	srv := http.Server{Handler: bridge, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 8192, BaseContext: func(net.Listener) context.Context { return ctx }}
 	log.Printf("Local review http://%s/  ed3k:node?id=%x&ep=%s", listener.Addr(), key.NodeID(), pc.LocalAddr())
 	stop := context.AfterFunc(ctx, func() { srv.Close() })

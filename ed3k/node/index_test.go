@@ -136,6 +136,13 @@ func TestKeywordExpirySevenDays(t *testing.T) {
 // counts the requests it served.
 func fakeIndexNode(t *testing.T, answer func(*wire.KadRequest) (proto.Message, error)) (kad.Contact, *atomic.Int32) {
 	t.Helper()
+	return fakeKadNode(t, &wire.Hello{Caps: 4}, true, answer)
+}
+
+// fakeKadNode is a node with the given Hello whose KadAnswer comes from
+// answer; it counts the requests it served.
+func fakeKadNode(t *testing.T, hello *wire.Hello, index bool, answer func(*wire.KadRequest) (proto.Message, error)) (kad.Contact, *atomic.Int32) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
 	pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -147,12 +154,12 @@ func fakeIndexNode(t *testing.T, answer func(*wire.KadRequest) (proto.Message, e
 	if err != nil {
 		t.Fatal(err)
 	}
-	tr, err := transport.NewTransport(pc, key, transport.Config{NetworkName: "runtime-test", Index: true})
+	tr, err := transport.NewTransport(pc, key, transport.Config{NetworkName: "runtime-test", Index: index})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { tr.Close() })
-	listener, err := protocol.Listen(tr, &wire.Hello{Caps: 4})
+	listener, err := protocol.Listen(tr, hello)
 	if err != nil {
 		t.Fatal(err)
 	}

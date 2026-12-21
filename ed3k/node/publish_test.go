@@ -126,9 +126,10 @@ func TestKadPublishWithoutIndex(t *testing.T) {
 }
 
 // §10.4 step 1: without persisted store times the first stores spread over
-// 4 h; persisted ones keep their deadlines and a file new since then is
-// stored at once. §10.4 Deadline: a store no node answered is tried again
-// after 10 min.
+// 4 h; persisted ones keep their deadlines, those of targets not stored yet
+// included (review router 4), and only a file new since then is stored at
+// once. §10.4 Deadline: a store no node answered is tried again after 10
+// min.
 func TestKadPublishTiming(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -153,31 +154,38 @@ func TestKadPublishTiming(t *testing.T) {
 	if dues[0] != 0 || dues[1] != publishSpread/3 || dues[2] != 2*publishSpread/3 {
 		t.Fatal("first deadlines", dues)
 	}
+	want := make(map[filehash.Digest]time.Time)
 	stored := now.Add(-time.Hour)
 	for _, target := range p.families[0].targets {
+		want[target.root] = target.due.Truncate(time.Second)
 		if target.root == roots[1] {
-			target.stored = stored
+			target.stored, target.due = stored, stored.Add(sourceRenew)
+			want[target.root] = target.due.Truncate(time.Second)
 		}
 	}
 	p.dirty = true
 	p.save()
-	p = newKadPublisher(publisher, roots, nil, now)
+	later := time.Now()
+	p = newKadPublisher(publisher, roots, nil, later)
+	want[roots[3]] = later // a file new since the state was saved: at once
 	for _, target := range p.families[0].targets {
-		want := now // a file without persisted time is new: at once
-		if target.root == roots[1] {
-			want = stored.Add(sourceRenew).Truncate(time.Second)
-		}
-		if !target.due.Equal(want) {
-			t.Fatalf("%x due %v, want %v", target.id, target.due, want)
+		if !target.due.Equal(want[target.root]) {
+			t.Fatalf("%x due %v, want %v", target.id, target.due.Sub(now), want[target.root].Sub(now))
 		}
 	}
 	// The only ROUTER is gone: no node answers, again in 10 min.
 	router.Close()
 	p.families[1].targets = nil
-	before := time.Now()
-	p.sourceStep(ctx, p.families[0], before)
 	for _, target := range p.families[0].targets {
-		if target.due.Equal(before.Add(storeRetry)) {
+		if target.root != roots[3] {
+			target.due = later.Add(time.Hour)
+		}
+	}
+	before := time.Now()
+	p.step(ctx)
+	after := time.Now()
+	for _, target := range p.families[0].targets {
+		if target.root == roots[3] && !target.due.Before(before.Add(storeRetry)) && !target.due.After(after.Add(storeRetry)) {
 			return
 		}
 	}
@@ -186,9 +194,13 @@ func TestKadPublishTiming(t *testing.T) {
 
 // §10.4 Own address changed: SOURCE records out with the old Peer are
 // stored again at once, stored less than 2 h ago included; a target never
-// stored keeps its deadline.
+// stored keeps its deadline. The wait for the next re-store runs from the
+// end of this one (review router 9).
 func TestKadPublishRestore(t *testing.T) {
-	n, _ := testNodeAt(t, net.IPv4(127, 0, 0, 1), Config{Leaf: true})
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	routers := kadNetwork(t, ctx, 2)
+	n, _ := leafNode(t, ctx, Config{}, routers)
 	var roots []filehash.Digest
 	for i := range 2 {
 		file, err := transfer.IndexFile(bytes.NewReader([]byte{byte(i)}), 1, fmt.Sprintf("r%d", i))
@@ -200,12 +212,20 @@ func TestKadPublishRestore(t *testing.T) {
 	}
 	now := time.Now()
 	p := newKadPublisher(n, roots, nil, now)
+	p.families[1].targets = nil
 	fam := p.families[0]
 	fam.targets[0].stored, fam.targets[0].due = now.Add(-time.Minute), now.Add(sourceRenew)
 	fam.targets[1].due = now.Add(time.Hour)
 	p.restore.change(now)
-	p.step(t.Context())
-	if !fam.burst || fam.targets[0].due.After(time.Now()) || !fam.targets[1].due.Equal(now.Add(time.Hour)) {
-		t.Fatal("re-store after an own address change", fam.burst, fam.targets[0].due.Sub(now), fam.targets[1].due.Sub(now))
+	p.step(ctx)
+	p.dispatch(ctx, time.Now()) // sees the re-store ended
+	re := fam.targets[0]
+	// The never stored target is not re-stored; a batch may have taken it.
+	other := fam.targets[1]
+	if !re.stored.After(now) || re.restore || other.stored.IsZero() && !other.due.Equal(now.Add(time.Hour)) {
+		t.Fatal("re-store after an own address change", re.stored.Sub(now), fam.targets[1].due.Sub(now))
+	}
+	if p.restore.running || p.restore.next.Before(re.stored.Add(restoreMin)) {
+		t.Fatal("next re-store waits from", p.restore.next.Add(-restoreMin).Sub(re.stored), "before the end of this one")
 	}
 }

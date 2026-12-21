@@ -32,7 +32,10 @@ type Config struct {
 	// PublishPath, when set, keeps the times of the Kad stores over a
 	// restart (§10.4 step 1); without it the first stores after a start
 	// are spread over 4 h.
-	PublishPath        string
+	PublishPath string
+	// IndexPath, when set, keeps the records this node holds as index
+	// node or as ROUTER over a restart, each until its own end, with their
+	// site counts (§10.3 Restart). A Leaf holds none and takes no path.
 	IndexPath          string
 	Indexes            []kad.Contact
 	NetworkName        string
@@ -84,6 +87,12 @@ type Node struct {
 	traversal    traversal
 	netWatch     netWatch // used by Start, then by Maintain only
 
+	shareMu    sync.Mutex
+	shareWatch map[*shareQueue]bool // running publishers (AddShare)
+
+	seedMu sync.Mutex
+	seeds  [2][]kad.Contact // closest set of the last search lookup per family (§10.4)
+
 	mu      sync.Mutex
 	live    map[kad.Contact]*protocol.Session
 	pending map[kad.Contact]*pendingDial
@@ -125,10 +134,10 @@ func Start(pc net.PacketConn, key *identity.NodeKey, config Config) (*Node, erro
 		n.routing.Table(v6).OnOnline = func() { n.offlineEnded(v6) }
 	}
 	if config.IndexPath != "" {
-		if !config.Index {
+		if config.Leaf && !config.Index {
 			cancel()
 			tr.Close()
-			return nil, errors.New("ed3k: index path without index role")
+			return nil, errors.New("ed3k: record store path for a Leaf")
 		}
 		if err := n.routing.LoadIndex(n.indexFile(), time.Now()); err != nil {
 			cancel()
@@ -396,11 +405,28 @@ func (n *Node) familySession(ctx context.Context, contact kad.Contact) *protocol
 }
 
 // Lookup walks one address family, starting with configured or learned peers.
+// A search without seeds of its own starts also from the closest set of the
+// last search in that family (§10.4 Searching sources for many files): where
+// two targets share closest nodes, the second asks them on open connections.
 func (n *Node) Lookup(ctx context.Context, request *wire.KadRequest, ipv6 bool, seeds []kad.Contact) ([]kad.Result, error) {
-	return n.routing.Lookup(ctx, request, ipv6, seeds, func(ctx context.Context, contact kad.Contact) (*protocol.Session, func(), error) {
-		session, err := n.Connect(ctx, contact)
-		return session, nil, err
-	})
+	f := familyIndex(ipv6)
+	search := request != nil && request.Search != nil && seeds == nil
+	if search {
+		n.seedMu.Lock()
+		seeds = slices.Clone(n.seeds[f])
+		n.seedMu.Unlock()
+	}
+	results, err := n.routing.Lookup(ctx, request, ipv6, seeds, n.kadConnect())
+	if search && len(results) > 0 {
+		closest := make([]kad.Contact, 0, len(results))
+		for _, r := range results {
+			closest = append(closest, r.Contact)
+		}
+		n.seedMu.Lock()
+		n.seeds[f] = closest
+		n.seedMu.Unlock()
+	}
+	return results, err
 }
 
 // Download verifies a file block by block over an authenticated session.

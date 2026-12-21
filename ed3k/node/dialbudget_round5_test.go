@@ -1,12 +1,16 @@
 package node
 
 import (
+	"context"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 
 	"mymule/ed3k/filehash"
 	"mymule/ed3k/kad"
+	wire "mymule/ed3k/proto"
+	"mymule/ed3k/protocol"
 )
 
 // Review D1 item 3, §2.5 "Limit is per file": one file's failed dials fill
@@ -62,6 +66,33 @@ func TestDialBudgetCapPerFile(t *testing.T) {
 	}
 }
 
+// Review D1 item 2, §2.5: refused Punches count at a relay's address also
+// on a connection open before, and a relay over its limit by them is not
+// asked: 20 false peers naming one connected relay cost it 2 Punches.
+func TestDialBudgetConnectedRelayOverLimit(t *testing.T) {
+	f := newFakeNet()
+	d := f.dialer()
+	d.timing.tries = 1
+	budget, _ := newTestBudget()
+	d.budget, d.scope = budget, fileA
+	d.connected = func(kad.Contact) bool { return true }
+	f.answer = func(kad.Contact, uint64) ([]netip.AddrPort, error) {
+		return nil, &protocol.RemoteError{Code: wire.Error_NOT_FOUND}
+	}
+	for i := range 20 {
+		d.connect(t.Context(), kad.ID{0x99, byte(i)}, nil, []kad.Contact{relA})
+	}
+	if len(f.punches) != dialFileHost {
+		t.Fatalf("%d Punches to the connected relay, limit %d", len(f.punches), dialFileHost)
+	}
+	// Another file has its own count.
+	d.scope = fileB
+	d.connect(t.Context(), kad.ID{0x98}, nil, []kad.Contact{relA})
+	if len(f.punches) != dialFileHost+1 {
+		t.Fatalf("other file's Punch withheld: %d", len(f.punches))
+	}
+}
+
 // Review D1 item 6: one holder's failure stands when another holder of
 // the shared attempt cancels.
 func TestDialBudgetCancelKeepsFailure(t *testing.T) {
@@ -102,4 +133,82 @@ func TestDialBudgetWakeWhenAllClear(t *testing.T) {
 	}
 	clock.add(d.until.Sub(clock.get()))
 	mustBegin(t, b, fileA, ap("198.18.0.1:3"), 5)
+}
+
+// Review D1 item 4: a punch whose answer addresses are all over a dial
+// limit ends at once; it is no try: T is kept, not marked, and not punched
+// 3 times. Endpoints all over a limit let the relay be asked at once.
+func TestPunchAnswerAllKept(t *testing.T) {
+	f := newFakeNet()
+	d := f.dialer()
+	d.timing.answerWait = 2 * time.Second
+	d.timing.relayAfter = time.Second
+	budget, _ := newTestBudget()
+	d.budget, d.scope = budget, fileA
+	answer := ap("11.5.1.1:1")
+	direct := ap("11.7.1.1:1")
+	for i := range 2 {
+		mustBegin(t, budget, fileA, answer, byte(i)).done(false)
+		mustBegin(t, budget, fileA, direct, byte(i)).done(false)
+	}
+	f.answer = func(kad.Contact, uint64) ([]netip.AddrPort, error) { return []netip.AddrPort{answer}, nil }
+	start := time.Now()
+	_, err := d.connect(t.Context(), peer, []netip.AddrPort{direct}, []kad.Contact{relA})
+	took := time.Since(start)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := deferredUntil(err); !ok {
+		t.Fatal("not kept:", err)
+	}
+	if len(f.punches) != 1 || took > 500*time.Millisecond {
+		t.Fatalf("%d Punches in %v", len(f.punches), took)
+	}
+	if f.punches[0].at.Sub(start) > 300*time.Millisecond {
+		t.Fatalf("relay asked after %v with every endpoint over its limit", f.punches[0].at.Sub(start))
+	}
+	if d.book.marked(peer, 0, time.Now()) {
+		t.Fatal("peer marked unreachable without a try")
+	}
+	if len(f.events) != 0 {
+		t.Fatalf("%d dials over the limit", len(f.events))
+	}
+}
+
+// Review D1 item 7: an attempt restarted on the answer, whose old dial
+// then completes anyway, is a completed attempt: the restart does not dial
+// with the race over, and nothing counts as failed.
+func TestRestartAfterOldAttemptWon(t *testing.T) {
+	f := newFakeNet()
+	d := f.dialer()
+	d.timing.relayAfter = 10 * time.Millisecond
+	d.timing.tries = 1
+	budget, _ := newTestBudget()
+	d.budget, d.scope = budget, fileA
+	var mu sync.Mutex
+	calls := 0
+	d.dial = func(ctx context.Context, c kad.Contact) (*protocol.Session, bool, error) {
+		mu.Lock()
+		calls++
+		first := calls == 1
+		mu.Unlock()
+		<-ctx.Done()
+		if first {
+			return &protocol.Session{}, true, nil // completed as it was cancelled
+		}
+		return nil, false, ctx.Err()
+	}
+	f.answer = func(kad.Contact, uint64) ([]netip.AddrPort, error) { return []netip.AddrPort{ep4a}, nil }
+	s, err := d.connect(t.Context(), peer, []netip.AddrPort{ep4a}, []kad.Contact{relA})
+	if s == nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("%d dials", calls)
+	}
+	if got := budget.counted(); len(got) != 0 {
+		t.Fatalf("%d attempts counted after a completed one", len(got))
+	}
 }

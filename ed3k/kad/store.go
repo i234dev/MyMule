@@ -92,6 +92,15 @@ type storedRecord struct {
 	name              string
 	signed            *wire.Signed
 	file              *wire.FileInfo
+	// words, ext and codec are the file name's words and extension and the
+	// normalised codec, taken once when the record is stored, so a search
+	// does not split every name it passes (internal review 6, kad 1).
+	words      []string
+	ext, codec string
+	// pages are the record's places in the paging order of §10.3, taken
+	// when stored: pages[gen&1] under the secret, the other under the
+	// prior one while the target still pages by it (pageSlot).
+	pages [2][32]byte
 }
 
 func (r storedRecord) groups() addressGroups { return addressGroups{r.host, r.site, r.block} }
@@ -113,13 +122,28 @@ type recordStore struct {
 	// usage counts, per pool and per host, site and block, the records held
 	// that are not KEYWORD, and the per-key quota holds (which stand for
 	// keyword records, one each).
-	usage  map[usageKey]int
-	mu     sync.Mutex
+	usage map[usageKey]int
+	// mu is held for reading by searches, so they run side by side and a
+	// waiting Store gets in after those already running (internal review
+	// 6, kad 1).
+	mu     sync.RWMutex
 	sets   map[recordTarget]map[recordKey]storedRecord
 	count  int
+	expiry expiryHeap // an entry per record stored, by its expiry
 	secret [32]byte
 	rotate time.Time
 	swept  time.Time
+	// prior is the secret before the last rotation and gen counts the
+	// rotations. While moving, the targets held at the rotation still page
+	// by prior, except those in moved; pending lists those left to move,
+	// moveKeys the records of the one being moved (§10.3 Paging).
+	prior    [32]byte
+	gen      uint64
+	moving   bool
+	moved    map[recordTarget]bool
+	pending  []recordTarget
+	moveKeys []recordKey
+	moveMu   sync.Mutex
 	// roots lists, per keyword target, the publisher keys holding a record
 	// of each file root: the per-file places and the level size of §10.8
 	// without a pass over the target (review K27).
@@ -188,12 +212,50 @@ func (s *recordStore) init(config Config) {
 
 // set returns the records of target, dropping those expired.
 func (s *recordStore) set(target recordTarget, now time.Time) map[recordKey]storedRecord {
-	for key, record := range s.sets[target] {
-		if !now.Before(record.expires) {
-			s.remove(target, key)
+	s.expire(now)
+	return s.sets[target]
+}
+
+// expire drops the records that have expired, earliest first: a Store or
+// answer no longer walks its whole target for them, which held the store
+// for a pass over up to levelSize × 3 records per request (internal
+// review 6, kad 1).
+func (s *recordStore) expire(now time.Time) {
+	for len(s.expiry) > 0 && !now.Before(s.expiry[0].at) {
+		e := heap.Pop(&s.expiry).(expiring)
+		if r, held := s.sets[e.target][e.key]; held && !now.Before(r.expires) {
+			s.remove(e.target, e.key)
 		}
 	}
-	return s.sets[target]
+	// Each record stored pushes an entry; rebuild once stale ones dominate.
+	if len(s.expiry) > 2*s.count+1024 {
+		s.expiry = s.expiry[:0]
+		for target, set := range s.sets {
+			for key, r := range set {
+				s.expiry = append(s.expiry, expiring{r.expires, target, key})
+			}
+		}
+		heap.Init(&s.expiry)
+	}
+}
+
+type expiring struct {
+	at     time.Time
+	target recordTarget
+	key    recordKey
+}
+
+type expiryHeap []expiring
+
+func (h expiryHeap) Len() int           { return len(h) }
+func (h expiryHeap) Less(i, j int) bool { return h[i].at.Before(h[j].at) }
+func (h expiryHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *expiryHeap) Push(x any)        { *h = append(*h, x.(expiring)) }
+func (h *expiryHeap) Pop() any {
+	old := *h
+	x := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return x
 }
 
 // sweep drops expired records of every target and lapsed holds, at most
@@ -204,9 +266,7 @@ func (s *recordStore) sweep(now time.Time) {
 		return
 	}
 	s.swept = now
-	for t := range s.sets {
-		s.set(t, now)
-	}
+	s.expire(now)
 	s.pruneLedgers(now)
 }
 
@@ -290,8 +350,21 @@ func (s *recordStore) add(target recordTarget, key recordKey, r storedRecord) {
 		set = make(map[recordKey]storedRecord)
 		s.sets[target] = set
 	}
+	if target.kind == wire.Kind_KEYWORD && r.file != nil && r.words == nil {
+		r.words, r.ext = Words(r.file.Name)
+		r.codec = normalize(r.file.Codec)
+	}
+	if len(set) == 0 && s.moving {
+		s.moved[target] = true // a target new since the rotation
+	}
+	cur := s.gen & 1
+	r.pages[cur] = pageRank(target.kind, key, &s.secret)
+	if s.pageSlot(target) != cur {
+		r.pages[cur^1] = pageRank(target.kind, key, &s.prior)
+	}
 	set[key] = r
 	s.count++
+	heap.Push(&s.expiry, expiring{r.expires, target, key})
 	if target.kind != wire.Kind_KEYWORD {
 		s.adjust(poolOf(target.kind), r.groups(), 1)
 		return
@@ -317,6 +390,7 @@ func (s *recordStore) remove(target recordTarget, key recordKey) storedRecord {
 	delete(set, key)
 	if len(set) == 0 {
 		delete(s.sets, target)
+		delete(s.moved, target)
 	}
 	s.count--
 	if target.kind != wire.Kind_KEYWORD {
@@ -401,8 +475,8 @@ func (s *recordStore) putSource(target recordTarget, source *wire.Peer, name str
 // review K27). Not for a direct Store meeting a record held via signer: that
 // one credits its site (§10.7).
 func (s *recordStore) identical(target recordTarget, key recordKey, signed *wire.Signed, forwarded bool, now time.Time) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	old, held := s.sets[target][key]
 	if !held || !now.Before(old.expires) || old.signed == nil || old.forwarded && !forwarded ||
 		!bytes.Equal(old.signed.Body, signed.Body) || len(old.signed.Sigs) != len(signed.Sigs) {
@@ -422,8 +496,8 @@ func (s *recordStore) identical(target recordTarget, key recordKey, signed *wire
 // putSigned answers OLDER before any address limit and judges a renewal by
 // where the held record came from (ip-diversity.md §2.4; review K40).
 func (s *recordStore) admits(target recordTarget, key recordKey, keyed bool, ip netip.Addr, now time.Time) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if keyed {
 		if r, held := s.sets[target][key]; held && now.Before(r.expires) {
 			return true
@@ -730,46 +804,192 @@ func (s *recordStore) keepRank(target ID, root [32]byte, site netip.Prefix) [32]
 	return identity.H("ed3k v1 keep", s.secret[:], target[:], root[:], site.Addr().AsSlice(), []byte{byte(site.Bits())})
 }
 
+// rotateSecret replaces the secret every 24 h (§10.3 Paging, §10.8). The
+// targets held then page by the prior secret until moved, one at a time,
+// by searches (movePages); the next secret waits until all have moved. The
+// first call keeps the random secret the store started with.
 func (s *recordStore) rotateSecret(now time.Time) {
-	if !now.Before(s.rotate) {
-		rand.Read(s.secret[:])
+	if s.rotate.IsZero() {
 		s.rotate = now.Add(24 * time.Hour)
+	}
+	if now.Before(s.rotate) || s.moving {
+		return
+	}
+	s.prior = s.secret
+	rand.Read(s.secret[:])
+	s.gen++
+	s.rotate = now.Add(24 * time.Hour)
+	if len(s.sets) == 0 {
+		return
+	}
+	s.moving, s.moved = true, make(map[recordTarget]bool)
+	s.pending = s.pending[:0]
+	for target := range s.sets {
+		s.pending = append(s.pending, target)
 	}
 }
 
-func (s *recordStore) search(target recordTarget, q *wire.Query, answer *wire.KadAnswer, now time.Time) {
+// pageSlot is the slot of pages a target pages by.
+func (s *recordStore) pageSlot(target recordTarget) uint64 {
+	if s.moving && !s.moved[target] {
+		return (s.gen & 1) ^ 1
+	}
+	return s.gen & 1
+}
+
+// pageMoves is how many records one search moves to the new secret.
+const pageMoves = 4096
+
+// movePages moves up to pageMoves records to the current secret (§10.3:
+// "MAY move targets to a new secret one at a time: a target pages in old
+// order until its new one is complete"). Ranks are taken without the
+// store's lock, and put in under it pageMoves at a time; a target pages by
+// the new secret once all its records have it. Records stored meanwhile get
+// both ranks when stored.
+func (s *recordStore) movePages() {
+	if !s.moveMu.TryLock() {
+		return // another search moves them
+	}
+	defer s.moveMu.Unlock()
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.rotateSecret(now)
-	type ranked struct {
-		record storedRecord
-		rank   [32]byte
-	}
-	var matches []ranked
-	for _, record := range s.set(target, now) {
-		var rank [32]byte
-		switch target.kind {
-		case wire.Kind_KEYWORD:
-			if !matchesQuery(q, record.file) {
-				continue
+	gen, secret := s.gen, s.secret
+	for s.moving && len(s.moveKeys) == 0 && len(s.pending) > 0 {
+		target := s.pending[len(s.pending)-1]
+		if set := s.sets[target]; len(set) != 0 && !s.moved[target] {
+			for key := range set {
+				s.moveKeys = append(s.moveKeys, key)
 			}
-			rank = identity.H("ed3k v1 page", s.secret[:], record.root[:], record.pub[:])
-		case wire.Kind_NOTE:
-			rank = identity.H("ed3k v1 page", s.secret[:], record.pub[:])
-		case wire.Kind_SOURCE:
-			rank = identity.H("ed3k v1 page", s.secret[:], record.source.Id)
+			break
 		}
-		matches = append(matches, ranked{record, rank})
+		s.pending = s.pending[:len(s.pending)-1]
 	}
-	slices.SortFunc(matches, func(a, b ranked) int { return bytes.Compare(a.rank[:], b.rank[:]) })
-	if uint64(q.Offset) >= uint64(len(matches)) {
+	if !s.moving || len(s.moveKeys) == 0 {
+		s.moving, s.moved, s.pending = false, nil, nil
+		s.mu.Unlock()
 		return
 	}
-	matches = matches[q.Offset:]
-	answer.More = len(matches) > 100
+	target := s.pending[len(s.pending)-1]
+	keys := s.moveKeys[max(0, len(s.moveKeys)-pageMoves):]
+	s.mu.Unlock()
+	ranks := make([][32]byte, len(keys))
+	for i, key := range keys {
+		ranks[i] = pageRank(target.kind, key, &secret)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.gen != gen || !s.moving {
+		return
+	}
+	set := s.sets[target]
+	for i, key := range keys {
+		if r, held := set[key]; held {
+			r.pages[gen&1] = ranks[i]
+			set[key] = r
+		}
+	}
+	s.moveKeys = s.moveKeys[:len(s.moveKeys)-len(keys)]
+	if len(s.moveKeys) == 0 {
+		if len(set) != 0 {
+			s.moved[target] = true
+		}
+		s.pending = s.pending[:len(s.pending)-1]
+		if len(s.pending) == 0 {
+			s.moving, s.moved, s.pending, s.moveKeys = false, nil, nil, nil
+		}
+	}
+}
+
+// pageRank is a record's place in the paging order of §10.3: a keyword
+// record by its root and publisher key, a note by its publisher key, a
+// source by its node ID (the key's first 16 bytes).
+func pageRank(kind wire.Kind, key recordKey, secret *[32]byte) [32]byte {
+	switch kind {
+	case wire.Kind_SOURCE:
+		return identity.H("ed3k v1 page", secret[:], key.pub[:16])
+	case wire.Kind_KEYWORD:
+		return identity.H("ed3k v1 page", secret[:], key.root[:], key.pub[:])
+	}
+	return identity.H("ed3k v1 page", secret[:], key.pub[:])
+}
+
+// Paging bounds (§10.3 Paging; pages asked of one node are local policy).
+const (
+	pageSize = 100
+	// maxPaged records of a target are paged: a search with a higher
+	// offset gets none, so the records a search keeps are bounded.
+	maxPaged = 5000
+)
+
+// paged is a record taking part in a search: its place and key.
+type paged struct {
+	rank [32]byte
+	key  recordKey
+}
+
+// pageHeap keeps the matches of lowest rank, the highest on top.
+type pageHeap []paged
+
+func (h pageHeap) Len() int           { return len(h) }
+func (h pageHeap) Less(i, j int) bool { return bytes.Compare(h[i].rank[:], h[j].rank[:]) > 0 }
+func (h pageHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *pageHeap) Push(x any)        { *h = append(*h, x.(paged)) }
+func (h *pageHeap) Pop() any {
+	old := *h
+	x := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return x
+}
+
+// search answers a page of a target's records (§10.3 Paging). The store is
+// held for reading only, so searches run side by side and a Store waits for
+// at most those already running; each search does a bounded pass: names
+// split and ranks computed when stored, only matches ranked, and only the
+// offset+101 lowest kept (internal review 6, kad 1). Expired records are left
+// out, not dropped: the sweep and the next Store drop them.
+func (s *recordStore) search(target recordTarget, q *wire.Query, answer *wire.KadAnswer, now time.Time) {
+	s.mu.RLock()
+	rotate, moving := !now.Before(s.rotate), s.moving
+	s.mu.RUnlock()
+	if rotate {
+		s.mu.Lock()
+		s.rotateSecret(now)
+		moving = s.moving
+		s.mu.Unlock()
+	}
+	if moving {
+		s.movePages()
+	}
+	if q.Offset >= maxPaged {
+		return
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	set := s.sets[target]
+	slot := s.pageSlot(target)
+	keep := int(q.Offset) + pageSize + 1
+	top := make(pageHeap, 0, min(keep, len(set)))
+	for key, record := range set {
+		if !now.Before(record.expires) ||
+			target.kind == wire.Kind_KEYWORD && (record.file == nil || !matchesRecord(q, record.file, record.words, record.ext, record.codec)) {
+			continue
+		}
+		switch {
+		case len(top) < keep:
+			heap.Push(&top, paged{record.pages[slot], key})
+		case bytes.Compare(record.pages[slot][:], top[0].rank[:]) < 0:
+			top[0] = paged{record.pages[slot], key}
+			heap.Fix(&top, 0)
+		}
+	}
+	slices.SortFunc(top, func(a, b paged) int { return bytes.Compare(a.rank[:], b.rank[:]) })
+	if int(q.Offset) >= len(top) {
+		return
+	}
+	page := top[q.Offset:]
+	answer.More = len(page) > pageSize && int(q.Offset)+pageSize < maxPaged
 	keys := make(map[[32]byte]uint32)
-	for _, item := range matches[:min(100, len(matches))] {
-		record := item.record
+	for _, item := range page[:min(pageSize, len(page))] {
+		record := set[item.key]
 		if record.source != nil {
 			answer.Sources = append(answer.Sources, record.source)
 			answer.FileNames = append(answer.FileNames, record.name)
@@ -791,11 +1011,17 @@ func (s *recordStore) search(target recordTarget, q *wire.Query, answer *wire.Ka
 }
 
 func matchesQuery(q *wire.Query, f *wire.FileInfo) bool {
+	words, ext := Words(f.Name)
+	return matchesRecord(q, f, words, ext, normalize(f.Codec))
+}
+
+// matchesRecord is matchesQuery with the name's words and extension and
+// the normalised codec already taken.
+func matchesRecord(q *wire.Query, f *wire.FileInfo, words []string, ext, codec string) bool {
 	if f.Size < q.MinSize || q.MaxSize != 0 && f.Size > q.MaxSize || f.Sources < q.MinSources ||
-		f.Duration < q.MinDuration || f.Bitrate < q.MinBitrate || q.Codec != "" && normalize(f.Codec) != q.Codec {
+		f.Duration < q.MinDuration || f.Bitrate < q.MinBitrate || q.Codec != "" && codec != q.Codec {
 		return false
 	}
-	words, ext := Words(f.Name)
 	if (q.Ext != "" || len(q.Exts) > 0) && (ext == "" || q.Ext != ext && !slices.Contains(q.Exts, ext)) {
 		return false
 	}

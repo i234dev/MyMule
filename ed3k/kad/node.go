@@ -43,7 +43,9 @@ type Node struct {
 	indexes indexClient
 	dialIn  dialInChecks
 	rate    storeRate
-	refresh chan struct{} // bounds the refresh lookups running at once
+	// searches bounds the searches run against the store (§10.3).
+	searches storeRate
+	refresh  chan struct{} // bounds the refresh lookups running at once
 }
 
 // SetRouter supplies whether this node is a ROUTER that is open in a family
@@ -70,6 +72,7 @@ func NewNode(config Config) *Node {
 	}
 	node.records.init(config)
 	node.rate.index = config.Index
+	node.searches.index, node.searches.search = config.Index, true
 	node.refresh = make(chan struct{}, refreshLookups)
 	if !config.Index {
 		node.records.far = node.farFunc
@@ -196,6 +199,11 @@ func (n *Node) answer(session *protocol.Session, r *wire.KadRequest, encoded sig
 		}
 		answer.Results = results
 	case r.Search != nil:
+		// Searches per address and kind are bounded; beyond, Error{BUSY}
+		// with retry_after (§10.3; internal review 6, kad 1).
+		if wait := n.searches.take(peer.Addr(), r.Kind, now); wait > 0 {
+			return nil, &protocol.RemoteError{Code: wire.Error_BUSY, RetryAfter: (wait + time.Second - 1).Truncate(time.Second)}
+		}
 		n.records.search(recordTarget{target, r.Kind}, r.Search, answer, now)
 	}
 	return answer, nil
@@ -401,9 +409,20 @@ func (n *Node) storeSource(session *protocol.Session, r *wire.KadRequest, now ti
 	results := make([]wire.StoreResult, 1+len(r.Store.Also)/16)
 	observed, err := endpoint.UDP(session.RemoteAddr())
 	source, ok := n.source(session.PeerNodeID(), r.Store.Source, observed)
+	own, adopted, positioned := n.ownPosition(session)
 	for i := range results {
-		if err != nil || !ok || i > 256 {
+		// At most 256 records per Store, every one after the 256th
+		// REJECTED (§10.3): targets 0 to 255 (internal review 6, kad low).
+		if err != nil || !ok || i >= 256 {
 			results[i] = wire.StoreResult_REJECTED
+			continue
+		}
+		// Each target is a record stored: one sender's SOURCE records are
+		// bounded per second like its signed ones (§10.3; internal review 5,
+		// item 2), before the zone is judged, so a sender over its rate
+		// costs no table walk (internal review 6, kad low).
+		if !n.rate.allow(observed.Addr(), wire.Kind_SOURCE, now) {
+			results[i] = wire.StoreResult_BUSY
 			continue
 		}
 		target := ID(r.Target)
@@ -411,17 +430,10 @@ func (n *Node) storeSource(session *protocol.Session, r *wire.KadRequest, now ti
 			target = ID(r.Store.Also[16*(i-1) : 16*i])
 			// Each also target is a store of its own: one outside the zone
 			// is FAR (§10.3, review K20).
-			if own, adopted, ok := n.ownPosition(session); !ok || !n.responsible(target, observed.Addr().Is6(), own, adopted) {
+			if !positioned || !n.responsible(target, observed.Addr().Is6(), own, adopted) {
 				results[i] = wire.StoreResult_FAR
 				continue
 			}
-		}
-		// Each target is a record stored: one sender's SOURCE records are
-		// bounded per second like its signed ones (§10.3; internal review 5,
-		// item 2).
-		if !n.rate.allow(observed.Addr(), wire.Kind_SOURCE, now) {
-			results[i] = wire.StoreResult_BUSY
-			continue
 		}
 		var name string
 		if i < len(r.Store.FileNames) {

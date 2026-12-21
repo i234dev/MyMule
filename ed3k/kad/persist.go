@@ -50,8 +50,9 @@ func (n *Node) SaveIndex(file checkpoint.File, now time.Time) error {
 	s := &n.records
 	s.mu.Lock()
 	rows := make([]savedRecord, 0, s.count)
-	for target := range s.sets {
-		for _, r := range s.set(target, now) {
+	s.expire(now)
+	for target, set := range s.sets {
+		for _, r := range set {
 			var msg proto.Message = r.signed
 			if r.source != nil {
 				msg = r.source
@@ -105,7 +106,8 @@ func (n *Node) LoadIndex(file checkpoint.File, now time.Time) error {
 	cfg := n.config
 	cfg.MaxRecords = capacity
 	tmp := NewNode(cfg)
-	tmp.records.secret, tmp.records.rotate = n.records.secret, n.records.rotate
+	// A fresh store, not moving pages: every rank is taken under this secret.
+	tmp.records.secret, tmp.records.rotate, tmp.records.gen = n.records.secret, n.records.rotate, n.records.gen
 	for _, r := range state.Records {
 		if tmp.records.count >= capacity {
 			break
@@ -170,6 +172,7 @@ func (n *Node) LoadIndex(file checkpoint.File, now time.Time) error {
 	}
 	n.records.sets, n.records.count, n.records.usage, n.records.roots = t.sets, t.count, t.usage, t.roots
 	n.records.ledgers, n.records.files, n.records.lapse, n.records.ledgerCount = t.ledgers, t.files, t.lapse, t.ledgerCount
+	n.records.expiry = t.expiry
 	return nil
 }
 

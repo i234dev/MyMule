@@ -116,24 +116,89 @@ func TestEvictScanComputesZoneOnce(t *testing.T) {
 	}
 }
 
-// Review K27: a host is held to a rate of records per kind.
+// Review K27: a host is held to a rate of records per kind. A host not seen
+// before starts with a small burst, which grows to the full one while it is
+// quiet (internal review 6, kad 3).
 func TestStoreRatePerHostAndKind(t *testing.T) {
 	var r storeRate
 	now := time.Now()
 	ip := netip.MustParseAddr("8.8.8.8")
-	for i := range storeRateBurst {
-		if !r.allow(ip, wire.Kind_KEYWORD, now) {
-			t.Fatal("refused within the burst", i)
+	spend := func(at time.Time) (n int) {
+		for r.allow(ip, wire.Kind_KEYWORD, at) {
+			n++
 		}
+		return n
 	}
-	if r.allow(ip, wire.Kind_KEYWORD, now) {
-		t.Fatal("burst exceeded")
+	if n := spend(now); n != storeRateStart {
+		t.Fatal("a new host's burst:", n)
 	}
-	if !r.allow(ip, wire.Kind_NOTE, now) || !r.allow(netip.MustParseAddr("8.8.8.9"), wire.Kind_KEYWORD, now) {
+	if !r.allow(ip, wire.Kind_NOTE, now) || !r.allow(netip.MustParseAddr("8.8.4.4"), wire.Kind_KEYWORD, now) {
 		t.Fatal("another kind or host refused")
 	}
 	if !r.allow(ip, wire.Kind_KEYWORD, now.Add(time.Second)) {
 		t.Fatal("rate not refilled")
+	}
+	quiet := now.Add(time.Minute)
+	if n := spend(quiet); n != storeRateBurst {
+		t.Fatal("a quiet host's burst:", n)
+	}
+}
+
+// Internal review 6, kad 3: the /64s of one /48 share their site's
+// bucket, the /48s of one /32 their block's, so new addresses there gain
+// nothing beyond them.
+func TestStoreRatePerSiteAndBlock(t *testing.T) {
+	var r storeRate
+	now := time.Now()
+	taken := 0
+	for i := range 1000 {
+		ip := netip.AddrFrom16([16]byte{0x20, 1, 0x0d, 0xb8, 0, 1, byte(i >> 8), byte(i), 15: 1})
+		for r.allow(ip, wire.Kind_KEYWORD, now) {
+			taken++
+		}
+	}
+	if taken != siteRate*storeRateStart {
+		t.Fatal("records taken from one site's /64s:", taken)
+	}
+	taken = 0
+	for i := range 1000 {
+		ip := netip.AddrFrom16([16]byte{0x20, 1, 0x0d, 0xb9, byte(i >> 8), byte(i), 15: 1})
+		for r.allow(ip, wire.Kind_KEYWORD, now) {
+			taken++
+		}
+	}
+	if taken != blockRate*storeRateStart {
+		t.Fatal("records taken from one block's /48s:", taken)
+	}
+}
+
+// Internal review 6, kad 3: a full table never forgets a drained bucket,
+// so its address does not come back with a full one; addresses without a
+// bucket share one meanwhile.
+func TestStoreRateKeepsDrainedBuckets(t *testing.T) {
+	var r storeRate
+	now := time.Now()
+	drained := netip.MustParseAddr("8.8.8.8")
+	for r.allow(drained, wire.Kind_KEYWORD, now) {
+	}
+	for i := range 2 * maxRateBuckets {
+		ip := netip.AddrFrom4([4]byte{byte(10 + i>>16), byte(i >> 8), byte(i), 1})
+		for r.allow(ip, wire.Kind_KEYWORD, now) {
+		}
+	}
+	for level, size := range r.sizes {
+		if size > maxRateBuckets {
+			t.Fatal("level", level, "holds", size)
+		}
+	}
+	later := now.Add(2 * time.Second) // within the 10 s a drained bucket takes to fill
+	if n := func() (n int) {
+		for r.allow(drained, wire.Kind_KEYWORD, later) {
+			n++
+		}
+		return n
+	}(); n > 2*storeRatePerSecond {
+		t.Fatal("a drained host took", n)
 	}
 }
 

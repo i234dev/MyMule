@@ -349,12 +349,15 @@ func (n *Node) Connect(ctx context.Context, contact kad.Contact) (*protocol.Sess
 	cancel()
 	if dial.err == nil {
 		now := time.Now()
+		// Only a report that changed the adopted endpoint or address is an
+		// own address change (§9.2, §10.4); Observe is false for the many
+		// that confirm it (review router 1).
 		if n.observed.Observe(dial.session, now) {
 			status := n.observed.State(contact.Endpoint.Addr().Is6(), now)
 			if status.Endpoint.IsValid() {
 				n.routing.Table(contact.Endpoint.Addr().Is6()).SetAddress(status.Endpoint)
-				n.refreshShares()
 			}
+			n.refreshShares()
 		}
 		n.routing.Table(contact.Endpoint.Addr().Is6()).ObserveOutbound(dial.session, now)
 	}

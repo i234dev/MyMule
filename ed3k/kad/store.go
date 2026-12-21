@@ -28,18 +28,19 @@ import (
 // (docs/store-eviction.md §5), so in a small network a large honest
 // publisher is not refused while the node has room. An index node holds
 // every target, so it MUST bound them always (§11): up to indexHostRecords
-// per host, as the reference index, and is sized larger from memory.
+// per host, as the reference index, and is sized larger from memory (1/8
+// of it, or 524,288 records where memory is not read).
 const (
 	minStoreRecords  = 32768
 	maxStoreRecords  = 1 << 22
-	recordMemory     = 2048 // bytes one held record may take, maps included
-	storeMemory      = 32   // a router's store takes at most 1/32 of the memory
-	indexMemory      = 8    // an index node's at most 1/8
-	minIndexRecords  = 1 << 19
-	indexHostRecords = 100000 // records one host may hold at an index node
-	hostShare        = 16     // at a router a host address holds at most 1/16 of capacity
-	siteShare        = 8      // a site at most 1/8
-	blockShare       = 4      // a block (/16, /32) at most 1/4
+	recordMemory     = 2048    // bytes one held record may take, maps included
+	storeMemory      = 32      // a router's store takes at most 1/32 of the memory
+	indexMemory      = 8       // an index node's at most 1/8
+	minIndexRecords  = 1 << 19 // an index node's store where memory is not read
+	indexHostRecords = 100000  // records one host may hold at an index node
+	hostShare        = 16      // at a router a host address holds at most 1/16 of capacity
+	siteShare        = 8       // a site at most 1/8
+	blockShare       = 4       // a block (/16, /32) at most 1/4
 	sweepPause       = 10 * time.Second
 )
 
@@ -132,15 +133,15 @@ func storeCapacity(configured int, index bool) int {
 	if configured > 0 {
 		return configured
 	}
-	share, least := uint64(storeMemory), uint64(minStoreRecords)
+	share, unknown := uint64(storeMemory), 2*minStoreRecords
 	if index {
-		share, least = indexMemory, minIndexRecords
+		share, unknown = indexMemory, minIndexRecords
 	}
 	memory := systemMemory()
 	if memory == 0 {
-		return int(2 * least)
+		return unknown
 	}
-	return int(min(max(memory/share/recordMemory, least), maxStoreRecords))
+	return int(min(max(memory/share/recordMemory, minStoreRecords), maxStoreRecords))
 }
 
 // Level sizes of §10.8: the initial 100,000 at a Kad router; at an index

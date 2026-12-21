@@ -54,8 +54,10 @@ func (b *dialBudget) counted() []dialAttempt {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	var out []dialAttempt
-	for _, a := range b.attempts {
-		out = append(out, *a)
+	for _, list := range b.hosts {
+		for _, a := range list {
+			out = append(out, *a)
+		}
 	}
 	return out
 }

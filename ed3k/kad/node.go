@@ -250,9 +250,16 @@ func (n *Node) storeRecords(session *protocol.Session, r *wire.KadRequest, encod
 	if len(s.Signer) != 0 {
 		pub = s.Signer
 	}
-	peer, _ := endpoint.UDP(session.RemoteAddr())
+	peer, err := endpoint.UDP(session.RemoteAddr())
+	// A peer reached over an address not acceptable in this network (a LAN
+	// peer over a private address on the public network) stores no record
+	// (ip-diversity.md §1, Protocol.md §8.2 (8)); SOURCE checks it in source.
+	acceptable := err == nil && endpoint.Allowed(peer, n.config.Named)
 	forwarded := len(s.Signer) != 0
 	signed := func(record *wire.Signed, original []byte) wire.StoreResult {
+		if !acceptable {
+			return wire.StoreResult_REJECTED
+		}
 		return n.storeSigned(r, pub, peer.Addr(), forwarded, record, original, now)
 	}
 	for i, record := range s.Files {

@@ -36,6 +36,36 @@ func TestSourceStoreRate(t *testing.T) {
 	}
 }
 
+// Internal review 5, unsure item: a peer reached over a private address on
+// the public network (a LAN peer) stores no record (ip-diversity.md §1,
+// Protocol.md §8.2 (8)); in a named network it does.
+func TestLANPeerStoresNoSignedRecord(t *testing.T) {
+	for _, named := range []bool{false, true} {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		dialed, node, _ := routerSession(t, ctx, named)
+		key := node.testClientKey
+		target := KeywordTarget("example", 0)
+		now := time.Now()
+		signed, err := SignRecord(key, wire.Kind_KEYWORD, target, 0, &wire.Record{Expires: uint64(now.Add(48 * time.Hour).Unix()),
+			File: &wire.FileInfo{Name: "example.txt", Root: make([]byte, 32), Size: 1}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		answer := new(wire.KadAnswer)
+		if err := dialed.Request(ctx, &wire.KadRequest{Target: target[:], Kind: wire.Kind_KEYWORD, Store: &wire.Store{Files: []*wire.Signed{signed}}}, answer, true); err != nil {
+			t.Fatal(err)
+		}
+		want := wire.StoreResult_REJECTED
+		if named {
+			want = wire.StoreResult_STORED
+		}
+		if !answer.Responsible || len(answer.Results) > 1 || len(answer.Results) == 1 && answer.Results[0] != want || len(answer.Results) == 0 && want != wire.StoreResult_STORED {
+			t.Fatalf("named %v: %v", named, answer)
+		}
+		cancel()
+	}
+}
+
 // routerSession returns a session dialled from a loopback address to a Kad
 // router whose adopted address is public, the node and the dialler's
 // address.

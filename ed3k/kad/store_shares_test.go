@@ -216,17 +216,28 @@ func TestLevelSizePerRole(t *testing.T) {
 	}
 }
 
-// Review K44: an index node takes a client's records at a wider rate.
+// Review K44: an index node takes a client's records at a wider rate: a
+// client's 50,000 records within some 25 s, where a router takes minutes.
+// A new host starts with a smaller burst (internal review 6, kad 3).
 func TestIndexStoreRateWider(t *testing.T) {
-	r := storeRate{index: true}
 	now := time.Now()
 	ip := netip.MustParseAddr("8.8.8.8")
-	for i := range 50000 {
-		if !r.allow(ip, wire.Kind_KEYWORD, now) {
-			t.Fatal("index refused within 50,000 records", i)
+	within := func(r *storeRate, records int, span time.Duration) bool {
+		taken := 0
+		for at := now; !at.After(now.Add(span)) && taken < records; at = at.Add(100 * time.Millisecond) {
+			for taken < records && r.allow(ip, wire.Kind_KEYWORD, at) {
+				taken++
+			}
 		}
+		return taken == records
 	}
-	if n := NewNode(Config{Index: true}); !n.rate.index {
+	if !within(&storeRate{index: true}, 50000, 30*time.Second) {
+		t.Fatal("index took fewer than 50,000 records in 30 s")
+	}
+	if within(&storeRate{}, 50000, 30*time.Second) {
+		t.Fatal("router took an index node's rate")
+	}
+	if n := NewNode(Config{Index: true}); !n.rate.index || !n.searches.index || !n.searches.search {
 		t.Fatal("index node without the index rate")
 	}
 }

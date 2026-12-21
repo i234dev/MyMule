@@ -57,3 +57,27 @@ func TestPrivateStateBinding(t *testing.T) {
 		reject(t, f)
 	})
 }
+
+// A purpose whose state grows with a capacity sizes its own limit
+// (internal review 6, kad 2): over it, nothing is saved or loaded.
+func TestMaxSize(t *testing.T) {
+	key, err := identity.GenerateNodeKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := File{Key: key, Network: "local", Purpose: "kad-index", Path: filepath.Join(t.TempDir(), "state"), MaxSize: 1000}
+	if err := f.SaveBytes(make([]byte, 1000)); !errors.Is(err, ErrTooLarge) || !errors.Is(err, ErrInvalid) {
+		t.Fatal("saved over the limit:", err)
+	}
+	data := []byte("binary state")
+	if err := f.SaveBytes(data); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := f.LoadBytes(); err != nil || string(got) != string(data) {
+		t.Fatal(got, err)
+	}
+	f.MaxSize = 70
+	if _, err := f.LoadBytes(); !errors.Is(err, ErrInvalid) {
+		t.Fatal("loaded over the limit:", err)
+	}
+}

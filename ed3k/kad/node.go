@@ -409,6 +409,13 @@ func (n *Node) storeSource(session *protocol.Session, r *wire.KadRequest, now ti
 				continue
 			}
 		}
+		// Each target is a record stored: one sender's SOURCE records are
+		// bounded per second like its signed ones (§10.3; internal review 5,
+		// item 2).
+		if !n.rate.allow(observed.Addr(), wire.Kind_SOURCE, now) {
+			results[i] = wire.StoreResult_BUSY
+			continue
+		}
 		var name string
 		if i < len(r.Store.FileNames) {
 			name = r.Store.FileNames[i]

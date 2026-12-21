@@ -75,6 +75,10 @@ func run(ctx context.Context) error {
 	}
 	defer pc.Close()
 	config := node.Config{PolicyPath: filepath.Join(c.Directory, "policy.dat"), NetworkName: c.Network, Agent: "MyMule private review", Index: c.Index, Leaf: c.Leaf, PublishNames: c.PublishNames, PublishPath: filepath.Join(c.Directory, "publish.dat"), UploadSlots: 2}
+	if !c.Leaf && !c.Index {
+		// A ROUTER keeps the records it holds over a restart (§10.3 Restart).
+		config.IndexPath = filepath.Join(c.Directory, "store.dat")
+	}
 	if c.Index {
 		config.IndexPath = filepath.Join(c.Directory, "index.dat")
 		ep := netip.AddrPortFrom(c.Bind, c.TCPPort)

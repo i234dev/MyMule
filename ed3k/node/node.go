@@ -32,7 +32,10 @@ type Config struct {
 	// PublishPath, when set, keeps the times of the Kad stores over a
 	// restart (§10.4 step 1); without it the first stores after a start
 	// are spread over 4 h.
-	PublishPath        string
+	PublishPath string
+	// IndexPath, when set, keeps the records this node holds as index
+	// node or as ROUTER over a restart, each until its own end, with their
+	// site counts (§10.3 Restart). A Leaf holds none and takes no path.
 	IndexPath          string
 	Indexes            []kad.Contact
 	NetworkName        string
@@ -125,10 +128,10 @@ func Start(pc net.PacketConn, key *identity.NodeKey, config Config) (*Node, erro
 		n.routing.Table(v6).OnOnline = func() { n.offlineEnded(v6) }
 	}
 	if config.IndexPath != "" {
-		if !config.Index {
+		if config.Leaf && !config.Index {
 			cancel()
 			tr.Close()
-			return nil, errors.New("ed3k: index path without index role")
+			return nil, errors.New("ed3k: record store path for a Leaf")
 		}
 		if err := n.routing.LoadIndex(n.indexFile(), time.Now()); err != nil {
 			cancel()

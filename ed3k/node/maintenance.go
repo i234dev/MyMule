@@ -244,9 +244,11 @@ func (n *Node) Maintain(ctx context.Context, d Discovery) {
 	defer tick.Stop()
 	for ctx.Err() == nil {
 		now := time.Now()
-		if n.config.Index && !now.Before(nextIndex) {
+		if (n.config.Index || n.router()) && !now.Before(nextIndex) {
+			// A ROUTER keeps its records over a restart too (§10.3
+			// Restart, review router 6); Close saves them once more.
 			warn(n.saveIndex())
-			nextIndex = now.Add(time.Minute)
+			nextIndex = now.Add(storeSaveInterval(n.config.Index))
 		}
 		n.watchNetwork(&n.netWatch, now)
 		count := 0
@@ -285,4 +287,15 @@ func (n *Node) Maintain(ctx context.Context, d Discovery) {
 			}
 		}
 	}
+}
+
+// storeSaveInterval is how often Maintain writes the held records: every
+// minute at an index node, every 10 min at a ROUTER, whose store is the
+// larger share of the network's and whose records a few minutes' loss on a
+// crash costs only redundancy (K = 10 nodes hold each).
+func storeSaveInterval(index bool) time.Duration {
+	if index {
+		return time.Minute
+	}
+	return 10 * time.Minute
 }

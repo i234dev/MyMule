@@ -33,6 +33,7 @@ type dialTiming struct {
 	tries       int
 	mark        time.Duration
 	gather      time.Duration // sources of one download waited for after the first answered (review N30)
+	deferPoll   time.Duration // a source kept by a dial limit is looked at again at least this often (ip-diversity.md §2.5)
 }
 
 var defaultTiming = dialTiming{
@@ -45,6 +46,7 @@ var defaultTiming = dialTiming{
 	tries:       3,
 	mark:        30 * time.Minute,
 	gather:      15 * time.Second,
+	deferPoll:   time.Minute,
 }
 
 // traversal holds the NAT traversal state of a node (§8.3, §9.5).
@@ -58,6 +60,12 @@ type traversal struct {
 	local      [2]uint64                // local address changes by family
 	routes     map[kad.ID][]kad.Contact // relays of recent sources, for redials
 	socket     [2]netip.AddrPort        // socket's address by family (§9.2)
+
+	// budget holds the dial limits of ip-diversity.md §2.5 (review D1).
+	budget dialBudget
+	// dialed, when set (tests), sees every address the dial race or a
+	// relay connection actually dials.
+	dialed func(kad.Contact)
 }
 
 type punchMark struct {
@@ -71,6 +79,7 @@ func (t *traversal) init(ctx context.Context, probes <-chan transport.Probe, nam
 	t.marks = make(map[kad.ID]punchMark)
 	t.retryAfter = make(map[[2]kad.ID]time.Time)
 	t.routes = make(map[kad.ID][]kad.Contact)
+	t.budget.exemptPrivate = named
 }
 
 func (t *traversal) marked(id kad.ID, own uint64, now time.Time) bool {
@@ -169,28 +178,54 @@ type dialer struct {
 	named    bool
 	book     *traversal
 	own      func() uint64
+	// budget and scope apply the dial limits of ip-diversity.md §2.5 to
+	// every address dialled: endpoints, answer and PROBE addresses, and
+	// relays. connected reports a usable connection to a contact already
+	// open, which is no dial. nil budget: no limits.
+	budget    *dialBudget
+	scope     dialScope
+	connected func(kad.Contact) bool
 }
 
-func (n *Node) dialer() *dialer {
+// dialer dials for a node rather than a file: only the over-all-files row
+// of the dial limits applies (ip-diversity.md §2.5).
+func (n *Node) dialer() *dialer { return n.dialerFor(dialScope{}) }
+
+func (n *Node) dialerFor(scope dialScope) *dialer {
 	return &dialer{
 		timing: n.traversal.timing,
 		dial:   n.dialOwned,
 		punch: func(ctx context.Context, relay kad.Contact, target kad.ID, nonce uint64) ([]netip.AddrPort, error) {
+			if hook := n.traversal.dialed; hook != nil {
+				hook(relay)
+			}
 			connect, cancel := context.WithTimeout(ctx, n.traversal.timing.relayDial)
 			s, err := n.Connect(connect, relay)
 			cancel()
 			if err != nil {
-				return nil, err
+				return nil, &relayConnectError{err}
 			}
 			return n.relays.Punch(ctx, s, target, nonce)
 		},
-		expect:   func(nonce uint64) (<-chan transport.Probe, func(), bool) { return n.traversal.inbox.Expect(nonce, 8) },
-		drop:     n.dropLoser,
-		answered: n.socket.dialAnswered,
-		named:    n.config.NetworkName != "",
-		book:     &n.traversal,
-		own:      n.ownAddress,
+		expect:    func(nonce uint64) (<-chan transport.Probe, func(), bool) { return n.traversal.inbox.Expect(nonce, 8) },
+		drop:      n.dropLoser,
+		answered:  n.socket.dialAnswered,
+		named:     n.config.NetworkName != "",
+		book:      &n.traversal,
+		own:       n.ownAddress,
+		budget:    &n.traversal.budget,
+		scope:     scope,
+		connected: n.connectedTo,
 	}
+}
+
+// connectedTo reports a usable connection to c open already: this node's,
+// or the peer's kept one in that family, whichever side opened it.
+func (n *Node) connectedTo(c kad.Contact) bool {
+	n.mu.Lock()
+	live := usableSession(n.live[c])
+	n.mu.Unlock()
+	return live || usableSession(protocol.PeerSession(n.tr, c.ID, c.Endpoint.Addr().Is4()))
 }
 
 // dialOwned is Connect for the dial race. A session Connect reuses (live,
@@ -199,6 +234,9 @@ func (n *Node) dialer() *dialer {
 // owned: the race never closes it (review N21, N31). A session the peer
 // opened is never owned.
 func (n *Node) dialOwned(ctx context.Context, c kad.Contact) (*protocol.Session, bool, error) {
+	if hook := n.traversal.dialed; hook != nil {
+		hook(c)
+	}
 	n.mu.Lock()
 	shared := n.pending[c] != nil || usableSession(n.live[c])
 	n.mu.Unlock()
@@ -244,7 +282,8 @@ func (n *Node) ownAddressIn(v6 bool) uint64 {
 
 // reachPeer connects to id: an open session if any, else the dial race over
 // eps and, when that does not complete, punch tries through relays.
-func (n *Node) reachPeer(ctx context.Context, id kad.ID, eps []netip.AddrPort, relays []kad.Contact) (*protocol.Session, error) {
+// scope says what the dials are for (ip-diversity.md §2.5).
+func (n *Node) reachPeer(ctx context.Context, scope dialScope, id kad.ID, eps []netip.AddrPort, relays []kad.Contact) (*protocol.Session, error) {
 	if s := n.liveSession(id); s != nil {
 		return s, nil
 	}
@@ -252,7 +291,7 @@ func (n *Node) reachPeer(ctx context.Context, id kad.ID, eps []netip.AddrPort, r
 	eps = slices.DeleteFunc(slices.Clone(eps), func(ep netip.AddrPort) bool {
 		return ep.Addr().Is6() && !v6 || ep.Addr().Is4() && !v4
 	})
-	return n.dialer().connect(ctx, id, eps, relays)
+	return n.dialerFor(scope).connect(ctx, id, eps, relays)
 }
 
 // liveSession returns a usable session with id: one this node opened, else
@@ -313,6 +352,12 @@ func (d *dialer) connect(ctx context.Context, id kad.ID, eps []netip.AddrPort, r
 			break
 		}
 		if len(out.asked) == 0 {
+			if out.deferred {
+				// Every relay not skipped is over a dial limit
+				// (ip-diversity.md §2.5): no try took place, the
+				// peer is kept and tried later.
+				return nil, errors.Join(errs...)
+			}
 			// §9.5 step 5 All relays skipped: every relay has an active
 			// (R, T) retry_after. No try took place and T gets no mark;
 			// it is given up for now, tries counted before stay counted.
@@ -370,6 +415,7 @@ type tryOutcome struct {
 	asked    []kad.Contact
 	declined int
 	errs     []error
+	deferred bool // an address was left out by a dial limit; its *dialDeferred is in errs
 }
 
 // race runs one handshake per address and keeps the first to complete;
@@ -385,6 +431,7 @@ type race struct {
 	winner   *protocol.Session
 	attempts map[netip.AddrPort]*attempt
 	errs     []error
+	deferred bool
 	wg       sync.WaitGroup
 }
 
@@ -392,6 +439,12 @@ type attempt struct {
 	cancel  context.CancelFunc
 	started time.Time
 	done    chan struct{}
+	// charge counts the attempt under the dial limits (ip-diversity.md
+	// §2.5); guarded by race.mu. A restart at the same address takes it
+	// over: one address dialled anew within a punch is still one attempt.
+	charge *dialCharge
+	// counted: charge was taken (or the address needed none).
+	counted bool
 }
 
 func (d *dialer) newRace(ctx context.Context, id kad.ID) *race {
@@ -442,9 +495,57 @@ func (r *race) restart(ep netip.AddrPort) {
 	r.launchLocked(ep, 0, old)
 }
 
+// admit counts a starting attempt to ep under the dial limits, unless a
+// usable connection to it is open already (no dial) or a restarted attempt
+// handed its charge over. false: over a limit, not dialled; the
+// *dialDeferred goes to the race's errors.
+func (r *race) admit(ctx context.Context, a *attempt, ep netip.AddrPort) bool {
+	r.mu.Lock()
+	counted := a.counted
+	r.mu.Unlock()
+	if counted || r.d.budget == nil {
+		return true
+	}
+	c := kad.Contact{ID: r.id, Endpoint: ep}
+	if r.d.connected != nil && r.d.connected(c) {
+		return true
+	}
+	charge, err := r.d.budget.begin(r.d.scope, ep, r.id)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if ctx.Err() != nil {
+		// Cancelled (or restarted) before dialling: nothing was sent.
+		charge.cancel()
+		return false
+	}
+	if err != nil {
+		r.errs = append(r.errs, err)
+		r.deferred = true
+		return false
+	}
+	a.charge, a.counted = charge, true
+	return true
+}
+
+// settle ends a's charge: completed when the handshake completed (with the
+// expected node ID: Connect checks it), failed otherwise, also when given
+// up (§2.5).
+func (r *race) settle(a *attempt, completed bool) {
+	r.mu.Lock()
+	charge := a.charge
+	// Settled: a restart at this address from here on is a new attempt.
+	a.charge, a.counted = nil, false
+	r.mu.Unlock()
+	charge.done(completed)
+}
+
 func (r *race) launchLocked(ep netip.AddrPort, delay time.Duration, previous *attempt) {
 	ctx, cancel := context.WithCancel(r.ctx)
 	a := &attempt{cancel: cancel, started: time.Now().Add(delay), done: make(chan struct{})}
+	if previous != nil {
+		a.charge, a.counted = previous.charge, previous.counted
+		previous.charge = nil
+	}
 	r.attempts[ep] = a
 	r.wg.Add(1)
 	go func() {
@@ -463,9 +564,13 @@ func (r *race) launchLocked(ep netip.AddrPort, delay time.Duration, previous *at
 			case <-t.C:
 			}
 		}
+		if !r.admit(ctx, a, ep) {
+			return
+		}
 		dial, stop := context.WithTimeout(ctx, r.d.timing.direct)
 		s, owned, err := r.d.dial(dial, kad.Contact{ID: r.id, Endpoint: ep})
 		stop()
+		r.settle(a, err == nil)
 		if err != nil {
 			r.mu.Lock()
 			if ctx.Err() == nil {
@@ -528,6 +633,7 @@ func (d *dialer) try(ctx context.Context, id kad.ID, eps []netip.AddrPort, relay
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		out.errs = append(out.errs, r.errs...)
+		out.deferred = out.deferred || r.deferred
 		return out
 	}
 	r.direct(eps)
@@ -554,8 +660,16 @@ func (d *dialer) try(ctx context.Context, id kad.ID, eps []netip.AddrPort, relay
 		if d.book != nil && d.book.skip(relay.ID, id, time.Now()) {
 			continue
 		}
+		charge, connected, err := d.admitRelay(relay)
+		if err != nil {
+			// Over a dial limit: not asked, kept for a later try
+			// (ip-diversity.md §2.5).
+			out.deferred = true
+			out.errs = append(out.errs, err)
+			continue
+		}
 		out.asked = append(out.asked, relay)
-		s, answered, err := d.viaRelay(r, relay, id, eps)
+		s, answered, err := d.viaRelay(r, relay, id, eps, charge, connected)
 		if s != nil {
 			return s, finish()
 		}
@@ -591,10 +705,41 @@ func (d *dialer) try(ctx context.Context, id kad.ID, eps []netip.AddrPort, relay
 	}
 }
 
+// admitRelay counts a relay under the dial limits before it is asked
+// (ip-diversity.md §2.5): it counts as dialled until its handshake
+// completes, unless a connection to it is open already.
+func (d *dialer) admitRelay(relay kad.Contact) (charge *dialCharge, connected bool, err error) {
+	if d.budget == nil {
+		return nil, false, nil
+	}
+	if d.connected != nil && d.connected(relay) {
+		return nil, true, nil
+	}
+	charge, err = d.budget.begin(d.scope, relay.Endpoint, relay.ID)
+	return charge, false, err
+}
+
+// settleRelay ends a relay's count once its Punch ended: a relay that could
+// not be reached, or whose Punch was refused (Error DENIED, NOT_FOUND or
+// UNSUPPORTED), is a failed dial at its address, also on a connection open
+// before (ip-diversity.md §2.5, Protocol.md §10.3). Any other answer, BUSY
+// included, does not count.
+func (d *dialer) settleRelay(relay kad.Contact, charge *dialCharge, connected bool, err error) {
+	var unreached *relayConnectError
+	failed := punchRefused(err) || errors.As(err, &unreached)
+	if connected {
+		if failed && d.budget != nil {
+			d.budget.failed(d.scope, relay.Endpoint, relay.ID)
+		}
+		return
+	}
+	charge.done(!failed)
+}
+
 // viaRelay sends one Punch through relay. On an answer it dials T's
 // endpoints at once, in parallel, and at most one PROBE source per family
 // (§9.5 step 4), then waits answerWait for a handshake.
-func (d *dialer) viaRelay(r *race, relay kad.Contact, id kad.ID, eps []netip.AddrPort) (*protocol.Session, bool, error) {
+func (d *dialer) viaRelay(r *race, relay kad.Contact, id kad.ID, eps []netip.AddrPort, charge *dialCharge, connected bool) (*protocol.Session, bool, error) {
 	var random [8]byte
 	rand.Read(random[:])
 	nonce := binary.BigEndian.Uint64(random[:])
@@ -613,6 +758,7 @@ func (d *dialer) viaRelay(r *race, relay kad.Contact, id kad.ID, eps []netip.Add
 	answers := make(chan answer, 1)
 	go func() {
 		got, err := d.punch(r.ctx, relay, id, nonce)
+		d.settleRelay(relay, charge, connected, err)
 		answers <- answer{got, err}
 	}()
 	probed := map[bool]bool{}

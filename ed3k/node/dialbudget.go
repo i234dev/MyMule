@@ -21,18 +21,29 @@ import (
 // unsigned, so these limits are what keeps false records from aiming
 // searchers at a victim address (review D1).
 const (
-	dialWindow      = time.Hour
-	dialFileHost    = 2
-	dialFileSite    = 4
-	dialFileBlock   = 8
-	dialGlobalHost  = 8
-	dialBudgetCap   = 16384           // attempts remembered at most; beyond, nothing more is dialled
-	dialPendingWake = 1 * time.Minute // retry wait when only pending attempts block
+	dialWindow     = time.Hour
+	dialFileHost   = 2
+	dialFileSite   = 4
+	dialFileBlock  = 8
+	dialGlobalHost = 8
+	// dialFileCap bounds the attempts remembered for one file, and for the
+	// node dials together: beyond it only that file's (or the node dials')
+	// addresses are kept for later, so one file's false answers cannot use
+	// up the attempts of other downloads (§2.5, review D1 item 3).
+	dialFileCap = 512
+	// dialBudgetCap is a memory backstop over all files: once reached, a
+	// file already holding its even share is kept for later. Nothing is
+	// ever evicted: that would let false answers free a victim's count.
+	dialBudgetCap = 16384
+	// dialPendingWake: a pending attempt's end is unknown; an address it
+	// blocks is looked at again after this long, or when the budget
+	// changes.
+	dialPendingWake = 1 * time.Minute
 )
 
 // dialScope says what an attempt is made for: a file's sources, or a node
-// (a slot offer's callback, a redial, a Punch asked for one node), which
-// counts in the over-all-files row only (ip-diversity.md §2.5).
+// (a slot offer's callback, a Punch asked for one node), which counts in
+// the over-all-files row only (ip-diversity.md §2.5).
 type dialScope struct {
 	file   filehash.Digest
 	isFile bool
@@ -97,15 +108,29 @@ type dialAttempt struct {
 	id      kad.ID
 	groups  dialGroups
 	files   []filehash.Digest
+	node    bool // made for a node: in the node dials' share of the memory
 	at      time.Time
 	holders int
 	pending bool
+	// failed: a holder failed while others still hold it; it counts as
+	// failed once the last holder is done, even if that one cancels.
+	failed bool
+	gone   bool // forgotten: no longer in the budget's indexes
 }
 
-// dialBudget counts the attempts of one node.
+// dialBudget counts the attempts of one node, indexed by host (the
+// over-all-files row and shared attempts) and by file.
 type dialBudget struct {
-	mu       sync.Mutex
-	attempts []*dialAttempt
+	mu    sync.Mutex
+	hosts map[netip.Prefix][]*dialAttempt
+	files map[filehash.Digest][]*dialAttempt
+	node  []*dialAttempt
+	total int
+	// expiry: the earliest end of a failed attempt's hour; zero: none.
+	expiry time.Time
+	// changed is closed, and replaced, when an attempt stops counting
+	// before its hour ends, so kept addresses are looked at again.
+	changed chan struct{}
 	// exemptPrivate: private addresses in a named network are exempt
 	// from every limit (ip-diversity.md §1).
 	exemptPrivate bool
@@ -131,62 +156,191 @@ func (b *dialBudget) exempt(a netip.Addr) bool {
 	return b.exemptPrivate && endpoint.Private(a.Unmap())
 }
 
-// pruneLocked forgets failed attempts older than the window.
+// changes returns a channel closed at the next change that may let a kept
+// address be dialled; nil for no budget.
+func (b *dialBudget) changes() <-chan struct{} {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.changed == nil {
+		b.changed = make(chan struct{})
+	}
+	return b.changed
+}
+
+func (b *dialBudget) notifyLocked() {
+	if b.changed != nil {
+		close(b.changed)
+		b.changed = nil
+	}
+}
+
+func (b *dialBudget) addLocked(a *dialAttempt) {
+	if b.hosts == nil {
+		b.hosts = make(map[netip.Prefix][]*dialAttempt)
+		b.files = make(map[filehash.Digest][]*dialAttempt)
+	}
+	b.hosts[a.groups.host] = append(b.hosts[a.groups.host], a)
+	for _, f := range a.files {
+		b.files[f] = append(b.files[f], a)
+	}
+	if a.node {
+		b.node = append(b.node, a)
+	}
+	b.total++
+	if !a.pending {
+		b.failedLocked(a)
+	}
+}
+
+// failedLocked notes that a counts as failed from now on, for an hour from
+// its start.
+func (b *dialBudget) failedLocked(a *dialAttempt) {
+	a.pending = false
+	if end := a.at.Add(dialWindow); b.expiry.IsZero() || end.Before(b.expiry) {
+		b.expiry = end
+	}
+}
+
+func dropAttempt(list []*dialAttempt, a *dialAttempt) []*dialAttempt {
+	return slices.DeleteFunc(list, func(x *dialAttempt) bool { return x == a })
+}
+
+// removeLocked forgets a: it no longer counts.
+func (b *dialBudget) removeLocked(a *dialAttempt) {
+	if a.gone {
+		return
+	}
+	a.gone, a.pending = true, false
+	if l := dropAttempt(b.hosts[a.groups.host], a); len(l) > 0 {
+		b.hosts[a.groups.host] = l
+	} else {
+		delete(b.hosts, a.groups.host)
+	}
+	for _, f := range a.files {
+		if l := dropAttempt(b.files[f], a); len(l) > 0 {
+			b.files[f] = l
+		} else {
+			delete(b.files, f)
+		}
+	}
+	if a.node {
+		b.node = dropAttempt(b.node, a)
+	}
+	b.total--
+	b.notifyLocked()
+}
+
+// pruneLocked forgets failed attempts older than the window, once the
+// first of them is.
 func (b *dialBudget) pruneLocked(now time.Time) {
-	b.attempts = slices.DeleteFunc(b.attempts, func(a *dialAttempt) bool {
-		return !a.pending && !now.Before(a.at.Add(dialWindow))
-	})
+	if b.expiry.IsZero() || now.Before(b.expiry) {
+		return
+	}
+	b.expiry = time.Time{}
+	var old []*dialAttempt
+	for _, list := range b.hosts {
+		for _, a := range list {
+			if a.pending {
+				continue
+			}
+			if end := a.at.Add(dialWindow); !now.Before(end) {
+				old = append(old, a)
+			} else if b.expiry.IsZero() || end.Before(b.expiry) {
+				b.expiry = end
+			}
+		}
+	}
+	for _, a := range old {
+		b.removeLocked(a)
+	}
+}
+
+// ends returns when a stops counting: an hour after its start once failed;
+// a pending one is looked at again after dialPendingWake.
+func (a *dialAttempt) ends(now time.Time) time.Time {
+	if a.pending {
+		return now.Add(dialPendingWake)
+	}
+	return a.at.Add(dialWindow)
+}
+
+// freedAt returns when the attempts in list matching in leave room for one
+// more under limit: when the (n-limit+1)-th of them stops counting. Zero
+// when there is room now.
+func freedAt(list []*dialAttempt, in func(*dialAttempt) bool, limit int, now time.Time) time.Time {
+	var ends []time.Time
+	for _, a := range list {
+		if in(a) {
+			ends = append(ends, a.ends(now))
+		}
+	}
+	if len(ends) < limit {
+		return time.Time{}
+	}
+	slices.SortFunc(ends, time.Time.Compare)
+	return ends[len(ends)-limit]
 }
 
 // overLocked reports whether one more attempt at g for scope exceeds a
-// limit, and when the first counted attempt in an exceeded group stops
-// counting. global is false when the attempt joins one already counted
-// over all files.
+// limit, and from when every exceeded limit has room again (review D1
+// item 8). global is false when the attempt joins one already counted over
+// all files: only the file's own rows apply then.
 func (b *dialBudget) overLocked(g dialGroups, scope dialScope, global bool, now time.Time) (bool, time.Time) {
-	var host, site, block, all int
-	for _, a := range b.attempts {
-		if a.groups.host == g.host {
-			all++
-		}
-		if scope.isFile && slices.Contains(a.files, scope.file) {
-			if a.groups.host == g.host {
-				host++
-			}
-			if a.groups.site == g.site {
-				site++
-			}
-			if a.groups.block == g.block {
-				block++
-			}
-		}
-	}
-	hostOver := scope.isFile && host >= dialFileHost || global && all >= dialGlobalHost
-	siteOver := scope.isFile && site >= dialFileSite
-	blockOver := scope.isFile && block >= dialFileBlock
-	if !hostOver && !siteOver && !blockOver {
-		return false, time.Time{}
-	}
 	var wake time.Time
-	for _, a := range b.attempts {
-		inFile := scope.isFile && slices.Contains(a.files, scope.file)
-		blocks := hostOver && a.groups.host == g.host && (inFile || global && all >= dialGlobalHost) ||
-			siteOver && inFile && a.groups.site == g.site ||
-			blockOver && inFile && a.groups.block == g.block
-		if !blocks {
-			continue
-		}
-		t := a.at.Add(dialWindow)
-		if a.pending {
-			t = now.Add(dialPendingWake)
-		}
-		if wake.IsZero() || t.Before(wake) {
+	later := func(t time.Time) {
+		if t.After(wake) {
 			wake = t
 		}
 	}
-	if wake.IsZero() || wake.Before(now) {
+	all := func(*dialAttempt) bool { return true }
+	if global {
+		later(freedAt(b.hosts[g.host], all, dialGlobalHost, now))
+	}
+	var bucket []*dialAttempt
+	switch {
+	case scope.isFile:
+		bucket = b.files[scope.file]
+		later(freedAt(bucket, func(a *dialAttempt) bool { return a.groups.host == g.host }, dialFileHost, now))
+		later(freedAt(bucket, func(a *dialAttempt) bool { return a.groups.site == g.site }, dialFileSite, now))
+		later(freedAt(bucket, func(a *dialAttempt) bool { return a.groups.block == g.block }, dialFileBlock, now))
+		later(freedAt(bucket, all, dialFileCap, now))
+	case global:
+		bucket = b.node
+		later(freedAt(bucket, all, dialFileCap, now))
+	}
+	if global && b.total >= dialBudgetCap {
+		// Memory backstop: refuses only files (or node dials) holding
+		// their even share already, so the others go on.
+		share := max(1, dialBudgetCap/(len(b.files)+1))
+		later(freedAt(bucket, all, share, now))
+	}
+	if wake.IsZero() {
+		return false, time.Time{}
+	}
+	if !wake.After(now) {
 		wake = now.Add(dialPendingWake)
 	}
 	return true, wake
+}
+
+// check reports whether one more attempt at ep for scope would exceed a
+// limit, without counting one: for a relay this node is connected to
+// already, whose refused Punches still count (§2.5, review D1 item 2).
+func (b *dialBudget) check(scope dialScope, ep netip.AddrPort) error {
+	if b == nil || b.exempt(ep.Addr()) {
+		return nil
+	}
+	now := b.clock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.pruneLocked(now)
+	if over, wake := b.overLocked(dialGroupsOf(ep.Addr()), scope, true, now); over {
+		return &dialDeferred{wake}
+	}
+	return nil
 }
 
 // begin counts an attempt to ep expecting node id for scope. It returns
@@ -201,7 +355,7 @@ func (b *dialBudget) begin(scope dialScope, ep netip.AddrPort, id kad.ID) (*dial
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.pruneLocked(now)
-	for _, a := range b.attempts {
+	for _, a := range b.hosts[g.host] {
 		if !a.pending || a.ep != ep || a.id != id {
 			continue
 		}
@@ -211,6 +365,7 @@ func (b *dialBudget) begin(scope dialScope, ep netip.AddrPort, id kad.ID) (*dial
 				return nil, &dialDeferred{wake}
 			}
 			a.files = append(a.files, scope.file)
+			b.files[scope.file] = append(b.files[scope.file], a)
 		}
 		a.holders++
 		return &dialCharge{b: b, a: a}, nil
@@ -218,20 +373,18 @@ func (b *dialBudget) begin(scope dialScope, ep netip.AddrPort, id kad.ID) (*dial
 	if over, wake := b.overLocked(g, scope, true, now); over {
 		return nil, &dialDeferred{wake}
 	}
-	if len(b.attempts) >= dialBudgetCap {
-		return nil, &dialDeferred{now.Add(dialPendingWake)}
-	}
-	a := &dialAttempt{ep: ep, id: id, groups: g, at: now, holders: 1, pending: true}
+	a := &dialAttempt{ep: ep, id: id, groups: g, at: now, holders: 1, pending: true, node: !scope.isFile}
 	if scope.isFile {
 		a.files = []filehash.Digest{scope.file}
 	}
-	b.attempts = append(b.attempts, a)
+	b.addLocked(a)
 	return &dialCharge{b: b, a: a}, nil
 }
 
 // failed counts an attempt that failed without being dialled under the
 // budget: a Punch refused by a relay this node was already connected to
-// (§2.5, Protocol.md §10.3). It is counted even beyond a limit.
+// (§2.5, Protocol.md §10.3). It is counted even beyond a limit, but not
+// beyond the memory caps.
 func (b *dialBudget) failed(scope dialScope, ep netip.AddrPort, id kad.ID) {
 	if b == nil || b.exempt(ep.Addr()) {
 		return
@@ -240,14 +393,18 @@ func (b *dialBudget) failed(scope dialScope, ep netip.AddrPort, id kad.ID) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.pruneLocked(now)
-	if len(b.attempts) >= dialBudgetCap {
+	bucket := b.node
+	if scope.isFile {
+		bucket = b.files[scope.file]
+	}
+	if len(bucket) >= dialFileCap || b.total >= dialBudgetCap && len(bucket) >= max(1, dialBudgetCap/(len(b.files)+1)) {
 		return
 	}
-	a := &dialAttempt{ep: ep, id: id, groups: dialGroupsOf(ep.Addr()), at: now}
+	a := &dialAttempt{ep: ep, id: id, groups: dialGroupsOf(ep.Addr()), at: now, node: !scope.isFile}
 	if scope.isFile {
 		a.files = []filehash.Digest{scope.file}
 	}
-	b.attempts = append(b.attempts, a)
+	b.addLocked(a)
 }
 
 // done ends one caller's hold. completed: the handshake completed with the
@@ -264,19 +421,19 @@ func (c *dialCharge) done(completed bool) {
 		defer b.mu.Unlock()
 		a := c.a
 		if completed {
-			a.pending = false
-			a.holders = 0
-			b.attempts = slices.DeleteFunc(b.attempts, func(x *dialAttempt) bool { return x == a })
+			b.removeLocked(a)
 			return
 		}
+		a.failed = true
 		if a.holders--; a.holders <= 0 && a.pending {
-			a.pending = false
+			b.failedLocked(a)
 		}
 	})
 }
 
 // cancel ends a hold on an attempt that was never dialled: it does not
-// count, unless another caller holds it.
+// count, unless another caller holds it or a holder failed it already
+// (review D1 item 6).
 func (c *dialCharge) cancel() {
 	if c == nil {
 		return
@@ -285,8 +442,14 @@ func (c *dialCharge) cancel() {
 		b := c.b
 		b.mu.Lock()
 		defer b.mu.Unlock()
-		if c.a.holders--; c.a.holders <= 0 && c.a.pending {
-			b.attempts = slices.DeleteFunc(b.attempts, func(x *dialAttempt) bool { return x == c.a })
+		a := c.a
+		if a.holders--; a.holders > 0 || !a.pending {
+			return
+		}
+		if a.failed {
+			b.failedLocked(a)
+		} else {
+			b.removeLocked(a)
 		}
 	})
 }
@@ -301,7 +464,10 @@ func (e *relayConnectError) Unwrap() error { return e.err }
 // punchRefused reports a Punch answer that counts as a failed dial at the
 // relay's address: Error{DENIED}, Error{NOT_FOUND} or Error{UNSUPPORTED}
 // (ip-diversity.md §2.5, Protocol.md §10.3). BUSY and every other answer
-// do not count.
+// do not count. The relay returns T's own Error unchanged (§9.5 step 4) and
+// nothing on the wire tells the two apart, so these codes count whoever
+// sent them: T sends none of them to a Punch its relay forwarded over its
+// reservation, so in practice they are the relay's refusals.
 func punchRefused(err error) bool {
 	var remote *protocol.RemoteError
 	if !errors.As(err, &remote) {

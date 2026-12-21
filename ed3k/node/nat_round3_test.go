@@ -430,10 +430,11 @@ func TestDialSourcesDoesNotWaitForSlowSource(t *testing.T) {
 	client.traversal.timing.direct = time.Minute
 	start := time.Now()
 	dialCtx, stopDials := context.WithCancel(ctx)
-	sessions, late := client.dialSources(dialCtx, fileScope(filehash.Digest{1}), []*sourcePeer{
+	dials := client.dialSources(dialCtx, fileScope(filehash.Digest{1}), []*sourcePeer{
 		{id: fast.ID, eps: []netip.AddrPort{fast.Endpoint}},
 		{id: kad.ID{0x5}, eps: []netip.AddrPort{slowEp}},
 	})
+	sessions, late := dials.sessions, dials.late
 	if took := time.Since(start); took > 3*time.Second {
 		t.Fatalf("waited %v for a silent source", took)
 	}

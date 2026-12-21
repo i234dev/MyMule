@@ -2,8 +2,10 @@ package review
 
 import (
 	"bytes"
+	"context"
 	"encoding/base32"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -15,9 +17,12 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"mymule/ed3k/filehash"
 	"mymule/ed3k/identity"
+	"mymule/ed3k/kad"
+	"mymule/ed3k/link"
 	"mymule/ed3k/node"
 	"mymule/ed3k/transfer"
 )
@@ -104,5 +109,43 @@ func TestHybridAPI(t *testing.T) {
 	}
 	if _, err := New(client, Config{dir, strings.Repeat("x", 30), netip.MustParseAddrPort("8.8.8.8:80"), "secret", true, 10}); err == nil {
 		t.Fatal("remote API accepted")
+	}
+}
+
+// Review D1 item 1: Resume hands sources kept by a dial limit back instead
+// of waiting for their hour. The bridge resumes again when the retry is
+// due soon, a bounded number of times, and otherwise answers at once with
+// the retry time; the slot is not held for hours.
+func TestFetchKeptSources(t *testing.T) {
+	n, _ := start(t)
+	dir := t.TempDir()
+	b, err := New(n, Config{Directory: dir, Token: "test-review-token-only-123", Named: true, MaxSize: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	var retry time.Duration
+	b.resumeFile = func(context.Context, []kad.Contact, filehash.Digest, uint64, transfer.Storage, io.ReaderAt) error {
+		calls.Add(1)
+		return &node.SourcesKeptError{Kept: 1, Retry: time.Now().Add(retry), Err: transfer.ErrIncomplete}
+	}
+	f := link.File{Root: filehash.Digest{1}, Size: 100}
+	dst, err := os.CreateTemp(dir, "part")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	retry = 20 * time.Millisecond
+	err = b.resume(t.Context(), nil, f, dst, nil)
+	if !errors.Is(err, transfer.ErrIncomplete) || int(calls.Load()) != keptRounds {
+		t.Fatalf("%d resumes: %v", calls.Load(), err)
+	}
+	calls.Store(0)
+	retry = time.Hour
+	began := time.Now()
+	err = b.resume(t.Context(), nil, f, dst, nil)
+	var kept *node.SourcesKeptError
+	if !errors.As(err, &kept) || calls.Load() != 1 || time.Since(began) > time.Second {
+		t.Fatalf("%d resumes in %v: %v", calls.Load(), time.Since(began), err)
 	}
 }

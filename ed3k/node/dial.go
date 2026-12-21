@@ -33,7 +33,7 @@ type dialTiming struct {
 	tries       int
 	mark        time.Duration
 	gather      time.Duration // sources of one download waited for after the first answered (review N30)
-	deferPoll   time.Duration // a source kept by a dial limit is looked at again at least this often (ip-diversity.md §2.5)
+	deferPoll   time.Duration // a source kept by a dial limit is looked at again at least this often while its download dials (ip-diversity.md §2.5)
 }
 
 var defaultTiming = dialTiming{
@@ -56,10 +56,10 @@ type traversal struct {
 
 	mu         sync.Mutex
 	marks      map[kad.ID]punchMark
-	retryAfter map[[2]kad.ID]time.Time  // (R, T)
-	local      [2]uint64                // local address changes by family
-	routes     map[kad.ID][]kad.Contact // relays of recent sources, for redials
-	socket     [2]netip.AddrPort        // socket's address by family (§9.2)
+	retryAfter map[[2]kad.ID]time.Time // (R, T)
+	local      [2]uint64               // local address changes by family
+	routes     map[kad.ID]sourceRoute  // relays and file of recent sources, for redials
+	socket     [2]netip.AddrPort       // socket's address by family (§9.2)
 
 	// budget holds the dial limits of ip-diversity.md §2.5 (review D1).
 	budget dialBudget
@@ -78,7 +78,7 @@ func (t *traversal) init(ctx context.Context, probes <-chan transport.Probe, nam
 	t.timing = defaultTiming
 	t.marks = make(map[kad.ID]punchMark)
 	t.retryAfter = make(map[[2]kad.ID]time.Time)
-	t.routes = make(map[kad.ID][]kad.Contact)
+	t.routes = make(map[kad.ID]sourceRoute)
 	t.budget.exemptPrivate = named
 }
 
@@ -348,6 +348,12 @@ func (d *dialer) connect(ctx context.Context, id kad.ID, eps []netip.AddrPort, r
 		if ctx.Err() != nil {
 			return nil, context.Cause(ctx)
 		}
+		if out.keep {
+			// Every address left was over a dial limit (ip-diversity.md
+			// §2.5): no try took place, T gets no mark and is kept for
+			// a later hour (review D1 item 4).
+			return nil, errors.Join(errs...)
+		}
 		if len(relays) == 0 {
 			break
 		}
@@ -416,7 +422,13 @@ type tryOutcome struct {
 	declined int
 	errs     []error
 	deferred bool // an address was left out by a dial limit; its *dialDeferred is in errs
+	// keep: the try ended because every address it could still dial was
+	// over a dial limit; it is no try (ip-diversity.md §2.5).
+	keep bool
 }
+
+// errAllKept ends a punch whose answer addresses are all over a dial limit.
+var errAllKept = errors.New("ed3k: every answer address over a dial limit")
 
 // race runs one handshake per address and keeps the first to complete;
 // the others are cancelled, or closed with CLOSED if they complete too
@@ -433,6 +445,9 @@ type race struct {
 	errs     []error
 	deferred bool
 	wg       sync.WaitGroup
+	// changed gets a signal whenever an attempt ends, also one left out
+	// by a dial limit.
+	changed chan struct{}
 }
 
 type attempt struct {
@@ -440,16 +455,51 @@ type attempt struct {
 	started time.Time
 	done    chan struct{}
 	// charge counts the attempt under the dial limits (ip-diversity.md
-	// §2.5); guarded by race.mu. A restart at the same address takes it
-	// over: one address dialled anew within a punch is still one attempt.
+	// §2.5); guarded by race.mu, like the fields below. A restart at the
+	// same address takes it over unless the attempt completed: one address
+	// dialled anew within a punch is still one attempt.
 	charge *dialCharge
 	// counted: charge was taken (or the address needed none).
 	counted bool
+	// next: the restart that takes this attempt's charge over.
+	next *attempt
+	// refused: left out by a dial limit, not dialled.
+	refused bool
 }
 
 func (d *dialer) newRace(ctx context.Context, id kad.ID) *race {
 	ctx, cancel := context.WithCancel(ctx)
-	return &race{d: d, ctx: ctx, cancel: cancel, id: id, won: make(chan *protocol.Session, 1), attempts: make(map[netip.AddrPort]*attempt)}
+	return &race{d: d, ctx: ctx, cancel: cancel, id: id, won: make(chan *protocol.Session, 1), attempts: make(map[netip.AddrPort]*attempt), changed: make(chan struct{}, 1)}
+}
+
+func (r *race) poke() {
+	select {
+	case r.changed <- struct{}{}:
+	default:
+	}
+}
+
+// keptOnly reports that no attempt runs, none won, and every address of
+// eps was left out by a dial limit.
+func (r *race) keptOnly(eps []netip.AddrPort) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.winner != nil || len(eps) == 0 {
+		return false
+	}
+	for _, a := range r.attempts {
+		select {
+		case <-a.done:
+		default:
+			return false
+		}
+	}
+	for _, ep := range eps {
+		if a := r.attempts[ep]; a == nil || !a.refused {
+			return false
+		}
+	}
+	return true
 }
 
 // start dials ep after delay unless an attempt to ep is running.
@@ -498,11 +548,18 @@ func (r *race) restart(ep netip.AddrPort) {
 // admit counts a starting attempt to ep under the dial limits, unless a
 // usable connection to it is open already (no dial) or a restarted attempt
 // handed its charge over. false: over a limit, not dialled; the
-// *dialDeferred goes to the race's errors.
+// *dialDeferred goes to the race's errors. Also false once ctx ended: a
+// charge handed over then counts as given up (review D1 item 7).
 func (r *race) admit(ctx context.Context, a *attempt, ep netip.AddrPort) bool {
 	r.mu.Lock()
 	counted := a.counted
 	r.mu.Unlock()
+	if ctx.Err() != nil {
+		if counted {
+			r.settle(a, false)
+		}
+		return false
+	}
 	if counted || r.d.budget == nil {
 		return true
 	}
@@ -521,6 +578,7 @@ func (r *race) admit(ctx context.Context, a *attempt, ep netip.AddrPort) bool {
 	if err != nil {
 		r.errs = append(r.errs, err)
 		r.deferred = true
+		a.refused = true
 		return false
 	}
 	a.charge, a.counted = charge, true
@@ -529,12 +587,18 @@ func (r *race) admit(ctx context.Context, a *attempt, ep netip.AddrPort) bool {
 
 // settle ends a's charge: completed when the handshake completed (with the
 // expected node ID: Connect checks it), failed otherwise, also when given
-// up (§2.5).
+// up (§2.5). A failed attempt that a restart replaced hands its charge to
+// the restart instead (review D1 item 7).
 func (r *race) settle(a *attempt, completed bool) {
 	r.mu.Lock()
-	charge := a.charge
+	charge, counted := a.charge, a.counted
 	// Settled: a restart at this address from here on is a new attempt.
 	a.charge, a.counted = nil, false
+	if next := a.next; !completed && counted && next != nil {
+		next.charge, next.counted = charge, true
+		r.mu.Unlock()
+		return
+	}
 	r.mu.Unlock()
 	charge.done(completed)
 }
@@ -543,13 +607,15 @@ func (r *race) launchLocked(ep netip.AddrPort, delay time.Duration, previous *at
 	ctx, cancel := context.WithCancel(r.ctx)
 	a := &attempt{cancel: cancel, started: time.Now().Add(delay), done: make(chan struct{})}
 	if previous != nil {
-		a.charge, a.counted = previous.charge, previous.counted
-		previous.charge = nil
+		// previous hands its charge over when it settles as failed,
+		// before its done closes; if it completed, there is none.
+		previous.next = a
 	}
 	r.attempts[ep] = a
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
+		defer r.poke()
 		defer close(a.done)
 		defer cancel()
 		if previous != nil {
@@ -643,14 +709,26 @@ func (d *dialer) try(ctx context.Context, id kad.ID, eps []netip.AddrPort, relay
 			wait = 0
 		}
 		timer := time.NewTimer(wait)
-		select {
-		case s := <-r.won:
-			timer.Stop()
-			return s, finish()
-		case <-ctx.Done():
-			timer.Stop()
-			return nil, finish()
-		case <-timer.C:
+	wait:
+		for {
+			select {
+			case s := <-r.won:
+				timer.Stop()
+				return s, finish()
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, finish()
+			case <-r.changed:
+				// Every endpoint over a dial limit: T has none this
+				// node can dial now, so its relays are asked at once
+				// (§9.5 step 1).
+				if r.keptOnly(eps) {
+					timer.Stop()
+					break wait
+				}
+			case <-timer.C:
+				break wait
+			}
 		}
 	}
 	for _, relay := range relays {
@@ -672,6 +750,10 @@ func (d *dialer) try(ctx context.Context, id kad.ID, eps []netip.AddrPort, relay
 		s, answered, err := d.viaRelay(r, relay, id, eps, charge, connected)
 		if s != nil {
 			return s, finish()
+		}
+		if errors.Is(err, errAllKept) {
+			out.keep = true
+			return nil, finish()
 		}
 		if answered || ctx.Err() != nil {
 			return nil, finish() // failed: no handshake answerWait after the answer
@@ -707,13 +789,15 @@ func (d *dialer) try(ctx context.Context, id kad.ID, eps []netip.AddrPort, relay
 
 // admitRelay counts a relay under the dial limits before it is asked
 // (ip-diversity.md §2.5): it counts as dialled until its handshake
-// completes, unless a connection to it is open already.
+// completes, unless a connection to it is open already. A connected relay
+// is no dial, but its refused Punches count at its address: one over a
+// limit by them is not asked either (review D1 item 2).
 func (d *dialer) admitRelay(relay kad.Contact) (charge *dialCharge, connected bool, err error) {
 	if d.budget == nil {
 		return nil, false, nil
 	}
 	if d.connected != nil && d.connected(relay) {
-		return nil, true, nil
+		return nil, true, d.budget.check(d.scope, relay.Endpoint)
 	}
 	charge, err = d.budget.begin(d.scope, relay.Endpoint, relay.ID)
 	return charge, false, err
@@ -783,6 +867,12 @@ func (d *dialer) viaRelay(r *race, relay kad.Contact, id kad.ID, eps []netip.Add
 			probes, window = nil, nil
 		case <-deadline:
 			return nil, true, nil
+		case <-r.changed:
+			// Every answer address over a dial limit, nothing else
+			// dialling: this punch cannot complete (review D1 item 4).
+			if deadline != nil && r.keptOnly(targets) {
+				return nil, false, errAllKept
+			}
 		case a := <-answers:
 			answers = nil
 			if a.err != nil {

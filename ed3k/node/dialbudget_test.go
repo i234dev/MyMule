@@ -54,8 +54,10 @@ func (b *dialBudget) counted() []dialAttempt {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	var out []dialAttempt
-	for _, a := range b.attempts {
-		out = append(out, *a)
+	for _, list := range b.hosts {
+		for _, a := range list {
+			out = append(out, *a)
+		}
 	}
 	return out
 }
@@ -303,41 +305,65 @@ func TestDialBudgetRelaysAndProbes(t *testing.T) {
 	}
 }
 
-// Review D1, §2.5: a source over a limit is kept and dialled once the
-// limit allows, not dropped.
+// Review D1 item 1, §2.5: a source over a limit is not dialled. While
+// another source of the download is being dialled it waits, and is dialled
+// as soon as the budget makes room: here the pending attempt blocking it
+// completes, and the source goes on at once, not after a poll or an hour.
+// Once no source is being dialled, it is kept for the caller at once.
 func TestDialBudgetDeferredSourceRetried(t *testing.T) {
 	n, _ := testNode(t, false)
 	clock := &budgetClock{now: time.Now()}
 	n.traversal.budget.now = clock.get
 	n.traversal.budget.exemptPrivate = false
-	n.traversal.timing.deferPoll = 20 * time.Millisecond
+	n.traversal.timing.deferPoll = time.Hour // only a budget change wakes it
 	n.traversal.timing.direct = 100 * time.Millisecond
 	var dials atomic.Int32
 	n.traversal.dialed = func(kad.Contact) { dials.Add(1) }
 	ep := ap("127.0.0.3:9")
 	mustBegin(t, &n.traversal.budget, fileA, ep, 1).done(false)
-	mustBegin(t, &n.traversal.budget, fileA, ep, 2).done(false)
+	honest := mustBegin(t, &n.traversal.budget, fileA, ep, 2) // pending
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
+	gate := newDialGate(2) // this source, and the one holding the pending dial
+	out := &sourceDials{}
 	done := make(chan *protocol.Session, 1)
-	go func() { done <- n.reachSource(ctx, fileA, &sourcePeer{id: kad.ID{3}, eps: []netip.AddrPort{ep}}) }()
+	go func() {
+		done <- n.reachSource(ctx, fileA, &sourcePeer{id: kad.ID{3}, eps: []netip.AddrPort{ep}}, gate, out)
+	}()
 	time.Sleep(200 * time.Millisecond)
 	if dials.Load() != 0 {
 		t.Fatal("dialled over the limit")
 	}
 	select {
 	case <-done:
-		t.Fatal("source over the limit dropped")
+		t.Fatal("source over the limit given up while another dial runs")
 	default:
 	}
-	clock.add(time.Hour)
+	honest.done(true) // the honest source behind that host answered
 	select {
 	case s := <-done:
-		if s != nil || dials.Load() != 1 {
-			t.Fatalf("session %v, %d dials", s, dials.Load())
+		if s != nil || dials.Load() != 1 || len(out.kept) != 0 {
+			t.Fatalf("session %v, %d dials, %d kept", s, dials.Load(), len(out.kept))
 		}
 	case <-ctx.Done():
-		t.Fatal("kept source not dialled once the hour passed")
+		t.Fatal("kept source not dialled once the budget made room")
+	}
+
+	// Nothing else dialling: kept at once with its retry time.
+	dials.Store(0)
+	start := clock.get()
+	mustBegin(t, &n.traversal.budget, fileB, ep, 1).done(false)
+	mustBegin(t, &n.traversal.budget, fileB, ep, 2).done(false)
+	out = &sourceDials{}
+	began := time.Now()
+	if s := n.reachSource(ctx, fileB, &sourcePeer{id: kad.ID{4}, eps: []netip.AddrPort{ep}}, newDialGate(1), out); s != nil {
+		t.Fatal("session over the limit")
+	}
+	if took := time.Since(began); took > time.Second || dials.Load() != 0 {
+		t.Fatalf("took %v, %d dials", took, dials.Load())
+	}
+	if len(out.kept) != 1 || !out.retry.Equal(start.Add(time.Hour)) {
+		t.Fatalf("%d kept, retry %v, want %v", len(out.kept), out.retry, start.Add(time.Hour))
 	}
 }
 

@@ -93,8 +93,7 @@ func (n *Node) LookupSet(ctx context.Context, request *wire.KadRequest, ipv6 boo
 		add(c)
 	}
 	answered := make(map[ID]bool)
-walk:
-	for ctx.Err() == nil {
+	sortCandidates := func() {
 		slices.SortStableFunc(candidates, func(a, b *candidate) int {
 			if closer(a.position, b.position, target) {
 				return -1
@@ -104,6 +103,10 @@ walk:
 			}
 			return 1
 		})
+	}
+walk:
+	for ctx.Err() == nil {
+		sortCandidates()
 		closest := closestAnswers(candidates, setSize, setSize/2, table, r.Kind)
 		var queue []*candidate
 		var limits diversity
@@ -168,6 +171,10 @@ walk:
 			}
 		}
 	}
+	// Contacts added since the last sort, when the walk ended on its
+	// deadline or cancellation, are put in order too: closestAnswers,
+	// Further and Unqueried assume distance order (review router 8).
+	sortCandidates()
 	selected := closestAnswers(candidates, setSize, setSize/2, table, r.Kind)
 	var out LookupResult
 	var limits diversity

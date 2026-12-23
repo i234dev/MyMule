@@ -15,7 +15,7 @@ import (
 )
 
 // Review router b: an index node answering with few hits does not hide a
-// file published only in Kad (§10.5, §11 What a searcher sees).
+// file published only in Kad (§11 What a searcher sees).
 func TestSearchAsksKadAfterIndex(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()

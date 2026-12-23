@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -169,8 +170,10 @@ func TestWithdrawnNameGoesAlone(t *testing.T) {
 	run := func(target *sourceTarget) []*wire.Store {
 		fam := p.families[0]
 		fam.seeds = members
-		p.mu.Lock()
+		mu.Lock()
 		stores = nil
+		mu.Unlock()
+		p.mu.Lock()
 		target.busy = true
 		fam.jobs++
 		fam.regions[target.id[0]]++
@@ -179,7 +182,7 @@ func TestWithdrawnNameGoesAlone(t *testing.T) {
 		p.sourceJob(ctx, fam, target)
 		mu.Lock()
 		defer mu.Unlock()
-		return stores
+		return slices.Clone(stores)
 	}
 	adjacent := func() []*sourceTarget {
 		targets := p.families[0].targets

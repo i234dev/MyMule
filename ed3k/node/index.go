@@ -31,6 +31,10 @@ var ErrNoIndex = errors.New("ed3k: no index node reachable")
 // family is proven closed and no relay is held (§10.4 Unreachable source).
 var ErrSourceHeld = errors.New("ed3k: unreachable source, SOURCE records held")
 
+// ErrSourceBusy reports a SOURCE record the index node answered BUSY: neither
+// stored nor refused, offered again after 10 min (§10.8 Publisher).
+var ErrSourceBusy = errors.New("ed3k: index node busy, SOURCE record not stored")
+
 func (n *Node) index(ctx context.Context, c kad.Contact, r *wire.KadRequest) (*wire.KadAnswer, error) {
 	a, _, err := n.indexPage(ctx, c, r)
 	return a, err
@@ -158,6 +162,9 @@ func (n *Node) Announce(ctx context.Context, root filehash.Digest) error {
 	answer, _, err := n.indexRequest(ctx, r)
 	if err == nil && (len(answer.Results) > 1 || len(answer.Results) == 1 && answer.Results[0] != wire.StoreResult_STORED) {
 		err = errors.New("ed3k: source declined")
+		if answer.Results[0] == wire.StoreResult_BUSY {
+			err = ErrSourceBusy
+		}
 	}
 	return err
 }
@@ -215,7 +222,7 @@ func (s *restoreSchedule) done(now time.Time) {
 // advertiseState is what Advertise remembers between rounds.
 type advertiseState struct {
 	names  map[filehash.Digest]map[string]nameDue
-	busy   map[filehash.Digest]time.Time // SOURCE answered Error{BUSY}: repeated then (§11)
+	busy   map[filehash.Digest]time.Time // SOURCE answered BUSY or Error{BUSY}: repeated then (§10.8, §11)
 	index  kad.ID                        // index node the last round stored at
 	stored bool
 	held   bool // SOURCE records held back (§10.4 Unreachable source)
@@ -304,6 +311,8 @@ func (n *Node) advertiseRound(ctx context.Context, roots []filehash.Digest, st *
 			st.busy[root] = busy.Until
 		case errors.As(err, &remote) && remote.Code == wire.Error_BUSY:
 			st.busy[root] = time.Now().Add(remote.RetryDelay(0))
+		case errors.Is(err, ErrSourceBusy):
+			st.busy[root] = time.Now().Add(restoreMin)
 		case errors.Is(err, ErrSourceHeld):
 			st.held = true
 		case err != nil:

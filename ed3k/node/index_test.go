@@ -219,6 +219,29 @@ func TestPublishNameResults(t *testing.T) {
 	}
 }
 
+// §10.8 Publisher: a SOURCE record answered BUSY is offered again after
+// 10 min, not at the next round 4 h later.
+func TestSourceBusyRetriedSoon(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	index, _ := fakeIndexNode(t, func(*wire.KadRequest) (proto.Message, error) {
+		return &wire.KadAnswer{Responsible: true, Results: []wire.StoreResult{wire.StoreResult_BUSY}}, nil
+	})
+	sender, _ := testNode(t, false)
+	sender.config.Indexes = []kad.Contact{index}
+	file, err := transfer.IndexFile(bytes.NewReader([]byte("abcd")), 4, "a.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender.Share(file)
+	st := &advertiseState{names: make(map[filehash.Digest]map[string]nameDue), busy: make(map[filehash.Digest]time.Time)}
+	before := time.Now()
+	sender.advertiseRound(ctx, []filehash.Digest{file.Root()}, st, func(err error) { t.Error(err) }, before.Add(advertiseInterval), false)
+	if at := st.busy[file.Root()]; at.Before(before.Add(restoreMin)) || st.retryDue(at.Add(-time.Second)) || !st.retryDue(at) {
+		t.Fatal("retry of a BUSY SOURCE record:", at.Sub(before))
+	}
+}
+
 // Review K17: an index node answering Error{BUSY} stays in use and is
 // asked once, not once per listed index node.
 func TestIndexBusyAskedOnce(t *testing.T) {

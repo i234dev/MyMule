@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"hash/crc32"
 	"math/bits"
 	"os"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -45,6 +47,7 @@ const (
 	nameWorkers      = 2                // keyword Stores at once
 	nameWorkersMore  = 8                // keyword Stores at once while renewals queue (review router low)
 	nameBacklog      = 30 * time.Minute // a renewal waiting this long calls in nameWorkersMore
+	maxGone          = 16384            // unshared records remembered until they expire (§10.7)
 	publishStatePurp = "kad-publish"
 )
 
@@ -53,6 +56,10 @@ var (
 	// persisted store time over the first 4 h, so a restart does not
 	// burst (§10.4 step 1). Tests shorten it.
 	publishSpread = 4 * time.Hour
+	// publishGap is the most time between two first deadlines: a node
+	// with few files spreads them over less than 4 h, so that they are
+	// found soon; from 1,440 targets on the 4 h apply (review P3).
+	publishGap = 10 * time.Second
 	// publishTick is how often the publisher looks for due records.
 	publishTick = time.Minute
 	// publishSaveEvery is how often the publisher writes its state, when
@@ -68,7 +75,14 @@ type sourceTarget struct {
 	stored  time.Time // last successful store
 	own     bool      // waits for its own lookup (step 4)
 	restore bool      // to be stored again after an own address change
+	owed    bool      // its re-store failed: still not fresh for a batch (step 3)
 	busy    bool      // a job has it
+	// busyWait is the last wait after a round held back only by BUSY with
+	// ≥ 1 STORED, doubled by the next such round in a row (Deadline).
+	busyWait time.Duration
+	// named: a Store sent for it carried a name, so nodes may hold one.
+	// Withdrawing it takes a request of its own (step 3).
+	named bool
 	// peer is the own Peer of the last successful store, nil when not
 	// known: the record out there names it (review router 1, 2).
 	peer *wire.Peer
@@ -81,6 +95,30 @@ type sourceFamily struct {
 	jobs    int
 	regions map[byte]int  // first byte of the primary target of each running job
 	seeds   []kad.Contact // closest set of the last lookup (§10.4, §10.5)
+}
+
+// postpone puts t off after a round that did not store it (§10.4
+// Deadline). A re-store it was part of goes on without it.
+func (t *sourceTarget) postpone(at time.Time) {
+	t.due = at
+	t.owed = t.owed || t.restore
+	t.restore = false
+}
+
+// heldByBusy puts t off after a round of a batch in which only BUSY held it
+// back: 10 min, twice as long each such round in a row up to 4 h while ≥ 1
+// node answered STORED, since full nodes stay full for hours and the
+// record lives where it was renewed. A deadline later than that is kept
+// (§10.4 step 4, Deadline).
+func (t *sourceTarget) heldByBusy(stored bool, now time.Time) {
+	wait := storeRetry
+	if stored {
+		wait = min(max(2*t.busyWait, storeRetry), sourceRenew)
+		t.busyWait = wait
+	} else {
+		t.busyWait = 0
+	}
+	t.postpone(later(t.due, now.Add(wait)))
 }
 
 // find returns the index of root's target, or -1.
@@ -103,6 +141,10 @@ type nameRecord struct {
 	// renew: the record is out and lapses 2 h after at (§10.3 7-day
 	// records); a record never stored has no such deadline.
 	renew bool
+	// expires is the latest expires signed for this record, zero when none
+	// is known: nodes may hold it until then, and answer an earlier one
+	// OLDER (§10.7, review P2).
+	expires time.Time
 }
 
 // priority orders due keyword records: a renewal by when it is due, 2 h
@@ -339,6 +381,13 @@ type kadPublisher struct {
 	words    map[string]bool // keywords a job is storing
 	nameJobs int
 	restore  restoreSchedule
+	// gone keeps the latest expires of records no longer renewed, keyword
+	// cut to 255 B as in the state: shared again, under another name too,
+	// the file must be signed later than that (§10.7, review P2).
+	gone map[nameKey]time.Time
+	// signFull: until then records not known to be out may be, stored
+	// before the state was lost or gone was cut.
+	signFull time.Time
 	// peer is the own Peer the last own address change was judged by:
 	// a signal re-stores only when sourcePeer really differs from it
 	// (§10.4 Own address changed, review router 1).
@@ -372,6 +421,17 @@ type publishState struct {
 	// Both may be missing: then no Peer is known.
 	Peers  [][]byte `json:",omitempty"`
 	PeerOf []byte   `json:",omitempty"`
+	// Named: per root, bit f set when family f's record may be held with a
+	// name; missing = none.
+	Named []byte `json:",omitempty"`
+	// NameSums: per root, nameSum of its name, 0 = not known.
+	NameSums []byte `json:",omitempty"`
+	// Held: keyword records that may be held for longer than Names tells
+	// (its next store + 2 h), unshared files' included: root, a length
+	// byte, the keyword, the expires as uint32 Unix seconds.
+	Held []byte `json:",omitempty"`
+	// SignFull: kadPublisher.signFull as Unix seconds.
+	SignFull uint32 `json:",omitempty"`
 }
 
 const publishStateVersion = 2
@@ -394,7 +454,37 @@ func fromSeconds(s uint32) time.Time {
 type savedTarget struct {
 	sources [2][2]time.Time // per family: stored, due
 	peers   [2]*wire.Peer   // per family: Peer of the last store, nil = not known
+	named   [2]bool         // per family: may be held with a name
 	names   map[string]time.Time
+	nameSum uint32 // of the name the records were stored with, 0 = not known
+}
+
+// nameSum tells a file's name from another in the saved state; never 0.
+func nameSum(name string) uint32 { return max(1, crc32.ChecksumIEEE([]byte(name))) }
+
+// heldKey is the key a record has in kadPublisher.gone and publishState.
+func heldKey(k nameKey) nameKey { return nameKey{k.root, k.word[:min(len(k.word), 255)]} }
+
+func appendHeld(b []byte, k nameKey, expires time.Time) []byte {
+	k = heldKey(k)
+	b = append(b, k.root[:]...)
+	b = append(b, byte(len(k.word)))
+	b = append(b, k.word...)
+	return binary.BigEndian.AppendUint32(b, unixSeconds(expires))
+}
+
+// decodeHeld reads publishState.Held; false when it is damaged.
+func decodeHeld(b []byte) (map[nameKey]time.Time, bool) {
+	out := make(map[nameKey]time.Time)
+	for len(b) > 0 {
+		if len(b) < 33 || len(b) < 33+int(b[32])+4 {
+			return nil, false
+		}
+		l := int(b[32])
+		out[nameKey{filehash.Digest(b[:32]), string(b[33 : 33+l])}] = fromSeconds(binary.BigEndian.Uint32(b[33+l:]))
+		b = b[33+l+4:]
+	}
+	return out, true
 }
 
 // name returns the saved next store of word, kept by its first 255 B.
@@ -430,6 +520,10 @@ func decodePublishState(s publishState) (map[filehash.Digest]*savedTarget, bool)
 					saved.peers[f] = peers[k-1]
 				}
 			}
+			saved.named[f] = len(s.Named) == count && s.Named[i]>>f&1 != 0
+		}
+		if len(s.NameSums) == 4*count {
+			saved.nameSum = binary.BigEndian.Uint32(s.NameSums[4*i:])
 		}
 		if len(names) < 1 {
 			return nil, false
@@ -450,9 +544,13 @@ func decodePublishState(s publishState) (map[filehash.Digest]*savedTarget, bool)
 }
 
 func newKadPublisher(n *Node, roots []filehash.Digest, report func(error), now time.Time) *kadPublisher {
-	p := &kadPublisher{n: n, names: newNameSet(), words: make(map[string]bool), report: report, wake: make(chan struct{}, 1), peer: n.sourcePeer()}
+	p := &kadPublisher{n: n, names: newNameSet(), words: make(map[string]bool), report: report, wake: make(chan struct{}, 1), peer: n.sourcePeer(), gone: make(map[nameKey]time.Time)}
 	var saved map[filehash.Digest]*savedTarget
+	var held map[nameKey]time.Time
 	persisted := false
+	// Without the last state, what an earlier run left in the network is
+	// not known.
+	p.signFull = now.Add(keywordExpiry)
 	if n.config.PublishPath != "" {
 		var state publishState
 		err := n.publishFile().Load(&state)
@@ -461,6 +559,20 @@ func newKadPublisher(n *Node, roots []filehash.Digest, report func(error), now t
 			saved, persisted = decodePublishState(state)
 			if !persisted {
 				p.warn(checkpoint.ErrInvalid)
+				break
+			}
+			var ok bool
+			if held, ok = decodeHeld(state.Held); ok {
+				p.signFull = fromSeconds(state.SignFull)
+			} else {
+				held = make(map[nameKey]time.Time)
+			}
+			for root, s := range saved {
+				for word, at := range s.names {
+					if k := (nameKey{root, word}); !at.IsZero() {
+						held[k] = later(held[k], at.Add(keywordRenewal))
+					}
+				}
 			}
 		case !errors.Is(err, os.ErrNotExist):
 			p.warn(err)
@@ -470,14 +582,15 @@ func newKadPublisher(n *Node, roots []filehash.Digest, report func(error), now t
 	slices.SortFunc(roots, func(a, b filehash.Digest) int { return bytes.Compare(a[:16], b[:16]) })
 	roots = slices.CompactFunc(roots, func(a, b filehash.Digest) bool { return a == b })
 	// spread is the first store of a record without a persisted state:
-	// spread over the first 4 h when nothing was persisted, at once for a
-	// file that is new since the state was saved (§10.4 step 1, a new file
-	// is stored at once).
+	// spread over the first 4 h when nothing was persisted, or less for few
+	// of them, at once for a file that is new since the state was saved
+	// (§10.4 step 1, a new file is stored at once).
 	spread := func(i, count int) time.Time {
 		if persisted || count == 0 {
 			return now
 		}
-		return now.Add(publishSpread * time.Duration(i) / time.Duration(count))
+		over := min(publishSpread, publishGap*time.Duration(count))
+		return now.Add(over * time.Duration(i) / time.Duration(count))
 	}
 	for f := range p.families {
 		fam := &sourceFamily{ipv6: f == 1, regions: make(map[byte]int)}
@@ -486,7 +599,7 @@ func newKadPublisher(n *Node, roots []filehash.Digest, report func(error), now t
 			if s := saved[root]; s != nil {
 				// A known root keeps its deadline, also one never
 				// stored yet (review router 4).
-				t.stored, t.due, t.peer = s.sources[f][0], s.sources[f][1], s.peers[f]
+				t.stored, t.due, t.peer, t.named = s.sources[f][0], s.sources[f][1], s.peers[f], s.named[f]
 				if t.due.IsZero() {
 					t.due = now
 				}
@@ -516,12 +629,18 @@ func newKadPublisher(n *Node, roots []filehash.Digest, report func(error), now t
 		for i, word := range words {
 			for _, root := range byWord[word] {
 				r := nameRecord{at: spread(i, len(words))}
+				k := heldKey(nameKey{root, word})
+				r.expires = held[k]
+				delete(held, k)
 				if s := saved[root]; s != nil {
-					if at, ok := s.name(word); ok && !at.IsZero() {
+					renamed := s.nameSum != 0 && s.nameSum != nameSum(n.uploads.Info(root).Name)
+					if at, ok := s.name(word); ok && !at.IsZero() && !renamed {
 						// Persisted: taken as out there, lapsing 2 h
 						// after it falls due.
-						r = nameRecord{at: at, renew: true}
+						r.at, r.renew = at, true
 					} else {
+						// Also one whose name changed meanwhile: the
+						// record out there has the old one.
 						r.at = now
 					}
 				}
@@ -529,7 +648,41 @@ func newKadPublisher(n *Node, roots []filehash.Digest, report func(error), now t
 			}
 		}
 	}
+	// The rest: files or names no longer shared.
+	for k, expires := range held {
+		p.forget(k, expires, now)
+	}
 	return p
+}
+
+// forget notes that record k, no longer renewed here, may be held until
+// expires; p.mu held.
+func (p *kadPublisher) forget(k nameKey, expires, now time.Time) {
+	if !expires.After(now) {
+		return
+	}
+	if len(p.gone) >= maxGone {
+		for k, at := range p.gone {
+			if !at.After(now) {
+				delete(p.gone, k)
+			}
+		}
+	}
+	if len(p.gone) >= maxGone {
+		// Too many to tell apart: none is signed short until all ended.
+		clear(p.gone)
+		p.signFull = now.Add(keywordExpiry)
+	}
+	k = heldKey(k)
+	p.gone[k] = later(p.gone[k], expires)
+}
+
+// recall takes back what forget noted of k; p.mu held.
+func (p *kadPublisher) recall(k nameKey) time.Time {
+	k = heldKey(k)
+	expires := p.gone[k]
+	delete(p.gone, k)
+	return expires
 }
 
 func later(a, b time.Time) time.Time {
@@ -573,16 +726,26 @@ func (p *kadPublisher) encode() publishState {
 	}
 	for _, root := range roots {
 		state.Roots = append(state.Roots, root[:]...)
-		for _, fam := range p.families {
+		var named byte
+		for f, fam := range p.families {
 			var stored, due time.Time
 			var peer *wire.Peer
 			if i := fam.find(kad.ID(root[:16])); i >= 0 {
 				stored, due, peer = fam.targets[i].stored, fam.targets[i].due, fam.targets[i].peer
+				if fam.targets[i].named {
+					named |= 1 << f
+				}
 			}
 			state.Sources = binary.BigEndian.AppendUint32(state.Sources, unixSeconds(stored))
 			state.Sources = binary.BigEndian.AppendUint32(state.Sources, unixSeconds(due))
 			state.PeerOf = append(state.PeerOf, peerOf(peer))
 		}
+		state.Named = append(state.Named, named)
+		var sum uint32
+		if info := p.n.uploads.Info(root); info != nil {
+			sum = nameSum(info.Name)
+		}
+		state.NameSums = binary.BigEndian.AppendUint32(state.NameSums, sum)
 		list := p.names.words(root)
 		slices.Sort(list)
 		list = list[:min(len(list), 255)]
@@ -597,8 +760,15 @@ func (p *kadPublisher) encode() publishState {
 			state.Names = append(state.Names, byte(len(short)))
 			state.Names = append(state.Names, short...)
 			state.Names = binary.BigEndian.AppendUint32(state.Names, unixSeconds(r.at))
+			if unixSeconds(r.expires) > unixSeconds(r.at.Add(keywordRenewal)) {
+				state.Held = appendHeld(state.Held, nameKey{root, w}, r.expires)
+			}
 		}
 	}
+	for k, expires := range p.gone {
+		state.Held = appendHeld(state.Held, k, expires)
+	}
+	state.SignFull = unixSeconds(p.signFull)
 	if len(state.Peers) == 0 {
 		state.PeerOf = nil
 	}
@@ -717,18 +887,25 @@ func (n *Node) further(ctx context.Context, set kad.LookupResult, request *wire.
 	for _, i := range short {
 		need = max(need, maxFurther-min(tallyAt(set.Further, i).stored, maxFurther))
 	}
-	out.asked = n.askAll(ctx, request, set.Unqueried[:min(need, len(set.Unqueried))])
+	out.asked, _ = n.askAll(ctx, request, set.Unqueried[:min(need, len(set.Unqueried))])
 	return out
 }
 
 // askAll sends request to every contact at once and returns the responsible
-// answers of ROUTERs (§10.4).
-func (n *Node) askAll(ctx context.Context, request *wire.KadRequest, to []kad.Contact) []kad.Result {
+// answers of ROUTERs (§10.4), and whether any node answered at all; an Error
+// is no answer to a store.
+func (n *Node) askAll(ctx context.Context, request *wire.KadRequest, to []kad.Contact) ([]kad.Result, bool) {
+	var answered atomic.Bool
 	answers := make([]*wire.KadAnswer, len(to))
 	var wg sync.WaitGroup
 	for i, c := range to {
 		wg.Go(func() {
-			if a, router, err := n.routing.Ask(ctx, request, c, n.kadConnect()); err == nil && router && a.Responsible {
+			a, router, err := n.routing.Ask(ctx, request, c, n.kadConnect())
+			if err != nil {
+				return
+			}
+			answered.Store(true)
+			if router && a.Responsible {
 				answers[i] = a
 			}
 		})
@@ -740,7 +917,7 @@ func (n *Node) askAll(ctx context.Context, request *wire.KadRequest, to []kad.Co
 			out = append(out, kad.Result{Contact: to[i], Answer: a})
 		}
 	}
-	return out
+	return out, answered.Load()
 }
 
 // batchVerdict judges a batched target by §10.4 step 4.
@@ -748,7 +925,7 @@ type batchVerdict int
 
 const (
 	batchStored  batchVerdict = iota // stored, or refused by every member: any node would
-	batchBusy                        // short only by BUSY: keeps its deadline
+	batchBusy                        // short only by BUSY: tried again later
 	batchOwnLook                     // gets its own lookup
 )
 
@@ -757,14 +934,18 @@ const (
 // further nodes'. "The others answered REJECTED or OLDER" holds only when
 // every member answered: a member that gave no answer did not refuse, so
 // one STORED, one REJECTED and six silent members give an own lookup
-// (review router d).
+// (review router d). A set of fewer than 4 members that all answered STORED
+// has no others: stored (review P4). BUSY is no reason for an own lookup:
+// a target that would be stored had the BUSY nodes taken it waits (review
+// P1).
 func judgeBatch(members int, set, further tally) batchVerdict {
+	stored, busy := set.stored+further.stored, set.busy+further.busy
 	switch {
-	case set.stored+further.stored >= storedQuorum:
+	case stored >= storedQuorum:
 		return batchStored
-	case set.refused > 0 && set.stored+set.refused == members:
+	case members > 0 && set.stored+set.refused == members:
 		return batchStored
-	case set.busy > 0 && set.stored+set.refused+set.busy == members:
+	case busy > 0 && (stored+busy >= storedQuorum || set.stored+set.refused+set.busy == members):
 		return batchBusy
 	}
 	return batchOwnLook
@@ -808,16 +989,20 @@ func (p *kadPublisher) sourceJob(ctx context.Context, fam *sourceFamily, t *sour
 	if n.uploads.Info(t.root) == nil {
 		// Unshared without RemoveShare: looked at again later.
 		p.mu.Lock()
-		t.due, t.restore = time.Now().Add(storeRetry), false
+		t.postpone(time.Now().Add(storeRetry))
 		p.mu.Unlock()
 		return
 	}
 	peer := n.sourcePeer()
 	request := &wire.KadRequest{Kind: wire.Kind_SOURCE, Target: t.id[:], Store: &wire.Store{Source: peer}}
-	if name := p.fileName(t.root); name != "" {
+	// Without also the record is replaced whole, so its name goes along
+	// every time; none clears the one held (§10.3).
+	name := n.sourceName(t.root)
+	if name != "" {
 		request.Store.FileNames = []string{name}
 	}
 	p.mu.Lock()
+	t.named = t.named || name != ""
 	seeds := slices.Clone(fam.seeds)
 	p.mu.Unlock()
 	set, err := n.routing.LookupSet(ctx, request, fam.ipv6, seeds, n.kadConnect())
@@ -840,11 +1025,15 @@ func (p *kadPublisher) sourceJob(ctx context.Context, fam *sourceFamily, t *sour
 			fam.seeds = append(fam.seeds, r.Contact)
 		}
 	}
+	// Its own lookup is done, whatever came of it: when due again it may go
+	// in a batch (step 4).
+	t.own = false
 	if sourceSucceeded(count, more) {
-		t.own = false
+		t.named = name != ""
 		p.stored(t, peer, current, now)
 	} else {
-		t.due, t.restore = now.Add(storeRetry), false
+		t.busyWait = 0
+		t.postpone(now.Add(storeRetry))
 	}
 	var batch []*sourceTarget
 	if len(set.Closest) > 0 {
@@ -863,6 +1052,7 @@ func (p *kadPublisher) sourceJob(ctx context.Context, fam *sourceFamily, t *sour
 // the next re-store, paced by §10.4 Own address changed.
 func (p *kadPublisher) stored(t *sourceTarget, peer, current *wire.Peer, now time.Time) {
 	t.stored, t.peer, t.due, t.restore = now, peer, now.Add(sourceRenew), false
+	t.owed, t.busyWait = false, 0
 	if !peerChanged(peer, current) {
 		return
 	}
@@ -939,7 +1129,8 @@ func commonPrefix(a, b kad.ID) int {
 // lie closer to it than the closest set's furthest node, at most 256 (§10.4
 // step 3), and marks them busy; p.mu held. A target stored less than 2 h
 // ago is left out unless an own address change is being stored, and so is
-// one waiting for its own lookup.
+// one waiting for its own lookup, and one whose record may be held with a
+// name it no longer has: only a request of its own clears it (§10.3).
 func (p *kadPublisher) pickBatch(fam *sourceFamily, primary *sourceTarget, set kad.LookupResult, now time.Time) []*sourceTarget {
 	at := fam.find(primary.id)
 	if at < 0 {
@@ -956,13 +1147,20 @@ func (p *kadPublisher) pickBatch(fam *sourceFamily, primary *sourceTarget, set k
 			break
 		}
 		fresh := !t.stored.IsZero() && now.Sub(t.stored) < batchFresh
-		if t.busy || t.own || fresh && !t.restore || !distanceLess(t.id, primary.id, radius, primary.id) || p.n.uploads.Info(t.root) == nil {
+		if t.busy || t.own || fresh && !t.restore && !t.owed || p.withdrawsName(t) || !distanceLess(t.id, primary.id, radius, primary.id) || p.n.uploads.Info(t.root) == nil {
 			continue
 		}
 		t.busy = true
 		batch = append(batch, t)
 	}
 	return batch
+}
+
+// withdrawsName reports a target without a name now, whose record may be
+// held with one: sent before, or by an earlier share of the file this
+// publisher no longer remembers; p.mu held.
+func (p *kadPublisher) withdrawsName(t *sourceTarget) bool {
+	return (t.named || t.stored.IsZero() && p.n.config.PublishNames) && p.n.sourceName(t.root) == ""
 }
 
 // batch sends the batch to every node of the closest set at once in one
@@ -985,11 +1183,11 @@ func (p *kadPublisher) batch(ctx context.Context, fam *sourceFamily, primary *so
 		s := &wire.Store{Source: peer}
 		names := []string{""} // entry 0 left as stored by the lookup
 		if first != primary {
-			names[0] = p.fileName(first.root)
+			names[0] = n.sourceName(first.root)
 		}
 		for _, t := range rest {
 			s.Also = append(s.Also, t.id[:]...)
-			names = append(names, p.fileName(t.root))
+			names = append(names, n.sourceName(t.root))
 		}
 		if slices.ContainsFunc(names, func(s string) bool { return s != "" }) {
 			s.FileNames = names
@@ -1000,8 +1198,26 @@ func (p *kadPublisher) batch(ctx context.Context, fam *sourceFamily, primary *so
 	for _, r := range set.Closest {
 		members = append(members, r.Contact)
 	}
-	answers := n.askAll(ctx, request(primary, batch), members)
+	p.mu.Lock()
+	for _, t := range batch {
+		t.named = t.named || n.sourceName(t.root) != ""
+	}
+	p.mu.Unlock()
+	answers, answered := n.askAll(ctx, request(primary, batch), members)
 	if ctx.Err() != nil {
+		return
+	}
+	if !answered {
+		// Nobody answered at all, as in a network blip: no own lookups,
+		// all of them again after 10 min (step 4, review P1).
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.dirty = true
+		at := time.Now().Add(storeRetry)
+		for _, t := range batch {
+			t.busyWait = 0
+			t.postpone(at)
+		}
 		return
 	}
 	counts := make([]tally, len(batch))
@@ -1029,7 +1245,10 @@ func (p *kadPublisher) batch(ctx context.Context, fam *sourceFamily, primary *so
 		for _, i := range short[1:] {
 			rest = append(rest, batch[i])
 		}
-		round := furtherResult{asked: n.askAll(ctx, request(batch[short[0]], rest), to)}
+		// With no rest it has no also and replaces the record whole: it
+		// carries everything this node publishes of the file (§10.3).
+		asked, _ := n.askAll(ctx, request(batch[short[0]], rest), to)
+		round := furtherResult{asked: asked}
 		for j, i := range short {
 			more[i] = round.tally(j)
 		}
@@ -1047,18 +1266,22 @@ func (p *kadPublisher) batch(ctx context.Context, fam *sourceFamily, primary *so
 		case batchStored:
 			p.stored(t, peer, current, now)
 		case batchBusy:
-			// BUSY is transient: the target keeps its deadline.
+			// Transient: no own lookup because of it.
+			t.heldByBusy(counts[i].stored+more[i].stored > 0, now)
 		default:
+			t.busyWait = 0
 			t.own, t.due = true, now // its own lookup, next
 		}
 	}
 }
 
-func (p *kadPublisher) fileName(root filehash.Digest) string {
-	if !p.n.config.PublishNames {
+// sourceName is the name a SOURCE record of root carries (§10.3 Names with
+// source records), "" for none.
+func (n *Node) sourceName(root filehash.Digest) string {
+	if !n.config.PublishNames {
 		return ""
 	}
-	if info := p.n.uploads.Info(root); info != nil && len(info.Name) <= 255 {
+	if info := n.uploads.Info(root); info != nil && len(info.Name) <= 255 {
 		return info.Name
 	}
 	return ""
@@ -1143,6 +1366,27 @@ func (p *kadPublisher) keywordExpires(word string, taken map[nameKey]bool, now t
 	return group.Add(keywordRenewal)
 }
 
+// signExpires is the expires to sign for record k when its keyword's group
+// has group: later than any signed for it before, whatever its name was
+// then, or the nodes holding that one answer OLDER and keep it (§10.7,
+// review P2). So a record that may be held for longer than group gets the
+// full 7 days; p.mu held.
+func (p *kadPublisher) signExpires(k nameKey, group, now time.Time) time.Time {
+	full := now.Add(keywordExpiry)
+	r, _ := p.names.get(k)
+	switch {
+	case r.expires.IsZero() && now.Before(p.signFull):
+		return full
+	case r.expires.Unix() < group.Unix() || r.expires.IsZero():
+		return group
+	case r.expires.Unix() >= full.Unix() && r.expires.Before(full.Add(time.Minute)):
+		// Signed within this second: one more, inside the hour storing
+		// nodes allow for clocks.
+		return r.expires.Add(time.Second)
+	}
+	return full
+}
+
 // nameJob stores the given keyword records of one keyword, at most 256 in
 // one Store, in every family the node publishes in, and judges each record
 // by §10.8 Publisher.
@@ -1158,7 +1402,13 @@ func (p *kadPublisher) nameJob(ctx context.Context, word string, keys []nameKey,
 		taken[k] = true
 	}
 	p.mu.Lock()
-	expires := p.keywordExpires(word, taken, now)
+	group := p.keywordExpires(word, taken, now)
+	expires := make(map[nameKey]time.Time)
+	began := make(map[nameKey]time.Time)
+	for _, k := range keys {
+		r, _ := p.names.get(k)
+		expires[k], began[k] = p.signExpires(k, group, now), r.at
+	}
 	p.mu.Unlock()
 	target := kad.KeywordTarget(word, 0)
 	var files []*wire.Signed
@@ -1170,15 +1420,27 @@ func (p *kadPublisher) nameJob(ctx context.Context, word string, keys []nameKey,
 			next[k] = now.Add(storeRetry) // unshared without RemoveShare
 			continue
 		}
-		envelope, err := kad.SignRecord(n.key, wire.Kind_KEYWORD, target, 0, &wire.Record{File: info, Expires: uint64(expires.Unix())})
+		envelope, err := kad.SignRecord(n.key, wire.Kind_KEYWORD, target, 0, &wire.Record{File: info, Expires: uint64(expires[k].Unix())})
 		if err != nil {
 			p.warn(err)
-			next[k] = expires.Add(-keywordRenewal) // offered again at the next refresh
+			next[k] = expires[k].Add(-keywordRenewal) // offered again at the next refresh
 			continue
 		}
 		files = append(files, envelope)
 		signed = append(signed, k)
 	}
+	// From here on nodes may hold them, however the Store is judged.
+	p.mu.Lock()
+	p.dirty = true
+	for _, k := range signed {
+		if r, ok := p.names.get(k); ok {
+			r.expires = later(r.expires, expires[k])
+			p.names.set(k, r)
+		} else {
+			p.forget(k, expires[k], now)
+		}
+	}
+	p.mu.Unlock()
 	retry := make([]bool, len(signed))
 	if len(files) > 0 {
 		request := &wire.KadRequest{Kind: wire.Kind_KEYWORD, Target: target[:], Store: &wire.Store{Files: files}}
@@ -1201,7 +1463,7 @@ func (p *kadPublisher) nameJob(ctx context.Context, word string, keys []nameKey,
 		if retry[i] {
 			next[k] = now.Add(storeRetry)
 		} else {
-			next[k] = expires.Add(-keywordRenewal)
+			next[k] = expires[k].Add(-keywordRenewal)
 			stored[k] = true
 		}
 	}
@@ -1209,10 +1471,12 @@ func (p *kadPublisher) nameJob(ctx context.Context, word string, keys []nameKey,
 	defer p.mu.Unlock()
 	p.dirty = true
 	for k, at := range next {
-		if r, ok := p.names.get(k); ok { // not removed meanwhile
+		// Not removed meanwhile, nor shared again: then it is due anew.
+		if r, ok := p.names.get(k); ok && r.at.Equal(began[k]) {
 			// Stored or refused: out until expires, renewed 2 h before.
 			// A retry stays what it was: a renewal keeps its lapse.
-			p.names.set(k, nameRecord{at: at, renew: r.renew || stored[k]})
+			r.at, r.renew = at, r.renew || stored[k]
+			p.names.set(k, r)
 		}
 	}
 }
@@ -1380,11 +1644,17 @@ func (p *kadPublisher) share(c shareChange, now time.Time) {
 			fam.targets = slices.Delete(fam.targets, i, i+1)
 		}
 	}
+	for _, word := range p.names.words(c.root) {
+		k := nameKey{c.root, word}
+		r, _ := p.names.get(k)
+		p.forget(k, r.expires, now)
+	}
 	p.names.deleteRoot(c.root)
 	if c.add && p.n.config.PublishNames {
 		if info := p.n.uploads.Info(c.root); info != nil {
 			for _, word := range publicationWords(info.Name) {
-				p.names.set(nameKey{c.root, word}, nameRecord{at: now})
+				k := nameKey{c.root, word}
+				p.names.set(k, nameRecord{at: now, expires: p.recall(k)})
 			}
 		}
 	}

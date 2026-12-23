@@ -126,8 +126,8 @@ func TestKadPublishWithoutIndex(t *testing.T) {
 	}
 }
 
-// §10.4 step 1: without persisted store times the first stores spread over
-// 4 h; persisted ones keep their deadlines, those of targets not stored yet
+// §10.4 step 1: without persisted store times the first stores are spread
+// (review P3: few of them over less than 4 h); persisted ones keep their deadlines, those of targets not stored yet
 // included (review router 4), and only a file new since then is stored at
 // once. §10.4 Deadline: a store no node answered is tried again after 10
 // min.
@@ -152,7 +152,7 @@ func TestKadPublishTiming(t *testing.T) {
 	for _, target := range p.families[0].targets {
 		dues = append(dues, target.due.Sub(now))
 	}
-	if dues[0] != 0 || dues[1] != publishSpread/3 || dues[2] != 2*publishSpread/3 {
+	if dues[0] != 0 || dues[1] != publishGap || dues[2] != 2*publishGap {
 		t.Fatal("first deadlines", dues)
 	}
 	want := make(map[filehash.Digest]time.Time)

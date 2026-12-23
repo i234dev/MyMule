@@ -25,42 +25,95 @@ func (n *Node) Sources(ctx context.Context, root filehash.Digest) ([]kad.Contact
 	return contacts, err
 }
 
+// discover returns the direct endpoints and the relay routes of the
+// sources found, in the order sources takes them.
 func (n *Node) discover(ctx context.Context, root filehash.Digest) ([]kad.Contact, []relayRoute, error) {
+	peers, err := n.sources(ctx, root)
+	var contacts []kad.Contact
 	var routes []relayRoute
-	seen := map[kad.Contact]bool{}
-	var out []kad.Contact
+	for _, p := range peers {
+		for _, ep := range p.eps {
+			contacts = append(contacts, kad.Contact{ID: p.id, Endpoint: ep})
+		}
+		for _, via := range p.relays {
+			routes = append(routes, relayRoute{p.id, via})
+		}
+	}
+	return contacts, routes, err
+}
+
+// sources asks the index nodes and the closest set of each family for the
+// file's sources and takes their answers in turn (mergeAnswers).
+func (n *Node) sources(ctx context.Context, root filehash.Digest) ([]*sourcePeer, error) {
 	indexed, errs := n.indexSources(ctx, root)
-	for _, v6 := range []bool{false, true} {
+	groups := [3][]kad.Result{indexed}
+	for i, v6 := range []bool{false, true} {
 		results, err := n.Lookup(ctx, &wire.KadRequest{Kind: wire.Kind_SOURCE, Target: root[:16], Search: &wire.Query{}}, v6, nil)
 		if err != nil {
 			errs = append(errs, err)
 		}
-		if !v6 {
-			results = append(results, indexed...)
-		}
-		for _, r := range results {
-			for _, p := range r.Answer.Sources {
-				if len(p.Id) != 16 || kad.ID(p.Id) == n.id {
-					continue
-				}
-				if len(routes) < 48 {
-					routes = append(routes, n.routes(p)...)
-				}
-				for _, raw := range [][]byte{p.Ep6, p.Ep4} {
-					ep, err := endpoint.Parse(raw)
-					if err != nil || !endpoint.Allowed(ep, n.config.NetworkName != "") {
-						continue
-					}
-					c := kad.Contact{ID: kad.ID(p.Id), Endpoint: ep}
-					if !seen[c] {
-						out = append(out, c)
-						seen[c] = true
-					}
-				}
+		groups[1+i] = results
+	}
+	// Index nodes, IPv4 and IPv6 in turn too: none waits behind another.
+	var results []kad.Result
+	for i := range max(len(groups[0]), len(groups[1]), len(groups[2])) {
+		for _, g := range groups {
+			if i < len(g) {
+				results = append(results, g[i])
 			}
 		}
 	}
-	return out, routes, errors.Join(errs...)
+	return n.mergeAnswers(results), errors.Join(errs...)
+}
+
+// mergeAnswers orders the sources of several answers: one of each storing
+// node per round, so that a node returning false or dead ones puts none
+// ahead of the others' (review D2; ip-diversity.md §2.5: records are
+// unsigned). A dual-stack storing node asked in both families is one node.
+func (n *Node) mergeAnswers(results []kad.Result) []*sourcePeer {
+	type queue struct {
+		records []*sourcePeer
+		seen    map[kad.ID]bool
+	}
+	byNode := make(map[kad.ID]*queue)
+	var queues []*queue
+	for _, r := range results {
+		q := byNode[r.Contact.ID]
+		if q == nil {
+			q = &queue{seen: make(map[kad.ID]bool)}
+			byNode[r.Contact.ID] = q
+			queues = append(queues, q)
+		}
+		for _, p := range r.Answer.Sources {
+			// A storing node holds one record per source (§10.3).
+			if len(p.Id) != 16 || kad.ID(p.Id) == n.id || q.seen[kad.ID(p.Id)] {
+				continue
+			}
+			record := &sourcePeer{id: kad.ID(p.Id)}
+			for _, raw := range [][]byte{p.Ep6, p.Ep4} {
+				if ep, err := endpoint.Parse(raw); err == nil && endpoint.Allowed(ep, n.config.NetworkName != "") {
+					record.eps = append(record.eps, ep)
+				}
+			}
+			for _, route := range n.routes(p) {
+				record.relays = append(record.relays, route.via)
+			}
+			if len(record.eps)+len(record.relays) > 0 {
+				q.seen[record.id] = true
+				q.records = append(q.records, record)
+			}
+		}
+	}
+	var records []*sourcePeer
+	for i, more := 0, true; more; i++ {
+		more = false
+		for _, q := range queues {
+			if i < len(q.records) {
+				records, more = append(records, q.records[i]), true
+			}
+		}
+	}
+	return mergeSources(n.id, records)
 }
 
 // maxExtraIndexes is how many listed index nodes a search asks besides the
@@ -117,51 +170,77 @@ type sourcePeer struct {
 	relays []kad.Contact
 }
 
-// sourcePeers groups direct endpoints and relay routes by node ID, in the
-// order found, among the first 48 contacts; at most relaysPerPeer relays
-// each.
-func sourcePeers(self kad.ID, contacts []kad.Contact, routes []relayRoute) []*sourcePeer {
+// mergeSources groups records by node ID, in the order found. A source has
+// at most relaysPerPeer relays, taken from its records in turn: a forged
+// record can neither add Punches to every try (review N22) nor push out
+// the relays of the honest ones.
+func mergeSources(self kad.ID, records []*sourcePeer) []*sourcePeer {
 	var out []*sourcePeer
 	byID := map[kad.ID]*sourcePeer{}
-	get := func(id kad.ID) *sourcePeer {
-		if p := byID[id]; p != nil {
-			return p
-		}
-		p := &sourcePeer{id: id}
-		byID[id] = p
-		out = append(out, p)
-		return p
-	}
-	for _, c := range contacts[:min(48, len(contacts))] {
-		if c.ID == self {
+	relays := map[kad.ID][][]kad.Contact{}
+	for _, r := range records {
+		if r.id == self {
 			continue
 		}
-		if p := get(c.ID); !slices.Contains(p.eps, c.Endpoint) {
-			p.eps = append(p.eps, c.Endpoint)
+		p := byID[r.id]
+		if p == nil {
+			p = &sourcePeer{id: r.id}
+			byID[r.id] = p
+			out = append(out, p)
+		}
+		for _, ep := range r.eps {
+			if !slices.Contains(p.eps, ep) {
+				p.eps = append(p.eps, ep)
+			}
+		}
+		if len(r.relays) > 0 {
+			relays[r.id] = append(relays[r.id], r.relays)
 		}
 	}
-	for _, r := range routes {
-		if r.target == self {
-			continue
-		}
-		// Relays of one peer merged over its records stay bounded: a
-		// forged record cannot add Punches to every try (review N22).
-		if p := get(r.target); len(p.relays) < relaysPerPeer && !slices.Contains(p.relays, r.via) {
-			p.relays = append(p.relays, r.via)
+	for _, p := range out {
+		lists := relays[p.id]
+		for i, more := 0, true; more && len(p.relays) < relaysPerPeer; i++ {
+			more = false
+			for _, list := range lists {
+				if i >= len(list) {
+					continue
+				}
+				more = true
+				if len(p.relays) < relaysPerPeer && !slices.Contains(p.relays, list[i]) {
+					p.relays = append(p.relays, list[i])
+				}
+			}
 		}
 	}
 	return out
+}
+
+// sourcePeers groups the contacts a caller supplies, and relay routes, by
+// node ID in their order.
+func sourcePeers(self kad.ID, contacts []kad.Contact, routes []relayRoute) []*sourcePeer {
+	var records []*sourcePeer
+	for _, c := range contacts {
+		records = append(records, &sourcePeer{id: c.ID, eps: []netip.AddrPort{c.Endpoint}})
+	}
+	for _, r := range routes {
+		records = append(records, &sourcePeer{id: r.target, relays: []kad.Contact{r.via}})
+	}
+	return mergeSources(self, records)
 }
 
 // SourcesKeptError ends a Resume that left the file incomplete while
 // sources over a dial limit were kept (ip-diversity.md §2.5: an address
 // that would exceed a limit is not dialled, but kept and tried in a later
 // hour). Resume does not wait for that hour: the caller resumes again from
-// Retry on, with the same sources (review D1 item 1). It wraps the error of
-// the download, so errors.Is(err, transfer.ErrIncomplete) holds.
+// Retry on (review D1 item 1), best with no sources, which searches anew:
+// an hour later records may have expired or moved, and a source known only
+// by its relays has no endpoint to hand over. It wraps the error of the
+// download, so errors.Is(err, transfer.ErrIncomplete) holds.
 type SourcesKeptError struct {
-	// Sources are the kept sources' endpoints; a source known only by its
-	// relays is counted in Kept but has none here.
+	// Sources are the endpoints of the kept ones among the sources the
+	// caller gave Resume. It is empty when Resume searched for them itself,
+	// so that passing it back searches again and loses none (ip-diversity.md
+	// §2.5, review Q3).
 	Sources []kad.Contact
 	Kept    int       // kept sources, by node ID
 	Retry   time.Time // when the first of them may be dialled
@@ -185,17 +264,16 @@ func (n *Node) Resume(ctx context.Context, sources []kad.Contact, root filehash.
 	defer cancel()
 	stop := context.AfterFunc(n.ctx, cancel)
 	defer stop()
-	var routes []relayRoute
-	if len(sources) == 0 && size > 0 {
+	peers := sourcePeers(n.id, sources, nil)
+	searched := len(sources) == 0 && size > 0
+	if searched {
 		var err error
-		sources, routes, err = n.discover(ctx, root)
-		if err != nil && len(sources) == 0 && len(routes) == 0 {
+		peers, err = n.sources(ctx, root)
+		if err != nil && len(peers) == 0 {
 			return err
 		}
 	}
 	scope := fileScope(root)
-	peers := sourcePeers(n.id, sources, routes)
-	n.rememberRoutes(peers, scope)
 	dials := n.dialSources(ctx, scope, peers)
 	defer dials.stop()
 	if ctx.Err() != nil {
@@ -217,6 +295,9 @@ func (n *Node) Resume(ctx context.Context, sources []kad.Contact, root filehash.
 	}
 	out := &SourcesKeptError{Kept: len(kept), Retry: retry, Err: err}
 	for _, p := range kept {
+		if searched {
+			break
+		}
 		for _, ep := range p.eps {
 			out.Sources = append(out.Sources, kad.Contact{ID: p.id, Endpoint: ep})
 		}
@@ -303,8 +384,11 @@ func (g *dialGate) resume() bool {
 	return true
 }
 
-// dialSources connects to the sources at once, each by the dial race and
-// punch tries of §8.3 and §9.5, up to 16 of them. It returns the sessions
+// dialSources connects to the sources, each by the dial race and punch
+// tries of §8.3 and §9.5, until 16 of them answered: dialledSources at
+// once, in order, the next as soon as one failed or is kept back by a dial
+// limit, so neither false nor dead sources hide the ones after them (review
+// D2). It returns the sessions
 // that answered once every dial ended, 16 answered, or the gather time after
 // the first answer: a connection idles out 30 s after its last packet and gets
 // no PING before a file stream opens on it (§4.1), so the sessions that
@@ -326,12 +410,20 @@ func (n *Node) dialSources(ctx context.Context, scope dialScope, peers []*source
 	out := &sourceDials{stop: stop, ended: make(chan struct{})}
 	results := make(chan *protocol.Session, len(peers))
 	gate := newDialGate(len(peers))
+	slots := make(chan struct{}, dialledSources)
 	var wg sync.WaitGroup
-	for _, p := range peers {
-		wg.Go(func() {
-			results <- n.reachSource(dctx, scope, p, gate, out)
-		})
-	}
+	wg.Go(func() {
+		for _, p := range peers {
+			select {
+			case slots <- struct{}{}:
+			case <-dctx.Done():
+				return // nobody waits for the others' results any more
+			}
+			wg.Go(func() {
+				results <- n.reachSource(dctx, scope, p, gate, slots, out)
+			})
+		}
+	})
 	go func() { wg.Wait(); close(out.ended) }()
 	var sessions []*protocol.Session
 	var gather <-chan time.Time
@@ -390,18 +482,25 @@ collect:
 	return out
 }
 
-const activeSources = 16 // sessions of one Assemble
+const (
+	activeSources  = 16 // sessions of one Assemble
+	dialledSources = 48 // sources of one download dialled at once
+)
 
 // reachSource reaches one source; nil when it cannot be reached or ctx
 // ends. While its addresses are over a dial limit it waits for a change
 // of the budget or its retry time, as long as gate says another source is
 // being dialled; then, or when ctx ends while it waits, it is kept in out.
-func (n *Node) reachSource(ctx context.Context, scope dialScope, p *sourcePeer, gate *dialGate, out *sourceDials) *protocol.Session {
+// It is called holding one of slots, and holds none while it waits.
+func (n *Node) reachSource(ctx context.Context, scope dialScope, p *sourcePeer, gate *dialGate, slots chan struct{}, out *sourceDials) *protocol.Session {
 	budget := &n.traversal.budget
 	for {
 		changed := budget.changes()
 		s, err := n.reachPeer(ctx, scope, p.id, p.eps, p.relays)
+		<-slots
 		if err == nil {
+			// For its redial, should it queue this node (§12.5).
+			n.rememberRoutes([]*sourcePeer{p}, scope)
 			gate.pause()
 			return s
 		}
@@ -427,6 +526,13 @@ func (n *Node) reachSource(ctx context.Context, scope dialScope, p *sourcePeer, 
 		}
 		timer.Stop()
 		if ctx.Err() != nil || !gate.resume() {
+			out.keep(p, n.retryTime(scope, p, until))
+			return nil
+		}
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			gate.pause()
 			out.keep(p, n.retryTime(scope, p, until))
 			return nil
 		}

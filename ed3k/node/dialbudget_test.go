@@ -326,9 +326,11 @@ func TestDialBudgetDeferredSourceRetried(t *testing.T) {
 	defer cancel()
 	gate := newDialGate(2) // this source, and the one holding the pending dial
 	out := &sourceDials{}
+	slots := make(chan struct{}, 1)
+	slots <- struct{}{} // held by the call
 	done := make(chan *protocol.Session, 1)
 	go func() {
-		done <- n.reachSource(ctx, fileA, &sourcePeer{id: kad.ID{3}, eps: []netip.AddrPort{ep}}, gate, out)
+		done <- n.reachSource(ctx, fileA, &sourcePeer{id: kad.ID{3}, eps: []netip.AddrPort{ep}}, gate, slots, out)
 	}()
 	time.Sleep(200 * time.Millisecond)
 	if dials.Load() != 0 {
@@ -356,7 +358,8 @@ func TestDialBudgetDeferredSourceRetried(t *testing.T) {
 	mustBegin(t, &n.traversal.budget, fileB, ep, 2).done(false)
 	out = &sourceDials{}
 	began := time.Now()
-	if s := n.reachSource(ctx, fileB, &sourcePeer{id: kad.ID{4}, eps: []netip.AddrPort{ep}}, newDialGate(1), out); s != nil {
+	slots <- struct{}{}
+	if s := n.reachSource(ctx, fileB, &sourcePeer{id: kad.ID{4}, eps: []netip.AddrPort{ep}}, newDialGate(1), slots, out); s != nil {
 		t.Fatal("session over the limit")
 	}
 	if took := time.Since(began); took > time.Second || dials.Load() != 0 {

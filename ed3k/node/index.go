@@ -150,6 +150,11 @@ func (n *Node) Announce(ctx context.Context, root filehash.Digest) error {
 		return ErrSourceHeld
 	}
 	r := &wire.KadRequest{Kind: wire.Kind_SOURCE, Target: root[:16], Store: &wire.Store{Source: n.sourcePeer()}}
+	if name := n.sourceName(root); name != "" {
+		// Without also the record is replaced whole: without its name, one
+		// stored through Kad at the same node would lose it (§10.3).
+		r.Store.FileNames = []string{name}
+	}
 	answer, _, err := n.indexRequest(ctx, r)
 	if err == nil && (len(answer.Results) > 1 || len(answer.Results) == 1 && answer.Results[0] != wire.StoreResult_STORED) {
 		err = errors.New("ed3k: source declined")

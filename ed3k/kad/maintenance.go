@@ -180,7 +180,8 @@ const refreshLookups = 4
 // Maintain performs a bounded batch of due checks, and starts the due
 // bucket refreshes in background (review K25): a refresh lookup takes up to
 // 60 s, and the sweep must keep its pace while the network is down. A
-// refresh finding no free slot runs at a later sweep.
+// refresh finding no free slot runs at a later sweep. While the table is
+// thin it also checks ROUTERs that dialled in (§10.2, review K47).
 func (n *Node) Maintain(ctx context.Context, v6 bool, connect Connect) {
 	table := n.Table(v6)
 	contacts, targets := table.dueWork(time.Now())
@@ -193,6 +194,12 @@ func (n *Node) Maintain(ctx context.Context, v6 bool, connect Connect) {
 			}()
 		default:
 			table.redo(target, time.Now())
+		}
+	}
+	// An index node without ROUTER keeps no table (§11 Kad duty).
+	if dialIns := table.takeDialIns(time.Now(), dialInSweep); !n.config.Index {
+		for _, c := range dialIns {
+			n.verifyDialledIn(ctx, c, connect)
 		}
 	}
 	for _, c := range contacts {
@@ -302,46 +309,75 @@ func (t *Table) reschedule(now time.Time) {
 }
 
 // dialInChecks bounds the one-off outbound checks of contacts known only
-// from their inbound connection: one per node ID per hour, at most
-// maxDialInChecks remembered.
+// from their inbound connection, over an hour: one per node ID, a few per
+// address group, maxDialInChecks in all. Inbound connections cost an
+// attacker little; the checks they cause must not (review K47).
 type dialInChecks struct {
 	mu sync.Mutex
-	at map[ID]time.Time
+	at map[ID]dialInCheck
+}
+
+type dialInCheck struct {
+	at     time.Time
+	groups addressGroups
+	exempt bool // private address in a named network: no group limits
 }
 
 const (
 	maxDialInChecks  = 1024
 	dialInCheckAgain = time.Hour
+	dialInHost       = 2
+	dialInSite       = 4
+	dialInBlock      = 8
+	// dialInSweep is how many dialled-in ROUTERs one maintenance sweep of
+	// a thin table checks.
+	dialInSweep = 4
 )
+
+// admit counts a check of c, or reports that it is over a limit.
+func (x *dialInChecks) admit(c Contact, exempt bool, now time.Time) bool {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.at == nil {
+		x.at = make(map[ID]dialInCheck)
+	}
+	g := groups(c.Endpoint.Addr())
+	host, site, block := 0, 0, 0
+	for id, old := range x.at {
+		if now.Sub(old.at) >= dialInCheckAgain {
+			delete(x.at, id)
+			continue
+		}
+		if old.exempt {
+			continue
+		}
+		if old.groups.host == g.host {
+			host++
+		}
+		if old.groups.site == g.site {
+			site++
+		}
+		if old.groups.block == g.block {
+			block++
+		}
+	}
+	if _, found := x.at[c.ID]; found || len(x.at) >= maxDialInChecks ||
+		!exempt && (host >= dialInHost || site >= dialInSite || block >= dialInBlock) {
+		return false
+	}
+	x.at[c.ID] = dialInCheck{now, g, exempt}
+	return true
+}
 
 // verifyDialledIn opens the outbound check of §10.2 Contacts that dialled
 // in beside the contact's inbound connection (transport.WithCheckDial); a
-// Hello there saying ROUTER and nat = 1 inserts it (ObserveOutbound). The
-// check runs in background and is never closed on this node's account.
+// Hello there saying ROUTER and nat = 1 inserts it (ObserveOutbound). c
+// holds the observed address of that connection. The check runs in
+// background and is never closed on this node's account.
 func (n *Node) verifyDialledIn(ctx context.Context, c Contact, connect Connect) {
-	x := &n.dialIn
-	now := time.Now()
-	x.mu.Lock()
-	if x.at == nil {
-		x.at = make(map[ID]time.Time)
-	}
-	if last, found := x.at[c.ID]; found && now.Sub(last) < dialInCheckAgain {
-		x.mu.Unlock()
+	if !n.dialIn.admit(c, n.Table(c.Endpoint.Addr().Is6()).exempt(c.Endpoint), time.Now()) {
 		return
 	}
-	if len(x.at) >= maxDialInChecks {
-		for id, last := range x.at {
-			if now.Sub(last) >= dialInCheckAgain {
-				delete(x.at, id)
-			}
-		}
-	}
-	if len(x.at) >= maxDialInChecks {
-		x.mu.Unlock()
-		return
-	}
-	x.at[c.ID] = now
-	x.mu.Unlock()
 	go func() {
 		check, cancel := context.WithTimeout(transport.WithCheckDial(context.WithoutCancel(ctx)), 10*time.Second)
 		defer cancel()

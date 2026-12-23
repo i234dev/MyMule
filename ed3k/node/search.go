@@ -153,13 +153,14 @@ func searchTerms(text string) (target string, all []string, ok bool) {
 }
 
 // kadFallbackHits is how many hits from the index node make a search skip
-// Kad: fewer, and Kad is asked too (§10.5 fallback).
+// Kad: fewer, and Kad is asked too. When a search also asks Kad is local
+// policy (§11 Kad always); publishing there always happens (Advertise).
 const kadFallbackHits = 10
 
 // Search returns verified keyword claims. Sizes and aliases still require
 // verification against file contents. Bound paging and deduplicate by root.
-// It asks the index node in use; Kad is the fallback (§10.5) when that
-// gives fewer than kadFallbackHits hits.
+// It asks the index node in use, and Kad when that gives fewer than
+// kadFallbackHits hits.
 func (n *Node) Search(ctx context.Context, text string) ([]*wire.FileInfo, error) {
 	word, others, ok := searchTerms(text)
 	if len(text) > 255 || len(others) > 64 || !ok {
@@ -219,8 +220,8 @@ func (n *Node) Search(ctx context.Context, text string) ([]*wire.FileInfo, error
 			}
 		}
 	}
-	// Kad is the fallback (§10.5): asked when no index node answered, and
-	// when the one that did gave few hits. An index node has what was
+	// Kad is asked when no index node answered, and when the one that did
+	// gave few hits (§11 Kad always). An index node has what was
 	// published there, Kad what was published in Kad (§11 What a searcher
 	// sees), so a file published only in Kad is still found (review router
 	// b).

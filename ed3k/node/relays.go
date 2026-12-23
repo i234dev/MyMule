@@ -17,8 +17,9 @@ import (
 
 // heldRelay is a relay holding our reservation, kept by relay node ID
 // whichever connection holds the slot (review N29), with its endpoints
-// verified as RELAY and nat = 1 on a direct connection we opened in that
-// family (§9.4 Listing). A verified endpoint stays while the reservation
+// verified with nat = 1 on a direct connection we opened in that family
+// (§9.4 Listing). Holding our reservation stands for RELAY, which a relay
+// with every slot taken clears. A verified endpoint stays while the reservation
 // lives, also once it moved to the relay's own connection (§4.6).
 type heldRelay struct {
 	id       kad.ID
@@ -38,15 +39,6 @@ func familyIndex(v6 bool) int {
 	return 0
 }
 
-func verifiedRelay(c kad.Contact, s *protocol.Session) bool {
-	if s == nil || s.Context().Err() != nil || !s.Initiated() {
-		return false
-	}
-	hello := s.PeerHello()
-	observed, err := endpoint.UDP(s.RemoteAddr())
-	return err == nil && observed == c.Endpoint && hello.Caps&2 != 0 && hello.Nat == 1
-}
-
 // heldRelays lists relays holding a live reservation, the one chosen last
 // first.
 func (n *Node) heldRelays() []heldRelay {
@@ -58,7 +50,7 @@ func (n *Node) heldRelays() []heldRelay {
 			continue
 		}
 		for contact, s := range n.live {
-			if contact.ID == h.id && verifiedRelay(contact, s) {
+			if contact.ID == h.id && verifiedEndpoint(contact, s) {
 				h.verified[familyIndex(contact.Endpoint.Addr().Is6())] = contact.Endpoint
 			}
 		}
@@ -231,14 +223,20 @@ func (n *Node) ReserveRelay(ctx context.Context, contact kad.Contact) error {
 	if err != nil {
 		return err
 	}
-	if err := n.relays.Reserve(ctx, session); err != nil {
+	// A slot held there already covers this family too (§9.4 One slot per
+	// leaf), so RELAY cleared by a relay now full is no refusal.
+	reserve := n.relays.Reserve
+	if len(n.relays.Sessions(contact.ID)) > 0 {
+		reserve = n.relays.Move
+	}
+	if err := reserve(ctx, session); err != nil {
 		return err
 	}
 	n.followSuperseded(session)
-	verified := verifiedRelay(contact, session) || n.relayVerified(contact)
+	verified := verifiedEndpoint(contact, session) || n.relayVerified(contact)
 	if !verified && n.mayCheckRelay(contact) {
-		// RELAY was seen in the relay's Hello on the reserving connection
-		// of this family; nat = 1 and the endpoint need a dial of our own.
+		// The reservation stands for RELAY; nat = 1 and the endpoint need
+		// a dial of our own.
 		check, err := n.Connect(transport.WithCheckDial(ctx), contact)
 		verified = err == nil && check.Initiated() && verifiedEndpoint(contact, check)
 	}

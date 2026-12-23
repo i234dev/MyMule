@@ -21,8 +21,8 @@ al responsable de MyMule.
   fue `ecd1039` y `db2ad72` añadió documentación. **No aplicar el parche antiguo**
   sobre esta rama. El procedimiento con parche de `PARA-EL-AUTOR.md` solo sirve
   para reconstruir esa revisión desde la base antigua.
-- [Especificación fijada en UPSTREAM.lock](https://github.com/ed3k-protocol/ed3k-spec/blob/8eddfc0bc1f156a8abb8c4f8621dc7c14a045417/Protocol.md)
-  del borrador 0.2, versión de protocolo 1, revisión `8eddfc0` (antes `68fb333` y `6609a35`). Si el autor usa otra
+- [Especificación fijada en UPSTREAM.lock](https://github.com/ed3k-protocol/ed3k-spec/blob/45cbcc77bb8430adbd72d38ec95b5033cdbe2891/Protocol.md)
+  del borrador 0.2, versión de protocolo 1, revisión `45cbcc7` (antes `8eddfc0`, `68fb333` y `6609a35`). Si el autor usa otra
   revisión, anotar ambas y comparar los cambios antes de modificar el código.
 - [MyMule clásico v1.3.17](https://github.com/i234dev/MyMule/releases/tag/v1.3.17)
   se publicó desde `master` sin ed3k. Las opciones de eMule Security e Hispashare
@@ -92,6 +92,7 @@ los flujos manuales de ed3k. No lanzar una publicación desde esta rama.
 | 19/12/2026 | `db9abef` → `ae13a0e` | Segunda revisión del autor (issue #4 de ed3k-spec): T10 (grave), T11, K17, K19, X16, N16, K18 y unos 30 menores. Todos atendidos. La spec pasa a `68fb333`. |
 | 19/12/2026 | `ae13a0e` → `7fbcefd` | Revisión interna con 5 agentes antes de contestar: 4 graves (W1 Hello en conexión perdedora, X30 slot en subidas lentas, K23 y K24 cuotas y reparto del índice) y unos 10 medios. Todos arreglados con tests. Falta confirmar el CI 50495758643 y responder al autor. |
 | 21/12/2026 | `6726a35` → `5b14434` | Tercera revisión del autor: acepta la ronda 2; nuevos D1 (límites de marcado de ip-diversity §2.5), K40–K44, T14 y publicación en Kad (§10.4) con ROUTER activado por defecto. Spec a `8eddfc0`. Revisión interna posterior: 1 grave (agotar el ledger de un ROUTER) y varios medios, arreglados. Las extensiones se rechazan (DECLINED) a la espera del autor. |
+| 23/12/2026 | `17f5b63` → `HEAD` | Cuarta revisión del autor: bloqueante E1 (un ROUTER guarda los 18 tipos de registro), D2, P1–P4, K45–K48 y quic-go 0.67.0. Spec a `45cbcc7`. Revisión interna del almacén: 5 medios, arreglados. Pendiente de CI, interoperabilidad y de su respuesta. |
 
 ---
 

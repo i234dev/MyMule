@@ -1703,7 +1703,9 @@ hash        = H("ed3k v1 market listing", file) = 28a1c67a3433cacbcbdea0d907b8f9
 ```
 
 **Order** (market.md §4.2, §4.3). One item: the listing above, quantity 1, the rating key;
-`method` DIRECT, `coin` `BTC`, `issued` = section `time` = the sample time, `total` the price:
+`method` DIRECT, `coin` `BTC`, `issued` = section `time` = the sample time, `total` the price.
+The listing has no `shipping` and the item names none, so the order checks of market.md §4.3 would
+refuse it: the vector covers encoding, hashes and signatures only:
 
 ```
 rating key  = cb340cda6596a2a200ab67a24fac09b486a72790e0eb1f098750975792431752
@@ -1984,7 +1986,7 @@ Signed       = 0a2708d0f5b6d6067a1f0a0d6a736f6e7270632f6574684031100118d00f20082
 
 ```
 signed       = "ed3k v1 svc account" ‖ provider node ID ‖ consumer node ID ‖ 00005103      (55 bytes)
-account_sig  = 983c7fa4f75808e6ec2ec85186db71bd9dcc00741d199cebce7f61b4b294c001
+account_sigs = Signature{alg 1}, sig = 983c7fa4f75808e6ec2ec85186db71bd9dcc00741d199cebce7f61b4b294c001
                290e524cdd254f5ef742a2d873f7c9f52080842889be0b0562cea4d33e595004
 ```
 

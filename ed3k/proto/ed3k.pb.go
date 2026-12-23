@@ -538,7 +538,7 @@ const (
 	KeyRefusal_KEY_NO_PASS  KeyRefusal = 1 // no pass, a relay pass, or one that fails or covers nothing new
 	KeyRefusal_KEY_NOT_HELD KeyRefusal = 2 // no key at or above `have` that the pass covers
 	KeyRefusal_KEY_UNKNOWN  KeyRefusal = 3 // no offer known for this scope
-	KeyRefusal_KEY_BUSY     KeyRefusal = 4 // over the limit for this holder key
+	KeyRefusal_KEY_BUSY     KeyRefusal = 4 // over the limit for this holder key, or for this host without a pass   subscription.md §6.2
 )
 
 // Enum value maps for KeyRefusal.
@@ -2130,12 +2130,12 @@ func (x *Query) GetCodec() string {
 
 type Store struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Source        *Peer                  `protobuf:"bytes,1,opt,name=source,proto3" json:"source,omitempty"`                         // SOURCE, and the kinds stored like it (LIVE, SUB, PROXY): my endpoints and relays; `id` MUST be empty   Protocol.md §10.3
+	Source        *Peer                  `protobuf:"bytes,1,opt,name=source,proto3" json:"source,omitempty"`                         // SOURCE, and the kinds stored like it (LIVE, SUB, PROXY, SVC): my endpoints and relays; `id` MUST be empty   Protocol.md §10.3
 	Files         []*Signed              `protobuf:"bytes,2,rep,name=files,proto3" json:"files,omitempty"`                           // KEYWORD: files whose name contains the keyword; a Store holds at most 256 records   Protocol.md §10.3, §10.7
 	Note          *Signed                `protobuf:"bytes,3,opt,name=note,proto3" json:"note,omitempty"`                             // NOTE                                          Protocol.md §10.7
 	Http          []*HttpSource          `protobuf:"bytes,4,rep,name=http,proto3" json:"http,omitempty"`                             // SOURCE: HTTP sources of the file; 3 per publisher and file   http-source.md §2
 	Head          *Signed                `protobuf:"bytes,5,opt,name=head,proto3" json:"head,omitempty"`                             // HEAD, HIDDEN or PART                          file-set.md §5.2
-	Signer        []byte                 `protobuf:"bytes,6,opt,name=signer,proto3" json:"signer,omitempty"`                         // 32 B key under which the records of this Store are checked and counted when it is not the key of the connection; allowed for every signed kind; ignored for SOURCE, LIVE, SUB, FRIEND, MAIL and PROXY   Protocol.md §10.7
+	Signer        []byte                 `protobuf:"bytes,6,opt,name=signer,proto3" json:"signer,omitempty"`                         // 32 B key under which the records of this Store are checked and counted when it is not the key of the connection; allowed for every signed kind; ignored for SOURCE, LIVE, SUB, FRIEND, MAIL, PROXY and SVC   Protocol.md §10.7
 	Members       []*Signed              `protobuf:"bytes,7,rep,name=members,proto3" json:"members,omitempty"`                       // MEMBER                                    file-set.md §6
 	Also          []byte                 `protobuf:"bytes,8,opt,name=also,proto3" json:"also,omitempty"`                             // SOURCE: n × 16 B further targets that get the same record; at most 256   Protocol.md §10.4
 	Sealed        []byte                 `protobuf:"bytes,9,opt,name=sealed,proto3" json:"sealed,omitempty"`                         // FRIEND: exactly 384 B, padded before sealing; any other length than 384 B: REJECTED   friend.md §4
@@ -4814,7 +4814,7 @@ type Mount struct {
 	Key           []byte                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`                            // 32 B owner key of the set that fills this directory   multi-author-set.md §2
 	Id            []byte                 `protobuf:"bytes,2,opt,name=id,proto3" json:"id,omitempty"`                              // its id
 	MaxSize       uint64                 `protobuf:"varint,3,opt,name=max_size,json=maxSize,proto3" json:"max_size,omitempty"`    // sum of file sizes it may hold; 0 = no limit (file-set.md §2.1 has none on sizes)
-	MaxFiles      uint32                 `protobuf:"varint,4,opt,name=max_files,json=maxFiles,proto3" json:"max_files,omitempty"` // number of files it may hold; 0 = likewise
+	MaxFiles      uint32                 `protobuf:"varint,4,opt,name=max_files,json=maxFiles,proto3" json:"max_files,omitempty"` // number of `files` + `dirs` entries it may hold; 0 = no limit
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -8804,7 +8804,7 @@ func (x *HopLookup) GetRequest() *KadRequest {
 
 type HopLookupAnswer struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Answers       []*KadAnswer           `protobuf:"bytes,1,rep,name=answers,proto3" json:"answers,omitempty"` // one per closest-set member that said responsible, closest first; the page of request.offset   hops.md §4.1
+	Answers       []*KadAnswer           `protobuf:"bytes,1,rep,name=answers,proto3" json:"answers,omitempty"` // one per closest-set member that said responsible, closest first, then further nodes; the page of request.offset   hops.md §4.1
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -10454,7 +10454,7 @@ type KeyAnswer struct {
 	Offer         *SignedOffer           `protobuf:"bytes,3,opt,name=offer,proto3" json:"offer,omitempty"`       // if asked, or if its `issued` is above `offer_issued`
 	Refusal       KeyRefusal             `protobuf:"varint,4,opt,name=refusal,proto3,enum=ed3k.v1.KeyRefusal" json:"refusal,omitempty"`
 	Tips          []*EpochKey            `protobuf:"bytes,5,rep,name=tips,proto3" json:"tips,omitempty"`                                     // tips of earlier seasons, oldest first; at most 256   subscription.md §6.2
-	Chains        []*SignedChain         `protobuf:"bytes,6,rep,name=chains,proto3" json:"chains,omitempty"`                                 // the season of `key`, of `released` and of each tip
+	Chains        []*SignedChain         `protobuf:"bytes,6,rep,name=chains,proto3" json:"chains,omitempty"`                                 // the season of `key`, of `released` and of each tip, the tipless ones before them, and those up to the offer's   subscription.md §6.2
 	Pass          *SignedPass            `protobuf:"bytes,7,opt,name=pass,proto3" json:"pass,omitempty"`                                     // to a request without `pass`: my own pass, when I hold a key of the scope
 	PassProof     *PassProof             `protobuf:"bytes,8,opt,name=pass_proof,json=passProof,proto3" json:"pass_proof,omitempty"`          // with `pass`                                   subscription.md §5.2
 	PrivateProof  []byte                 `protobuf:"bytes,9,opt,name=private_proof,json=privateProof,proto3" json:"private_proof,omitempty"` // 16 B, H("ed3k v1 paid private answer", k ‖ requester's node ID ‖ answerer's node ID)[0..16); to a valid `private_proof`   subscription.md §6.1
@@ -14162,7 +14162,7 @@ type ProxyState struct {
 	ResumeAt      uint64                 `protobuf:"varint,5,opt,name=resume_at,json=resumeAt,proto3" json:"resume_at,omitempty"`            // PAUSED: Unix seconds when budget returns; REFUSED{BUSY}, {FETCH_FAILED}: when room is expected, 0 = unknown; else 0
 	Commits       []*PieceCommit         `protobuf:"bytes,6,rep,name=commits,proto3" json:"commits,omitempty"`                               // at most 64 per FileStatus; only pieces not yet committed on this stream
 	Root          []byte                 `protobuf:"bytes,7,opt,name=root,proto3" json:"root,omitempty"`                                     // 32 B; once the proxy holds the whole file and knows its root
-	Keep          uint32                 `protobuf:"varint,8,opt,name=keep,proto3" json:"keep,omitempty"`                                    // days fetched pieces are kept after the last paid one
+	Keep          uint32                 `protobuf:"varint,8,opt,name=keep,proto3" json:"keep,omitempty"`                                    // days commitments and uncovered-bytes counter are kept after the buyer's last paid piece, not the pieces   proxy.md §8
 	Checksum      string                 `protobuf:"bytes,9,opt,name=checksum,proto3" json:"checksum,omitempty"`                             // hoster's checksum from Check, "md5:", "sha1:" or "sha256:" + lower-case hex; a claim; empty = none
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -14491,15 +14491,15 @@ func (x *SvcRequest) GetMore() bool {
 
 type SvcOpen struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Svc           string                 `protobuf:"bytes,1,opt,name=svc,proto3" json:"svc,omitempty"`                                 // family/name[@variant], 3 to 64 B   service.md §1
-	Token         []byte                 `protobuf:"bytes,2,opt,name=token,proto3" json:"token,omitempty"`                             // 16 B access grant (service.md §5.4); empty = none
-	Credit        *CreditBid             `protobuf:"bytes,3,opt,name=credit,proto3" json:"credit,omitempty"`                           // pay = CREDIT; max_price in µ per unit
-	Calls         uint32                 `protobuf:"varint,4,opt,name=calls,proto3" json:"calls,omitempty"`                            // parallel calls wanted
-	Pay           uint32                 `protobuf:"varint,5,opt,name=pay,proto3" json:"pay,omitempty"`                                // 0 free, 1 CREDIT, 2 BALANCE   service.md §4
-	Puzzle        []byte                 `protobuf:"bytes,6,opt,name=puzzle,proto3" json:"puzzle,omitempty"`                           // epoch(4) ‖ nonce(8), big-endian   service.md §4.5
-	Account       []byte                 `protobuf:"bytes,7,opt,name=account,proto3" json:"account,omitempty"`                         // pay = BALANCE: 32 B balance key   service.md §4.4
-	AccountSig    []byte                 `protobuf:"bytes,8,opt,name=account_sig,json=accountSig,proto3" json:"account_sig,omitempty"` // 64 B, Ed25519 by `account` over "ed3k v1 svc account" ‖ provider node ID ‖ consumer node ID ‖ day(4)
-	Voucher       []byte                 `protobuf:"bytes,9,opt,name=voucher,proto3" json:"voucher,omitempty"`                         // 16 B voucher to add to the balance; empty = none
+	Svc           string                 `protobuf:"bytes,1,opt,name=svc,proto3" json:"svc,omitempty"`                                    // family/name[@variant], 3 to 64 B   service.md §1
+	Token         []byte                 `protobuf:"bytes,2,opt,name=token,proto3" json:"token,omitempty"`                                // 16 B access grant (service.md §5.4); empty = none
+	Credit        *CreditBid             `protobuf:"bytes,3,opt,name=credit,proto3" json:"credit,omitempty"`                              // pay = CREDIT; max_price in µ per unit
+	Calls         uint32                 `protobuf:"varint,4,opt,name=calls,proto3" json:"calls,omitempty"`                               // parallel calls wanted
+	Pay           uint32                 `protobuf:"varint,5,opt,name=pay,proto3" json:"pay,omitempty"`                                   // 0 free, 1 CREDIT, 2 BALANCE   service.md §4
+	Puzzle        []byte                 `protobuf:"bytes,6,opt,name=puzzle,proto3" json:"puzzle,omitempty"`                              // epoch(4) ‖ nonce(8), big-endian   service.md §4.5
+	Account       []byte                 `protobuf:"bytes,7,opt,name=account,proto3" json:"account,omitempty"`                            // pay = BALANCE: 32 B balance key   service.md §4.4
+	AccountSigs   []*Signature           `protobuf:"bytes,8,rep,name=account_sigs,json=accountSigs,proto3" json:"account_sigs,omitempty"` // ≤ 1 KiB together; by `account` over "ed3k v1 svc account" ‖ provider node ID ‖ consumer node ID ‖ day(4)
+	Voucher       []byte                 `protobuf:"bytes,9,opt,name=voucher,proto3" json:"voucher,omitempty"`                            // 16 B voucher to add to the balance; empty = none
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -14583,9 +14583,9 @@ func (x *SvcOpen) GetAccount() []byte {
 	return nil
 }
 
-func (x *SvcOpen) GetAccountSig() []byte {
+func (x *SvcOpen) GetAccountSigs() []*Signature {
 	if x != nil {
-		return x.AccountSig
+		return x.AccountSigs
 	}
 	return nil
 }
@@ -15038,7 +15038,7 @@ type ServiceAd struct {
 	Svc           string                 `protobuf:"bytes,1,opt,name=svc,proto3" json:"svc,omitempty"` // as hashed, without shard
 	Unit          ServiceAd_Unit         `protobuf:"varint,2,opt,name=unit,proto3,enum=ed3k.v1.ServiceAd_Unit" json:"unit,omitempty"`
 	Price         *uint64                `protobuf:"varint,3,opt,name=price,proto3,oneof" json:"price,omitempty"`                     // CREDIT: µ per unit; absent = no credit payment
-	Ahead         uint32                 `protobuf:"varint,4,opt,name=ahead,proto3" json:"ahead,omitempty"`                           // units paid ahead at most
+	Ahead         uint32                 `protobuf:"varint,4,opt,name=ahead,proto3" json:"ahead,omitempty"`                           // units in calls in flight at most     service.md §4.3
 	MaxUnits      uint32                 `protobuf:"varint,5,opt,name=max_units,json=maxUnits,proto3" json:"max_units,omitempty"`     // per call
 	CallsMax      uint32                 `protobuf:"varint,6,opt,name=calls_max,json=callsMax,proto3" json:"calls_max,omitempty"`     // parallel backend calls
 	FreeUnits     uint64                 `protobuf:"varint,7,opt,name=free_units,json=freeUnits,proto3" json:"free_units,omitempty"`  // per consumer and day, free services
@@ -16395,7 +16395,7 @@ const file_proto_ed3k_proto_rawDesc = "" +
 	"\x06credit\x18\x03 \x01(\v2\x12.ed3k.v1.CreditBidR\x06credit\x12$\n" +
 	"\x04call\x18\x04 \x01(\v2\x10.ed3k.v1.SvcCallR\x04call\x12\x12\n" +
 	"\x04data\x18\x05 \x01(\fR\x04data\x12\x12\n" +
-	"\x04more\x18\x06 \x01(\bR\x04more\"\xf2\x01\n" +
+	"\x04more\x18\x06 \x01(\bR\x04more\"\x88\x02\n" +
 	"\aSvcOpen\x12\x10\n" +
 	"\x03svc\x18\x01 \x01(\tR\x03svc\x12\x14\n" +
 	"\x05token\x18\x02 \x01(\fR\x05token\x12*\n" +
@@ -16403,9 +16403,8 @@ const file_proto_ed3k_proto_rawDesc = "" +
 	"\x05calls\x18\x04 \x01(\rR\x05calls\x12\x10\n" +
 	"\x03pay\x18\x05 \x01(\rR\x03pay\x12\x16\n" +
 	"\x06puzzle\x18\x06 \x01(\fR\x06puzzle\x12\x18\n" +
-	"\aaccount\x18\a \x01(\fR\aaccount\x12\x1f\n" +
-	"\vaccount_sig\x18\b \x01(\fR\n" +
-	"accountSig\x12\x18\n" +
+	"\aaccount\x18\a \x01(\fR\aaccount\x125\n" +
+	"\faccount_sigs\x18\b \x03(\v2\x12.ed3k.v1.SignatureR\vaccountSigs\x12\x18\n" +
 	"\avoucher\x18\t \x01(\fR\avoucher\"\xcf\x01\n" +
 	"\aSvcCall\x12\x18\n" +
 	"\asession\x18\x01 \x01(\x06R\asession\x12\x1f\n" +
@@ -17056,19 +17055,20 @@ var file_proto_ed3k_proto_depIdxs = []int32{
 	124, // 207: ed3k.v1.SvcRequest.credit:type_name -> ed3k.v1.CreditBid
 	194, // 208: ed3k.v1.SvcRequest.call:type_name -> ed3k.v1.SvcCall
 	124, // 209: ed3k.v1.SvcOpen.credit:type_name -> ed3k.v1.CreditBid
-	195, // 210: ed3k.v1.SvcCall.headers:type_name -> ed3k.v1.SvcHeader
-	197, // 211: ed3k.v1.SvcEvent.state:type_name -> ed3k.v1.SvcState
-	198, // 212: ed3k.v1.SvcEvent.result:type_name -> ed3k.v1.SvcResult
-	125, // 213: ed3k.v1.SvcState.credit:type_name -> ed3k.v1.CreditOffer
-	20,  // 214: ed3k.v1.SvcState.unit:type_name -> ed3k.v1.ServiceAd.Unit
-	195, // 215: ed3k.v1.SvcResult.headers:type_name -> ed3k.v1.SvcHeader
-	19,  // 216: ed3k.v1.SvcResult.error:type_name -> ed3k.v1.SvcResult.Refusal
-	20,  // 217: ed3k.v1.ServiceAd.unit:type_name -> ed3k.v1.ServiceAd.Unit
-	218, // [218:218] is the sub-list for method output_type
-	218, // [218:218] is the sub-list for method input_type
-	218, // [218:218] is the sub-list for extension type_name
-	218, // [218:218] is the sub-list for extension extendee
-	0,   // [0:218] is the sub-list for field type_name
+	34,  // 210: ed3k.v1.SvcOpen.account_sigs:type_name -> ed3k.v1.Signature
+	195, // 211: ed3k.v1.SvcCall.headers:type_name -> ed3k.v1.SvcHeader
+	197, // 212: ed3k.v1.SvcEvent.state:type_name -> ed3k.v1.SvcState
+	198, // 213: ed3k.v1.SvcEvent.result:type_name -> ed3k.v1.SvcResult
+	125, // 214: ed3k.v1.SvcState.credit:type_name -> ed3k.v1.CreditOffer
+	20,  // 215: ed3k.v1.SvcState.unit:type_name -> ed3k.v1.ServiceAd.Unit
+	195, // 216: ed3k.v1.SvcResult.headers:type_name -> ed3k.v1.SvcHeader
+	19,  // 217: ed3k.v1.SvcResult.error:type_name -> ed3k.v1.SvcResult.Refusal
+	20,  // 218: ed3k.v1.ServiceAd.unit:type_name -> ed3k.v1.ServiceAd.Unit
+	219, // [219:219] is the sub-list for method output_type
+	219, // [219:219] is the sub-list for method input_type
+	219, // [219:219] is the sub-list for extension type_name
+	219, // [219:219] is the sub-list for extension extendee
+	0,   // [0:219] is the sub-list for field type_name
 }
 
 func init() { file_proto_ed3k_proto_init() }

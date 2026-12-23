@@ -131,6 +131,10 @@ func (c *Conn) ExpectHello() func() { return c.qc.CloseOnIdleTimeout(CodeProtoco
 // Ping sends a transport liveness probe, for example to keep a reserved relay.
 func (c *Conn) Ping() { c.qc.Ping() }
 
+// Busy reports open exchanges on the connection, either side's (§10.2: a
+// check dial beside it waits for them).
+func (c *Conn) Busy() bool { return c.qc.HasOpenBidiStreams() }
+
 // errHelloStream reports a second call for the Hello stream.
 var errHelloStream = errors.New("ed3k transport: Hello stream already taken")
 

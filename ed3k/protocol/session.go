@@ -69,6 +69,9 @@ func (s *Session) Context() context.Context { return s.conn.Context() }
 // Ping sends a QUIC packet for a session that must remain alive.
 func (s *Session) Ping() { s.conn.Ping() }
 
+// Busy reports open exchanges on the connection, either side's.
+func (s *Session) Busy() bool { return s.conn.Busy() }
+
 // Superseded is closed once the connection lost to a duplicate (§4.6,
 // transport.Conn.Superseded); nil when it never can.
 func (s *Session) Superseded() <-chan struct{} {

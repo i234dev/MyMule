@@ -327,7 +327,9 @@ func (n *Node) ask(ctx context.Context, r *wire.KadRequest, c Contact, connect C
 		return nil
 	})
 	if dialIn {
-		n.verifyDialledIn(ctx, c, connect)
+		// At its observed address and port, whatever endpoint the answer
+		// that named it gave (§10.2).
+		n.verifyDialledIn(ctx, Contact{c.ID, observed}, connect)
 	}
 	if errors.Is(err, protocol.ErrBodyBudget) {
 		return nil, false, nil, err, 0

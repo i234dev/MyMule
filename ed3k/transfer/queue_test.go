@@ -156,6 +156,17 @@ func TestSlotSurvivesFileSwitch(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := incoming.PeerNodeID()
+	// The uploader registers the owner once its FileStatus is written, so
+	// the downloader can read it a moment earlier.
+	for registered := false; !registered; {
+		u.mu.Lock()
+		registered = u.owners[id] != nil
+		u.mu.Unlock()
+		if ctx.Err() != nil {
+			t.Fatal("no owner registered")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	u.mu.Lock()
 	original := u.owners[id].turn
 	original.bytes.Store(777)

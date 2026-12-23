@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"strings"
@@ -11,9 +12,11 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"mymule/ed3k/filehash"
 	"mymule/ed3k/kad"
 	wire "mymule/ed3k/proto"
 	"mymule/ed3k/protocol"
+	"mymule/ed3k/transfer"
 )
 
 // Review P1, P4, §10.4 step 4: BUSY is no reason for an own lookup, and a
@@ -253,5 +256,147 @@ func TestAnnounceCarriesName(t *testing.T) {
 	}
 	if len(names) != 1 || names[0] != "indexed name" {
 		t.Fatal("names", names)
+	}
+}
+
+// Review P3, §10.4 step 1: without a saved state few files are out within
+// minutes, by every word; a large library still spreads over 4 h.
+func TestFirstDeadlinesScale(t *testing.T) {
+	n, _ := testNode(t, false)
+	n.config.PublishNames = true
+	roots := sharedFiles(t, n, 3, func(i int) string { return fmt.Sprintf("first second third%d", i) })
+	now := time.Now()
+	p := newKadPublisher(n, roots, nil, now)
+	for _, target := range p.families[0].targets {
+		if target.due.After(now.Add(time.Minute)) {
+			t.Fatal("3 files: SOURCE store in", target.due.Sub(now))
+		}
+	}
+	for k, r := range p.names.all {
+		if r.at.After(now.Add(time.Minute)) {
+			t.Fatal("3 files: keyword", k.word, "in", r.at.Sub(now))
+		}
+	}
+	var many []filehash.Digest
+	for i := range 5000 {
+		many = append(many, filehash.Digest{byte(i >> 8), byte(i)})
+	}
+	targets := newKadPublisher(n, many, nil, now).families[0].targets
+	if last := targets[len(targets)-1].due.Sub(now); last < publishSpread*99/100 || last > publishSpread {
+		t.Fatal("5,000 files spread over", last)
+	}
+}
+
+// Review P2, §10.7: a file shared again under another name is signed later
+// than its records still out there, also after a restart and after the
+// state was lost; only a record that cannot be held joins its keyword's
+// group with a shorter expires.
+func TestReshareSignsLater(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	routers := kadNetwork(t, ctx, 4)
+	n, _ := leafNode(t, ctx, Config{PublishNames: true, PublishPath: t.TempDir() + "/publish"}, routers)
+	share := func(content, name string) filehash.Digest {
+		file, err := transfer.IndexFile(bytes.NewReader([]byte(content)), int64(len(content)), name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n.Share(file)
+		return file.Root()
+	}
+	defer func(old time.Duration) { publishSpread = old }(publishSpread)
+	publishSpread = 0
+	root := share("one", "common alpha")
+	now := time.Now()
+	p := newKadPublisher(n, []filehash.Digest{root}, nil, now)
+	p.signFull = time.Time{} // as if this node had never run before
+	p.step(ctx)
+	key := nameKey{root, "common"}
+	first, _ := p.names.get(key)
+	if !first.renew || first.expires.Before(now.Add(keywordExpiry-time.Second)) {
+		t.Fatal("not stored for 7 days", first)
+	}
+	// Another file of the keyword comes due in 3 days: the group.
+	group := func(p *kadPublisher) time.Time {
+		at := now.Add(3 * 24 * time.Hour)
+		p.names.set(nameKey{filehash.Digest{9}, "common"}, nameRecord{at: at, renew: true})
+		return p.keywordExpires("common", map[nameKey]bool{key: true}, now)
+	}
+	sign := func(p *kadPublisher, k nameKey) time.Time { return p.signExpires(k, group(p), now) }
+	other := nameKey{filehash.Digest{8}, "common"}
+	if got := sign(p, other); !got.Equal(now.Add(3*24*time.Hour + keywordRenewal)) {
+		t.Fatal("a new record does not join the group:", got.Sub(now))
+	}
+	// Removed, then shared again under another name.
+	p.share(shareChange{root: root}, now)
+	if share("one", "common beta") != root {
+		t.Fatal("root")
+	}
+	check := func(what string, p *kadPublisher) {
+		t.Helper()
+		r, ok := p.names.get(key)
+		if !ok || r.at.After(time.Now()) {
+			t.Fatal(what, "not due at once", ok, r.at.Sub(now))
+		}
+		if got := sign(p, key); got.Unix() <= first.expires.Unix() {
+			t.Fatalf("%s: signed to end %v before the record held", what, first.expires.Sub(got))
+		}
+	}
+	p.dirty = true
+	p.save() // while unshared: the state remembers the record all the same
+	p.share(shareChange{root: root, add: true}, now)
+	check("shared again", p)
+	check("after a restart", newKadPublisher(n, []filehash.Digest{root}, nil, now))
+	// Renamed while the node was down: the saved time is of the old name.
+	n.config.PublishPath += "2"
+	p = newKadPublisher(n, []filehash.Digest{root}, nil, now)
+	p.names.set(key, nameRecord{at: first.at, renew: true, expires: first.expires})
+	p.dirty = true
+	p.save()
+	share("one", "common gamma")
+	check("renamed over a restart", newKadPublisher(n, []filehash.Digest{root}, nil, now))
+	// No state at all: whatever is out there is not known.
+	n.config.PublishPath += "3"
+	if got := sign(newKadPublisher(n, []filehash.Digest{root}, nil, now), key); !got.Equal(now.Add(keywordExpiry)) {
+		t.Fatal("state lost: signed for", got.Sub(now))
+	}
+
+	// Over the network: the new name replaces the old one at the nodes.
+	p = newKadPublisher(n, []filehash.Digest{root}, nil, time.Now())
+	p.signFull = time.Time{}
+	p.names.set(nameKey{filehash.Digest{9}, "common"}, nameRecord{at: now.Add(3 * 24 * time.Hour), renew: true})
+	r, _ := p.names.get(key)
+	r.expires = first.expires
+	p.names.set(key, r)
+	p.step(ctx)
+	client, _ := leafNode(t, ctx, Config{}, routers[:1])
+	hits, err := client.Search(ctx, "common")
+	if err != nil || len(hits) != 1 || hits[0].Name != "common gamma" {
+		t.Fatal("old name kept", hits, err)
+	}
+}
+
+// Review P2: records no longer renewed are remembered up to a bound; past
+// it every record not known gets the full 7 days until all have ended.
+func TestGoneRecordsBounded(t *testing.T) {
+	now := time.Now()
+	p := &kadPublisher{names: newNameSet(), gone: make(map[nameKey]time.Time)}
+	key := func(i int) nameKey { return nameKey{filehash.Digest{byte(i), byte(i >> 8), byte(i >> 16)}, "w"} }
+	for i := range maxGone {
+		p.forget(key(i), now.Add(time.Hour), now)
+	}
+	group := now.Add(48 * time.Hour)
+	if got := p.signExpires(key(maxGone+1), group, now); !got.Equal(group) {
+		t.Fatal("below the bound", got.Sub(now))
+	}
+	p.forget(key(maxGone), now.Add(time.Hour), now)
+	if len(p.gone) != 1 {
+		t.Fatal(len(p.gone), "remembered")
+	}
+	if got := p.signExpires(key(3), group, now); !got.Equal(now.Add(keywordExpiry)) {
+		t.Fatal("past the bound", got.Sub(now))
+	}
+	if got := p.signExpires(key(3), now.Add(8*24*time.Hour), now.Add(keywordExpiry)); !got.Equal(now.Add(8 * 24 * time.Hour)) {
+		t.Fatal("after all ended", got.Sub(now))
 	}
 }

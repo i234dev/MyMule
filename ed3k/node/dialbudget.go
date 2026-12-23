@@ -461,8 +461,9 @@ func (b *dialBudget) begin(scope dialScope, ep netip.AddrPort, id kad.ID) (*dial
 // failed counts an attempt that failed without being dialled under the
 // budget: a Punch refused by a relay this node was already connected to
 // (§2.5, Protocol.md §10.3). It is counted even beyond a limit, but not
-// beyond the memory caps.
-func (b *dialBudget) failed(scope dialScope, ep netip.AddrPort, id kad.ID) {
+// beyond the memory caps. The attempt starts with that Punch, sent at
+// start: its hour runs from then.
+func (b *dialBudget) failed(scope dialScope, ep netip.AddrPort, id kad.ID, start time.Time) {
 	if b == nil || b.exempt(ep.Addr()) {
 		return
 	}
@@ -473,7 +474,7 @@ func (b *dialBudget) failed(scope dialScope, ep netip.AddrPort, id kad.ID) {
 	if !b.knownLocked(ep, id, now) && !b.fullLocked(scope, b.bucketLocked(scope), now).IsZero() {
 		return
 	}
-	a := &dialAttempt{ep: ep, id: id, groups: dialGroupsOf(ep.Addr()), at: now, node: !scope.isFile, target: scope.node}
+	a := &dialAttempt{ep: ep, id: id, groups: dialGroupsOf(ep.Addr()), at: start, node: !scope.isFile, target: scope.node}
 	if scope.isFile {
 		a.files = []filehash.Digest{scope.file}
 	}
@@ -540,8 +541,7 @@ func (e *relayConnectError) Unwrap() error { return e.err }
 // (ip-diversity.md §2.5, Protocol.md §10.3). BUSY and every other answer
 // do not count. The relay returns T's own Error unchanged (§9.5 step 4) and
 // nothing on the wire tells the two apart, so these codes count whoever
-// sent them: T sends none of them to a Punch its relay forwarded over its
-// reservation, so in practice they are the relay's refusals.
+// sent them (§2.5).
 func punchRefused(err error) bool {
 	var remote *protocol.RemoteError
 	if !errors.As(err, &remote) {

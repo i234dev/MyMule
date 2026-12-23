@@ -823,13 +823,13 @@ func (d *dialer) admitRelay(relay kad.Contact) (charge *dialCharge, connected bo
 // not be reached, or whose Punch was refused (Error DENIED, NOT_FOUND or
 // UNSUPPORTED), is a failed dial at its address, also on a connection open
 // before (ip-diversity.md §2.5, Protocol.md §10.3). Any other answer, BUSY
-// included, does not count.
-func (d *dialer) settleRelay(relay kad.Contact, charge *dialCharge, connected bool, err error) {
+// included, does not count. start is when the Punch was sent.
+func (d *dialer) settleRelay(relay kad.Contact, charge *dialCharge, connected bool, start time.Time, err error) {
 	var unreached *relayConnectError
 	failed := punchRefused(err) || errors.As(err, &unreached)
 	if connected {
 		if failed && d.budget != nil {
-			d.budget.failed(d.scope, relay.Endpoint, relay.ID)
+			d.budget.failed(d.scope, relay.Endpoint, relay.ID, start)
 		}
 		return
 	}
@@ -857,8 +857,12 @@ func (d *dialer) viaRelay(r *race, relay kad.Contact, id kad.ID, eps []netip.Add
 	}
 	answers := make(chan answer, 1)
 	go func() {
+		var start time.Time
+		if d.budget != nil {
+			start = d.budget.clock()
+		}
 		got, err := d.punch(r.ctx, relay, id, nonce)
-		d.settleRelay(relay, charge, connected, err)
+		d.settleRelay(relay, charge, connected, start, err)
 		answers <- answer{got, err}
 	}()
 	probed := map[bool]bool{}

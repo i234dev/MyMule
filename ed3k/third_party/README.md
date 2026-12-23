@@ -14,7 +14,7 @@ in `../UPSTREAM.lock`.
 | `gen/tlsdeps/tls12/` | `src/crypto/internal/fips140/tls12/tls12.go` (TLS 1.2 PRF / EMS) | same | same |
 | `gen/tlsdeps/byteorder/` | `src/internal/byteorder/byteorder.go` | same | same |
 | `gen/tlsdeps/fipsbyteorder/` | `src/crypto/internal/fips140deps/byteorder/byteorder.go` | same | same |
-| `gen/quic/` | quic-go v0.66.0 (package `quic`): `*.go`, `LICENSE`, and data files under `testdata/` dirs; minus `excluded_dirs` of the lock, hidden dirs, `*.md`, `go.mod`/`go.sum` and other tooling files. Imports rewritten, then `patches/quic/*` applied. | `github.com/quic-go/quic-go@v0.66.0` | MIT, `gen/quic/LICENSE` |
+| `gen/quic/` | quic-go v0.67.0 (package `quic`): `*.go`, `LICENSE`, and data files under `testdata/` dirs; minus `excluded_dirs` of the lock, hidden dirs, `*.md`, `go.mod`/`go.sum` and other tooling files. Imports rewritten, then `patches/quic/*` applied. | `github.com/quic-go/quic-go@v0.67.0` | MIT, `gen/quic/LICENSE` |
 | `shim/<name>/` | HAND-WRITTEN replacements for GOROOT-private packages (package names equal to the originals). Each file starts with a comment saying what it replaces and why it matches upstream in non-FIPS mode. | written for ed3k; see "Shims" | see "Shims" |
 | `patches/tls/`, `patches/quic/` | Patch series applied in name order (tls first). Each patch has a header: why, upstream file, behaviour impact. | written for ed3k | same as the file patched |
 | `EXCLUSIONS.md` | Every upstream test not run (or adapted), with mechanism and reason. | | |
@@ -83,24 +83,26 @@ was required at `v0.52.1-0.20260526024921-9beb694f9766` and
 `golang.org/x/sys` (backs `shim/cpu`) at `v0.45.0`, the versions vendored by
 Go 1.27.5 (`src/vendor/modules.txt`).
 
-Building and testing `gen/quic` needs the requirements of quic-go v0.66.0's
-go.mod, and MVS raises the x modules to the versions it asks for:
-`golang.org/x/crypto v0.54.0`, `golang.org/x/sys v0.47.0`, and adds
-`golang.org/x/net v0.56.0` (ipv4/ipv6, used by gen/quic). Accepted because
+Building and testing `gen/quic` needs the requirements of quic-go's
+go.mod. When gen/quic was added (v0.66.0), MVS raised the x modules to the
+versions it asked for: `golang.org/x/crypto v0.54.0`,
+`golang.org/x/sys v0.47.0`, and added `golang.org/x/net v0.56.0`
+(ipv4/ipv6, used by gen/quic). Accepted because
 the x/crypto packages gen/tls uses (cryptobyte, chacha20poly1305, and their
 internal chacha20, internal/poly1305, internal/alias) are byte-identical in
 v0.52.1-...9beb694f9766 and v0.54.0, x/sys/cpu differs only in `parse.go`
 (kernel release parsing), and the full gen/tls test suite passes on the new
 versions. Upstream advisories prompted an update to x/crypto v0.61.0 and
-x/net v0.65.0. Both require x/sys v0.51.0. The exact versions and h1 sums
-are in `UPSTREAM.lock` ("x").
-`golang.org/x/sync v0.22.0` (also in quic-go's go.mod) is not required:
+x/net v0.65.0. Both require x/sys v0.51.0. quic-go v0.67.0 asks for older
+ones (x/crypto v0.60.0, x/net v0.64.0, x/sys v0.50.0), so these stay. The
+exact versions and h1 sums are in `UPSTREAM.lock` ("x").
+`golang.org/x/sync v0.25.0` (also in quic-go's go.mod) is not required:
 quic-go only uses it in `http3` and `integrationtests`, which are excluded,
 so `go mod tidy` drops it. `tools/upstream-watch` reads the x versions from
 `go.mod` and compares advisory package paths with the dependencies of the
 current pure-Go non-test build.
 
-Test-only requirements of gen/quic, at quic-go v0.66.0's versions:
+Test-only requirements of gen/quic, at quic-go v0.67.0's versions:
 `github.com/stretchr/testify v1.12.1`, `go.uber.org/mock v0.5.2`,
 `github.com/quic-go/go-ossfuzz-seeds v0.1.0` (fuzz seed corpora), and
 indirectly `go.yaml.in/yaml/v3 v3.0.5` (testify). They are not linked into

@@ -5,7 +5,7 @@ file). QUICNextTrafficSecret(id, secret) calls, unchanged, the upstream
 cipherSuiteTLS13ByID (cipher_suites.go) and
 (*cipherSuiteTLS13).nextTrafficSecret (key_schedule.go).
 
-Why: quic-go v0.66.0's internal/handshake/hkdf_test.go pulls
+Why: quic-go v0.67.0's internal/handshake/hkdf_test.go pulls
 crypto/tls.(*cipherSuiteTLS13).nextTrafficSecret with go:linkname to check
 that its own hkdfExpandLabel matches the TLS key schedule. In gen/quic that
 linkname would test the standard library rather than this fork, and it does

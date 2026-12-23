@@ -19,8 +19,8 @@ budget. The standalone QUIC profile retains its upstream token handling.
  	info udp.PacketInfo // only valid if the contained IP address is valid
  }
  
-@@ -1004,11 +1008,13 @@
- 			c.queueControlFrame(cf)
+@@ -1005,11 +1009,13 @@
+ 			return err
  		}
  	}
 -	token, err := c.tokenGenerator.NewToken(c.conn.RemoteAddr(), c.rttStats.SmoothedRTT(), c.version)
@@ -31,13 +31,13 @@ budget. The standalone QUIC profile retains its upstream token handling.
 +		if err != nil {
 +			return err
 +		}
-+		c.queueControlFrame(&wire.NewTokenFrame{Token: token})
++		c.framer.QueueNewToken(token)
  	}
--	c.queueControlFrame(&wire.NewTokenFrame{Token: token})
- 	c.queueControlFrame(&wire.HandshakeDoneFrame{})
+-	c.framer.QueueNewToken(token)
+ 	c.framer.QueueHandshakeDone()
  	return nil
  }
-@@ -1078,6 +1084,9 @@
+@@ -1079,6 +1085,9 @@
  	datagramPayloadChecksum qlog.DatagramPayloadChecksum, // only for logging
  	path pathID, // only for logging
  ) (wasProcessed bool, _ error) {
@@ -47,7 +47,7 @@ budget. The standalone QUIC profile retains its upstream token handling.
  	if c.config.NewDatagramWriter != nil {
  		from, okFrom := rp.remoteAddr.(*net.UDPAddr)
  		active, okActive := c.conn.RemoteAddr().(*net.UDPAddr)
-@@ -1088,6 +1097,10 @@
+@@ -1089,6 +1098,10 @@
  			return false, nil
  		}
  	}
@@ -58,7 +58,7 @@ budget. The standalone QUIC profile retains its upstream token handling.
  	c.sentPacketHandler.ReceivedBytes(rp.Size(), rp.rcvTime)
  
  	if wire.IsVersionNegotiationPacket(rp.data) {
-@@ -1318,6 +1331,7 @@
+@@ -1319,6 +1332,7 @@
  			})
  		}
  	}
@@ -66,7 +66,7 @@ budget. The standalone QUIC profile retains its upstream token handling.
  	isNonProbing, pathChallenge, err := c.handleUnpackedShortHeaderPacket(destConnID, pn, data, p.ecn, p.rcvTime, log)
  	if err != nil {
  		return false, err
-@@ -1350,13 +1364,14 @@
+@@ -1351,13 +1365,14 @@
  	}
  	c.pathManager.SwitchToPath(p.remoteAddr)
  	c.connIDManager.SwitchToPath(path)
@@ -81,13 +81,13 @@ budget. The standalone QUIC profile retains its upstream token handling.
 +		if err != nil {
 +			return true, err
 +		}
-+		c.queueControlFrame(&wire.NewTokenFrame{Token: token})
++		c.framer.QueueNewToken(token)
  	}
--	c.queueControlFrame(&wire.NewTokenFrame{Token: token})
+-	c.framer.QueueNewToken(token)
  	initialPacketSize := protocol.ByteCount(cmp.Or(c.config.InitialPacketSize, protocol.MinInitialPacketSize))
- 	c.sentPacketHandler.MigratedPath(p.rcvTime, initialPacketSize)
+ 	c.sentPacketHandler.MigratedPath(p.rcvTime, initialPacketSize, c.conn.capabilities().ECN)
  	c.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(initialPacketSize)))
-@@ -1372,6 +1387,21 @@
+@@ -1373,6 +1388,21 @@
  	return true, nil
  }
  
@@ -130,7 +130,7 @@ budget. The standalone QUIC profile retains its upstream token handling.
  }
 --- a/quic/server.go
 +++ b/quic/server.go
-@@ -836,7 +836,7 @@
+@@ -838,7 +838,7 @@
  	conn = s.newConn(
  		ctx,
  		cancel,

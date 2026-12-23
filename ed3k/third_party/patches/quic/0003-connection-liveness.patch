@@ -5,10 +5,13 @@ Upstream files: connection.go and streams_map.go.
 A node resolving a restarted peer needs an ack-eliciting frame and an
 observable authenticated response. Losing simultaneous connections must
 allow their open streams to finish before they are retired.
+Since v0.67.0 a lost PING frame is not retransmitted. The peer is still asked
+again: a loss found through an ACK is itself the response, and without one
+the probe timeout sends another ack-eliciting packet.
 
 --- a/quic/connection.go
 +++ b/quic/connection.go
-@@ -214,6 +214,7 @@
+@@ -213,6 +213,7 @@
  	creationTime monotime.Time
  	// The idle timeout is set based on the max of the time we received the last packet...
  	lastPacketReceivedTime monotime.Time
@@ -16,7 +19,7 @@ allow their open streams to finish before they are retired.
  	// ... and the time we sent a new ack-eliciting packet after receiving a packet.
  	firstAckElicitingPacketAfterIdleSentTime monotime.Time
  	// pacingDeadline is the time when the next packet should be sent
-@@ -1319,6 +1320,7 @@
+@@ -1320,6 +1321,7 @@
  	if err != nil {
  		return false, err
  	}
@@ -24,7 +27,7 @@ allow their open streams to finish before they are retired.
  	if pathChallenge != nil && c.perspective == protocol.PerspectiveClient {
  		if err := c.handlePathChallengeFrame(pathChallenge, path, p.rcvTime); err != nil {
  			return true, err
-@@ -3164,6 +3166,21 @@
+@@ -3216,6 +3218,22 @@
  	c.scheduleSending()
  }
  
@@ -32,7 +35,8 @@ allow their open streams to finish before they are retired.
 +// returned receive counter is the baseline for observing the peer's response.
 +func (c *Conn) Ping() uint64 {
 +	baseline := c.ReceivedApplicationPackets()
-+	c.queueControlFrame(&wire.PingFrame{})
++	c.framer.QueuePing()
++	c.scheduleSending()
 +	return baseline
 +}
 +
@@ -48,7 +52,7 @@ allow their open streams to finish before they are retired.
  func (c *Conn) onHasStreamData(id protocol.StreamID, str *SendStream) {
 --- a/quic/streams_map.go
 +++ b/quic/streams_map.go
-@@ -102,6 +102,21 @@
+@@ -104,6 +104,21 @@
  	)
  }
  

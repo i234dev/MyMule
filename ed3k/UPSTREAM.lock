@@ -17,10 +17,10 @@
   },
   "quic-go": {
     "module": "github.com/quic-go/quic-go",
-    "version": "v0.66.0",
-    "commit": "d08d86670a1b480bb81a216fb59f6a2b23e8d444",
-    "h1": "h1:NCsBBGZrI2HZC6aKt4I89T5i4Crt39EYNqkh0w2Wgmg=",
-    "gomod_h1": "h1:RAro2j2yN9a9EiPACLHT9IB2NXCvGQmmo/alT0yYI0w=",
+    "version": "v0.67.0",
+    "commit": "a5535ff8c5dc8ebbd030f62134720f7cbab85353",
+    "h1": "h1:Hkbp3hI0oyGE3yAo/+HlqLNnxhoxwdW397waplyrXCQ=",
+    "gomod_h1": "h1:EsGfq90HtWYx4/Spn8YTmFdqUXf0XeyR9nsm+Yz4/LU=",
     "license": "MIT (the quic-go authors & Google, Inc.), third_party/gen/quic/LICENSE",
     "excluded_dirs": [
       "http3",
@@ -66,7 +66,7 @@
     }
   },
   "x": {
-    "comment": "golang.org/x modules as resolved in go.mod/go.sum (MVS). quic-go v0.66.0 initially required x/crypto v0.54.0, x/net v0.56.0 and x/sys v0.47.0. Bump x/crypto and x/net to address the OSV advisories for openpgp, ssh, idna, http2 and html reported by upstream-watch in December 2026. Both upgraded modules require x/sys v0.51.0. x/sync is not required: quic-go uses it only in the excluded http3 and integrationtests directories.",
+    "comment": "golang.org/x modules as resolved in go.mod/go.sum (MVS). quic-go v0.66.0 initially required x/crypto v0.54.0, x/net v0.56.0 and x/sys v0.47.0. Bump x/crypto and x/net to address the OSV advisories for openpgp, ssh, idna, http2 and html reported by upstream-watch in December 2026. Both upgraded modules require x/sys v0.51.0. quic-go v0.67.0 asks for older ones (x/crypto v0.60.0, x/net v0.64.0, x/sys v0.50.0). x/sync is not required: quic-go uses it only in the excluded http3 and integrationtests directories.",
     "golang.org/x/crypto": {
       "version": "v0.61.0",
       "h1": "h1:+NM0C+V6ik1W6g+IfnOCluS/oMe9xRcsUPWL5QRmLqU=",

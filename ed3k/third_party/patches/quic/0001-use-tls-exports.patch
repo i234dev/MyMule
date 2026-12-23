@@ -1,7 +1,7 @@
 ed3k QUIC-001: use the tls fork's exports (TLS-006) instead of go:linkname.
 
 Upstream files: internal/qtls/cipher_suite.go,
-internal/handshake/cipher_suite_fips140.go (quic-go v0.66.0).
+internal/handshake/cipher_suite_fips140.go (quic-go v0.67.0).
 
 Why: upstream quic-go reaches into crypto/tls with go:linkname
 (cipherSuitesTLS13, defaultCipherSuitesTLS13, defaultCipherSuitesTLS13NoAES,

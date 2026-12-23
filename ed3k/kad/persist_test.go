@@ -165,7 +165,7 @@ func TestIndexRestartKeepsHoldEnds(t *testing.T) {
 	if err = n.LoadIndex(file, now.Add(time.Hour)); err != nil || n.records.count != 1 || n.records.ledgerCount != 2 {
 		t.Fatal(err, n.records.count, n.records.ledgerCount)
 	}
-	want := now.Add(keywordLifetime / 2)
+	want := now.Add(placedLifetime / 2)
 	for k, h := range n.records.ledgers[target] {
 		if !h.until.Equal(want) || h.g.host != groups(ip).host {
 			t.Fatalf("hold %v ends %v (want %v), host %v", k, h.until, want, h.g.host)

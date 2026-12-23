@@ -26,7 +26,7 @@ func TestCheckpointAtFullCapacity(t *testing.T) {
 	key, _ := identity.GenerateNodeKey()
 	file := checkpoint.File{Key: key, Network: "test", Purpose: "kad-index", Path: filepath.Join(t.TempDir(), "store")}
 	now := time.Now().Truncate(time.Second)
-	const capacity = 2 * minStoreRecords
+	const capacity = minStoreRecords
 	n := NewNode(Config{MaxRecords: capacity})
 	words := []string{"some", "movie", "title", "part", "directors", "cut", "1080p", "x264"}
 	sig := []*wire.Signature{{Alg: 1, Sig: make([]byte, 64)}}
@@ -37,7 +37,7 @@ func TestCheckpointAtFullCapacity(t *testing.T) {
 		body := &wire.Record{Expires: uint64(now.Add(7 * 24 * time.Hour).Unix()), File: &wire.FileInfo{
 			Name: fmt.Sprintf("Some Movie Title Part %d Directors Cut 1080p x264 AAC-GROUP.mkv", i), Root: root, Ed2K: make([]byte, 16), Size: 1 << 30}}
 		encoded, _ := proto.Marshal(body)
-		pub := [32]byte{byte(i / keywordFilesPerKey), byte(i / keywordFilesPerKey >> 8), 1}
+		pub := [32]byte{byte(i / ruleOf(wire.Kind_KEYWORD).perKey), byte(i / ruleOf(wire.Kind_KEYWORD).perKey >> 8), 1}
 		ip := netip.AddrFrom4([4]byte{8, byte(i >> 8), byte(i), 1})
 		stored := now.Add(time.Duration(i-capacity) * time.Millisecond)
 		if r := n.records.putSigned(recordTarget{target, wire.Kind_KEYWORD}, pub, ip, &wire.Signed{Body: encoded, Sigs: sig}, body, 0, false, stored); r != wire.StoreResult_STORED {

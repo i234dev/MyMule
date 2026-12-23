@@ -25,7 +25,7 @@ func signedStore(t *testing.T, n *Node, key *identity.NodeKey, target ID, ip net
 		t.Fatal(err)
 	}
 	r := &wire.KadRequest{Target: target[:], Kind: wire.Kind_KEYWORD}
-	return n.storeSigned(r, key.Public(), ip, false, signed, original, now)
+	return n.storeSigned(r, storeSender{pub: key.Public(), forwarded: false, ip: ip, acceptable: true}, signed, original, now)
 }
 
 func fileRecord(root uint32, expires time.Time) *wire.Record {
@@ -116,11 +116,10 @@ func TestSourceSharesApartFromKeywords(t *testing.T) {
 	}
 }
 
-// docs/store-eviction.md §5: a Kad router enforces the shares of 1/16, 1/8
-// and 1/4 once its store is half full, so in a small network a large honest
-// publisher is not refused while the node has room; below half full a looser
-// bound of 1/4 per host still holds, so one host never takes half of every
-// router's store (internal review 5, item 2).
+// docs/store-eviction.md §5, §10.8; review K46: a Kad router enforces the
+// shares of 1/16, 1/8 and 1/4 once its store is half full. Below that a
+// large honest publisher is not refused while the node has room, up to that
+// half. Over a share is own policy at a router: DECLINED, not REJECTED.
 func TestRouterSharesAboveHalfFull(t *testing.T) {
 	n := NewNode(Config{MaxRecords: 1600})
 	now := time.Now()
@@ -133,17 +132,17 @@ func TestRouterSharesAboveHalfFull(t *testing.T) {
 		return n.records.putSource(recordTarget{ID{byte(i), byte(i >> 8)}, wire.Kind_SOURCE}, p, "", ip, now)
 	}
 	a, b, c := netip.MustParseAddr("8.1.1.1"), netip.MustParseAddr("9.1.1.1"), netip.MustParseAddr("12.1.1.1")
-	for i := range 400 {
+	for i := range 800 {
 		if r := put(a); r != wire.StoreResult_STORED {
 			t.Fatal(i, r)
 		}
 	}
-	if r := put(a); r != wire.StoreResult_REJECTED || n.records.count != 400 {
-		t.Fatal("over 1/4 of a store below half full:", r, n.records.count)
+	if r := put(a); r != wire.StoreResult_DECLINED || n.records.count != 800 {
+		t.Fatal("over its share once half full:", r, n.records.count)
 	}
-	for i := range 400 {
+	for i := range 100 {
 		if r := put(b); r != wire.StoreResult_STORED {
-			t.Fatal("another host below half full:", i, r)
+			t.Fatal("another host within 1/16:", i, r)
 		}
 	}
 	// Half full: a host holds at most 1/16.
@@ -152,7 +151,7 @@ func TestRouterSharesAboveHalfFull(t *testing.T) {
 			t.Fatal("third host within 1/16:", i, r)
 		}
 	}
-	if r := put(c); r != wire.StoreResult_REJECTED {
+	if r := put(c); r != wire.StoreResult_DECLINED {
 		t.Fatal("over its share in a half-full store:", r)
 	}
 	if r := put(netip.MustParseAddr("11.1.1.1")); r != wire.StoreResult_STORED {
@@ -191,7 +190,7 @@ func TestPrivateHostsExemptInNamedNetwork(t *testing.T) {
 		if site := n.records.sets[source][recordKey{pub: [32]byte{0, 0, 0, 1}}].site; named && site.Bits() != 32 || !named && site.Bits() != 24 {
 			t.Fatalf("named %v: private source counted in site %v", named, site)
 		}
-		if admits := n.records.admits(recordTarget{ID{3}, wire.Kind_NOTE}, recordKey{}, false, private, now); admits != named {
+		if admits := n.records.admits(recordTarget{ID{3}, wire.Kind_NOTE}, recordKey{}, private, now); admits != named {
 			t.Fatalf("named %v: host at its share admitted %v", named, admits)
 		}
 	}

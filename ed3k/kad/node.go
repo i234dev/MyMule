@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"net/netip"
+	"slices"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -18,7 +19,7 @@ import (
 )
 
 // Config declares the node's routing addresses and whether it serves as an
-// index node for the implemented record kinds.
+// index node, which stores the core record kinds.
 type Config struct {
 	ID                 ID
 	Named              bool
@@ -98,7 +99,7 @@ func (n *Node) Handler(session *protocol.Session) protocol.Handler {
 			return nil, protocol.ErrUnsupported
 		}
 		request := new(wire.KadRequest)
-		var encoded signedEncodings
+		var encoded storeEncodings
 		err := frame.DecodeChecked(request, func(raw []byte) error {
 			encoded = signedWireFields(raw)
 			return nil
@@ -156,12 +157,21 @@ func (n *Node) ownPosition(session *protocol.Session) (own ID, adopted, ok bool)
 	return RoutingID(n.config.ID, observed.Addr(), n.config.Named), false, true
 }
 
-func storedKind(r *wire.KadRequest) bool {
-	return r.Kind == wire.Kind_NONE || r.Kind == wire.Kind_SOURCE || r.Kind == wire.Kind_NOTE ||
-		(r.Kind == wire.Kind_KEYWORD && (r.Search == nil || r.Level <= 15))
+// stores reports whether this node stores the request's kind: every kind of
+// version 1 at a router (§10.3, §13.1; review E1), the core ones at an index
+// node (§11). A KEYWORD search above level 15 is answered as by a node not
+// responsible.
+func (n *Node) stores(r *wire.KadRequest) bool {
+	switch r.Kind {
+	case wire.Kind_NONE, wire.Kind_SOURCE, wire.Kind_NOTE:
+		return true
+	case wire.Kind_KEYWORD:
+		return r.Search == nil || r.Level <= 15
+	}
+	return known(r.Kind) && !n.config.Index
 }
 
-func (n *Node) answer(session *protocol.Session, r *wire.KadRequest, encoded signedEncodings, now time.Time) (*wire.KadAnswer, error) {
+func (n *Node) answer(session *protocol.Session, r *wire.KadRequest, encoded storeEncodings, now time.Time) (*wire.KadAnswer, error) {
 	target := ID(r.Target)
 	answer := new(wire.KadAnswer)
 	peer, _ := endpoint.UDP(session.RemoteAddr())
@@ -175,19 +185,8 @@ func (n *Node) answer(session *protocol.Session, r *wire.KadRequest, encoded sig
 			answer.Nodes6 = n.answerContacts(n.v6, target, own)
 		}
 	}
-	declined := declinedKind(r.Kind) && !n.config.Index // an index node answers them not responsible (§11)
-	answer.Responsible = (storedKind(r) || declined) && n.responsible(target, ipv6, own, adopted)
+	answer.Responsible = n.stores(r) && n.responsible(target, ipv6, own, adopted)
 	if !answer.Responsible || r.Kind == wire.Kind_NONE {
-		return answer, nil
-	}
-	if declined {
-		if r.Store != nil {
-			results, err := declineStore(r.Kind, r.Store)
-			if err != nil {
-				return nil, err
-			}
-			answer.Results = results
-		}
 		return answer, nil
 	}
 	defer n.records.status(recordTarget{target, r.Kind}, answer, now)
@@ -222,113 +221,144 @@ func (n *Node) responsible(target ID, ipv6 bool, own ID, adopted bool) bool {
 	return false
 }
 
+// storeBatch is the records one Store may hold (§10.3).
+const storeBatch = 256
+
 // storeRecords answers every record of a Store in field order, then every
 // target of also (§10.3): records not of the request's kind are REJECTED
 // rather than left out, so later entries do not shift and read as STORED.
-func (n *Node) storeRecords(session *protocol.Session, r *wire.KadRequest, encoded signedEncodings, now time.Time) ([]wire.StoreResult, error) {
+func (n *Node) storeRecords(session *protocol.Session, r *wire.KadRequest, encoded storeEncodings, now time.Time) ([]wire.StoreResult, error) {
 	s := r.Store
-	switch {
-	case r.Kind == wire.Kind_SOURCE && s.Source == nil,
-		r.Kind == wire.Kind_KEYWORD && len(s.Files) == 0,
-		r.Kind == wire.Kind_NOTE && s.Note == nil:
+	from := n.sender(session, r)
+	var results, also []wire.StoreResult
+	ofKind := false
+	// take answers count records of a field holding those of kinds.
+	take := func(count int, store func(i int) wire.StoreResult, kinds ...wire.Kind) {
+		mine := slices.Contains(kinds, r.Kind)
+		ofKind = ofKind || mine && count > 0
+		for i := range count {
+			result := wire.StoreResult_REJECTED
+			if mine && len(results) < storeBatch {
+				result = store(i)
+			}
+			results = append(results, result)
+		}
+	}
+	signed := func(field protowire.Number, records ...*wire.Signed) func(int) wire.StoreResult {
+		return func(i int) wire.StoreResult { return n.storeSigned(r, from, records[i], encoded.at(field, i), now) }
+	}
+	take(one(s.Source != nil), func(int) wire.StoreResult {
+		all := n.storeSource(session, r, from, encoded, now)
+		also = all[1:]
+		return all[0]
+	}, wire.Kind_SOURCE, wire.Kind_LIVE, wire.Kind_SUB, wire.Kind_PROXY, wire.Kind_SVC)
+	take(len(s.Files), signed(2, s.Files...), wire.Kind_KEYWORD)
+	take(one(s.Note != nil), signed(3, s.Note), wire.Kind_NOTE)
+	take(one(s.Head != nil), signed(5, s.Head), wire.Kind_HEAD, wire.Kind_HIDDEN, wire.Kind_PART)
+	take(len(s.Members), signed(7, s.Members...), wire.Kind_MEMBER)
+	take(one(len(s.Sealed) != 0), func(int) wire.StoreResult { return n.storeFriend(session, r, from, now) }, wire.Kind_FRIEND)
+	take(one(s.Anon != nil), signed(10, s.Anon), wire.Kind_ANON, wire.Kind_GATE)
+	take(len(s.Aliases), signed(11, s.Aliases...), wire.Kind_ALIAS)
+	take(len(s.Names), signed(13, s.Names...), wire.Kind_NAME, wire.Kind_CLAIM)
+	take(len(s.Mail), func(i int) wire.StoreResult { return n.storeMail(r, from, s.Mail[i], now) }, wire.Kind_MAIL)
+	if !ofKind {
 		return nil, protocol.ErrMalformed
 	}
-	var results []wire.StoreResult
-	held := 0
-	answer := func(result func() wire.StoreResult) {
-		if held >= 256 {
-			results = append(results, wire.StoreResult_REJECTED)
-		} else {
-			results = append(results, result())
-		}
-		held++
-	}
-	rejected := func() wire.StoreResult { return wire.StoreResult_REJECTED }
-	var sourceResults []wire.StoreResult
-	if s.Source != nil {
-		answer(func() wire.StoreResult {
-			if r.Kind != wire.Kind_SOURCE {
-				return wire.StoreResult_REJECTED
-			}
-			sourceResults = n.storeSource(session, r, now)
-			return sourceResults[0]
-		})
-	}
-	pub := session.PeerKey()
-	if len(s.Signer) != 0 {
-		pub = s.Signer
-	}
-	peer, err := endpoint.UDP(session.RemoteAddr())
-	// A peer reached over an address not acceptable in this network (a LAN
-	// peer over a private address on the public network) stores no record
-	// (ip-diversity.md §1, Protocol.md §8.2 (8)); SOURCE checks it in source.
-	acceptable := err == nil && endpoint.Allowed(peer, n.config.Named)
-	forwarded := len(s.Signer) != 0
-	signed := func(record *wire.Signed, original []byte) wire.StoreResult {
-		if !acceptable {
-			return wire.StoreResult_REJECTED
-		}
-		return n.storeSigned(r, pub, peer.Addr(), forwarded, record, original, now)
-	}
-	for i, record := range s.Files {
-		answer(func() wire.StoreResult {
-			if r.Kind != wire.Kind_KEYWORD || i >= len(encoded.files) {
-				return wire.StoreResult_REJECTED
-			}
-			return signed(record, encoded.files[i])
-		})
-	}
-	if s.Note != nil {
-		answer(func() wire.StoreResult {
-			if r.Kind != wire.Kind_NOTE {
-				return wire.StoreResult_REJECTED
-			}
-			return signed(s.Note, encoded.note)
-		})
-	}
-	// Record fields of kinds this node does not store (§10.3 field list).
-	others := len(s.Members) + len(s.Aliases) + len(s.Names) + len(s.Mail)
-	for _, present := range []bool{s.Head != nil, len(s.Sealed) != 0, s.Anon != nil} {
-		if present {
-			others++
-		}
-	}
-	for range others {
-		answer(rejected)
-	}
-	if len(sourceResults) > 1 {
-		results = append(results, sourceResults[1:]...)
-	}
-	return results, nil
+	return append(results, also...), nil
 }
 
-// storeSigned answers one KEYWORD or NOTE record of a Store. Cheap checks
-// come before the Ed25519 verification (review K27): the sender's rate per
-// kind, a copy of the record held, and the store-wide share of the sending
-// address. A valid record not newer than the held one is OLDER before any
-// address limit is consulted (ip-diversity.md §2.4, Protocol.md §10.8): the
-// share is checked here only for a key not held, and putSigned judges a held
-// one, OLDER first, so the Store path and putSigned agree (review K40).
-func (n *Node) storeSigned(r *wire.KadRequest, pub []byte, peer netip.Addr, forwarded bool, record *wire.Signed, original []byte, now time.Time) wire.StoreResult {
-	target := ID(r.Target)
-	if original == nil || r.Kind == wire.Kind_KEYWORD && r.Level > 15 || CheckSignedWire(original) != nil {
+func one(present bool) int {
+	if present {
+		return 1
+	}
+	return 0
+}
+
+// A storeSender is who a Store's records come from.
+type storeSender struct {
+	// pub is the key signed records are checked and counted under: the
+	// connection's, or Store.signer when forwarded (§10.7).
+	pub       []byte
+	forwarded bool
+	ip        netip.Addr
+	// acceptable: a peer reached over an address not acceptable in this
+	// network (a LAN peer over a private address on the public network) stores
+	// no record (ip-diversity.md §1, Protocol.md §8.2 (8)).
+	acceptable bool
+}
+
+func (n *Node) sender(session *protocol.Session, r *wire.KadRequest) storeSender {
+	peer, err := endpoint.UDP(session.RemoteAddr())
+	from := storeSender{pub: session.PeerKey(), ip: peer.Addr(), acceptable: err == nil && endpoint.Allowed(peer, n.config.Named)}
+	if signedKind(r.Kind) && len(r.Store.Signer) != 0 {
+		from.pub, from.forwarded = r.Store.Signer, true
+	}
+	return from
+}
+
+// storeSigned answers one signed record of a Store. Cheap checks come before
+// the Ed25519 verification (review K27): the sender's rate per kind, the
+// record's form and content, a copy of the record held, and the store-wide
+// share of the sending address. A valid record not newer than the held one
+// is OLDER before any address limit is consulted (ip-diversity.md §2.4,
+// Protocol.md §10.8): the share is checked here only for a key not held, and
+// putUntil judges a held one, OLDER first (review K40).
+func (n *Node) storeSigned(r *wire.KadRequest, from storeSender, record *wire.Signed, original []byte, now time.Time) wire.StoreResult {
+	target := recordTarget{ID(r.Target), r.Kind}
+	if !from.acceptable || original == nil || r.Kind == wire.Kind_KEYWORD && r.Level > 15 ||
+		signerRequired(r.Kind) && !from.forwarded || CheckSignedWire(original) != nil {
 		return wire.StoreResult_REJECTED
 	}
-	if !n.rate.allow(peer, r.Kind, now) {
+	if !n.rate.allow(from.ip, r.Kind, now) {
 		return wire.StoreResult_BUSY // over its request rate (§10.3)
 	}
-	key, keyed := heldKey(pub, r.Kind, target, uint8(r.Level), record)
-	if keyed && n.records.identical(recordTarget{target, r.Kind}, key, record, forwarded, now) {
-		return wire.StoreResult_OLDER // byte-identical to the one held (§11 Load)
-	}
-	if !n.records.admits(recordTarget{target, r.Kind}, key, keyed, peer, now) {
-		return wire.StoreResult_REJECTED
-	}
-	body, clean, err := VerifyRecord(pub, r.Kind, target, uint8(r.Level), record, now, true)
+	opened, err := openSigned(from.pub, r.Kind, target.target, uint8(r.Level), record, n.config.Named, now, true)
 	if err != nil {
 		return wire.StoreResult_REJECTED
 	}
-	return n.records.putSigned(recordTarget{target, r.Kind}, [32]byte(pub), peer, clean, body, uint8(r.Level), forwarded, now)
+	if n.records.identical(target, opened.key, [32]byte(from.pub), record, from.forwarded, now) {
+		return wire.StoreResult_OLDER // byte-identical to the one held (§11 Load)
+	}
+	if !n.records.admits(target, opened.key, from.ip, now) {
+		return n.records.overResult()
+	}
+	// The rate counts signature verifications: a joint head takes up to 6.
+	for range opened.checks {
+		if !n.rate.allow(from.ip, r.Kind, now) {
+			return wire.StoreResult_BUSY
+		}
+	}
+	if opened.verify() != nil {
+		return wire.StoreResult_REJECTED
+	}
+	return n.records.putUntil(target, [32]byte(from.pub), from.ip, opened.signed, opened.record, opened.until, uint8(r.Level), from.forwarded, now)
+}
+
+// storeFriend answers a FRIEND record: bound to the connection as a source
+// record, checked by size only (friend.md §4).
+func (n *Node) storeFriend(session *protocol.Session, r *wire.KadRequest, from storeSender, now time.Time) wire.StoreResult {
+	if !from.acceptable || len(r.Store.Sealed) != 384 {
+		return wire.StoreResult_REJECTED
+	}
+	if !n.rate.allow(from.ip, r.Kind, now) {
+		return wire.StoreResult_BUSY
+	}
+	p := peerStore{sealed: bytes.Clone(r.Store.Sealed)}
+	id := session.PeerNodeID()
+	copy(p.id[:], id[:])
+	p.pub = p.id
+	return n.records.putPeer(recordTarget{ID(r.Target), r.Kind}, p, from.ip, now)
+}
+
+// storeMail answers a MAIL record, checked by size only (mail.md §4).
+func (n *Node) storeMail(r *wire.KadRequest, from storeSender, sealed []byte, now time.Time) wire.StoreResult {
+	if !from.acceptable || len(sealed) != 1024 {
+		return wire.StoreResult_REJECTED
+	}
+	if !n.rate.allow(from.ip, r.Kind, now) {
+		return wire.StoreResult_BUSY
+	}
+	return n.records.putMail(recordTarget{ID(r.Target), r.Kind}, bytes.Clone(sealed), from.ip, now)
 }
 
 func (n *Node) answerContacts(table *Table, target, own ID) []byte {
@@ -351,28 +381,42 @@ func (n *Node) answerContacts(table *Table, target, own ID) []byte {
 	return result
 }
 
-// Scan just the record envelopes whose original encoding is size-limited.
-type signedEncodings struct {
-	files [][]byte
-	note  []byte
-	notes [][]byte
+// storeEncodings holds, per Store field that carries Signed records, their
+// original encodings, whose size is limited (§10.7).
+type storeEncodings map[protowire.Number][][]byte
+
+// at returns the original encoding of record i of a field, nil if none.
+func (e storeEncodings) at(field protowire.Number, i int) []byte {
+	if i >= len(e[field]) {
+		return nil
+	}
+	return e[field][i]
 }
 
-func signedWireFields(body []byte) (encoded signedEncodings) {
+func signedWireFields(body []byte) storeEncodings {
+	encoded := make(storeEncodings)
 	for field := range byteFields(body) {
 		if field.number != 5 {
 			continue
 		}
 		for nested := range byteFields(field.value) {
 			switch nested.number {
-			case 2:
-				encoded.files = append(encoded.files, nested.value)
-			case 3:
-				encoded.note = append(encoded.note, nested.value...)
+			case 2, 7, 11, 13: // repeated
+				encoded[nested.number] = append(encoded[nested.number], nested.value)
+			case 3, 5, 10, 16, 17: // a singular field sent twice is merged
+				if len(encoded[nested.number]) == 0 {
+					encoded[nested.number] = [][]byte{{}}
+				}
+				encoded[nested.number][0] = append(encoded[nested.number][0], nested.value...)
 			}
 		}
 	}
-	return
+	return encoded
+}
+
+// signedEncodings is the same for the records of a KadAnswer (lookup.go).
+type signedEncodings struct {
+	files, notes [][]byte
 }
 
 type byteField struct {
@@ -405,15 +449,23 @@ func byteFields(body []byte) func(func(byteField) bool) {
 	}
 }
 
-func (n *Node) storeSource(session *protocol.Session, r *wire.KadRequest, now time.Time) []wire.StoreResult {
-	results := make([]wire.StoreResult, 1+len(r.Store.Also)/16)
+// storeSource answers the source record of a Store and, for SOURCE, every
+// also target (§10.3): SOURCE, the kinds stored like it (LIVE, SUB), and
+// PROXY and SVC with their signed ad.
+func (n *Node) storeSource(session *protocol.Session, r *wire.KadRequest, from storeSender, encoded storeEncodings, now time.Time) []wire.StoreResult {
+	s := r.Store
+	targets := 1
+	if r.Kind == wire.Kind_SOURCE {
+		targets += len(s.Also) / 16
+	}
+	results := make([]wire.StoreResult, targets)
 	observed, err := endpoint.UDP(session.RemoteAddr())
-	source, ok := n.source(session.PeerNodeID(), r.Store.Source, observed)
+	source, ok := n.source(session.PeerNodeID(), s.Source, observed)
 	own, adopted, positioned := n.ownPosition(session)
 	for i := range results {
 		// At most 256 records per Store, every one after the 256th
 		// REJECTED (§10.3): targets 0 to 255 (internal review 6, kad low).
-		if err != nil || !ok || i >= 256 {
+		if err != nil || !ok || i >= storeBatch {
 			results[i] = wire.StoreResult_REJECTED
 			continue
 		}
@@ -421,27 +473,99 @@ func (n *Node) storeSource(session *protocol.Session, r *wire.KadRequest, now ti
 		// bounded per second like its signed ones (§10.3; internal review 5,
 		// item 2), before the zone is judged, so a sender over its rate
 		// costs no table walk (internal review 6, kad low).
-		if !n.rate.allow(observed.Addr(), wire.Kind_SOURCE, now) {
+		if !n.rate.allow(from.ip, r.Kind, now) {
 			results[i] = wire.StoreResult_BUSY
 			continue
 		}
-		target := ID(r.Target)
+		p := peerStore{source: source, keep: r.Kind == wire.Kind_SOURCE && len(s.Also) != 0}
+		copy(p.id[:], source.Id)
+		p.pub = p.id
+		target := recordTarget{ID(r.Target), r.Kind}
 		if i != 0 {
-			target = ID(r.Store.Also[16*(i-1) : 16*i])
+			target.target = ID(s.Also[16*(i-1) : 16*i])
 			// Each also target is a store of its own: one outside the zone
 			// is FAR (§10.3, review K20).
-			if !positioned || !n.responsible(target, observed.Addr().Is6(), own, adopted) {
+			if !positioned || !n.responsible(target.target, observed.Addr().Is6(), own, adopted) {
 				results[i] = wire.StoreResult_FAR
 				continue
 			}
 		}
-		var name string
-		if i < len(r.Store.FileNames) {
-			name = r.Store.FileNames[i]
+		if r.Kind == wire.Kind_SOURCE && i < len(s.FileNames) {
+			p.name = s.FileNames[i]
 		}
-		results[i] = n.records.putSource(recordTarget{target, wire.Kind_SOURCE}, source, name, observed.Addr(), now)
+		if r.Kind == wire.Kind_SOURCE && i == 0 {
+			// http and links are the request's target's only (§10.3).
+			var fits [2]bool
+			p.http, fits[0] = cleanSources(s.Http)
+			p.links, fits[1] = cleanSources(s.Links)
+			if !fits[0] || !fits[1] {
+				results[i] = wire.StoreResult_REJECTED
+				continue
+			}
+		}
+		if adKind(r.Kind) {
+			if results[i] = n.openAd(&p, r, from, encoded, now); results[i] != wire.StoreResult_STORED {
+				continue
+			}
+		}
+		results[i] = n.records.putPeer(target, p, from.ip, now)
 	}
 	return results
+}
+
+// openAd checks the signed ad of a PROXY or SVC record, which is always
+// the connection's (proxy.md §9, service.md §5.1).
+func (n *Node) openAd(p *peerStore, r *wire.KadRequest, from storeSender, encoded storeEncodings, now time.Time) wire.StoreResult {
+	ad, field := r.Store.Proxy, protowire.Number(16)
+	if r.Kind == wire.Kind_SVC {
+		ad, field = r.Store.Service, 17
+	}
+	original := encoded.at(field, 0)
+	if ad == nil || original == nil || CheckSignedWire(original) != nil {
+		return wire.StoreResult_REJECTED
+	}
+	opened, err := openSigned(from.pub, r.Kind, ID(r.Target), 0, ad, n.config.Named, now, true)
+	if err != nil {
+		return wire.StoreResult_REJECTED
+	}
+	if !n.records.admits(recordTarget{ID(r.Target), r.Kind}, recordKey{pub: p.id}, from.ip, now) {
+		return n.records.overResult()
+	}
+	if opened.verify() != nil {
+		return wire.StoreResult_REJECTED
+	}
+	p.pub, p.ad, p.until = [32]byte(from.pub), opened.signed, opened.until
+	return wire.StoreResult_STORED
+}
+
+// Limits of http and links in a Kad record (http-source.md §1, §2;
+// hoster.md §2). A storing node checks limits only and never fetches.
+const (
+	maxRecordLinks = 3
+	maxRecordURL   = 256
+)
+
+// cleanSources copies a record's http or links without unknown fields;
+// false when over a limit, which refuses the source record.
+func cleanSources(sources []*wire.HttpSource) ([]*wire.HttpSource, bool) {
+	if len(sources) > maxRecordLinks {
+		return nil, false
+	}
+	var out []*wire.HttpSource
+	for _, h := range sources {
+		if h == nil || len(h.Url) > maxRecordURL || len(h.Hashes) > maxRecordURL {
+			return nil, false
+		}
+		c := &wire.HttpSource{Url: h.Url, Offset: h.Offset, Length: h.Length, Expires: h.Expires, Hashes: h.Hashes}
+		if x := h.Sealed; x != nil {
+			if len(x.Key) > 32 || len(x.Iv) > 16 || len(x.Digest) > 32 {
+				return nil, false
+			}
+			c.Sealed = &wire.SealedChunk{Alg: x.Alg, Key: bytes.Clone(x.Key), Iv: bytes.Clone(x.Iv), Digest: bytes.Clone(x.Digest)}
+		}
+		out = append(out, c)
+	}
+	return out, true
 }
 
 func (n *Node) source(id ID, supplied *wire.Peer, observed netip.AddrPort) (*wire.Peer, bool) {

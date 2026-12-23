@@ -126,7 +126,7 @@ func TestKeywordQuotaOutlivesShortExpires(t *testing.T) {
 	n := NewNode(Config{Index: true})
 	pub := [32]byte{9}
 	ip := netip.MustParseAddr("8.8.8.8")
-	for i := range keywordFilesPerKey {
+	for i := range ruleOf(wire.Kind_KEYWORD).perKey {
 		body := &wire.Record{Expires: uint64(now.Add(25 * time.Hour).Unix()), File: &wire.FileInfo{Name: "example", Root: []byte{byte(i), byte(i >> 8), 30: 0, 31: 0}, Size: 1}}
 		if r := n.records.putSigned(target, pub, ip, &wire.Signed{}, body, 0, false, now); r != wire.StoreResult_STORED {
 			t.Fatal(i, r)
@@ -138,7 +138,7 @@ func TestKeywordQuotaOutlivesShortExpires(t *testing.T) {
 	if r := n.records.putSigned(target, pub, ip, &wire.Signed{}, extra, 0, false, later); r != wire.StoreResult_REJECTED {
 		t.Fatalf("quota recycled after short expires: %v", r)
 	}
-	afterHalf := now.Add(keywordLifetime/2 + time.Minute)
+	afterHalf := now.Add(placedLifetime/2 + time.Minute)
 	extra.Expires = uint64(afterHalf.Add(25 * time.Hour).Unix())
 	if r := n.records.putSigned(target, pub, ip, &wire.Signed{}, extra, 0, false, afterHalf); r != wire.StoreResult_STORED {
 		t.Fatalf("quota after half a lifetime: %v", r)
@@ -147,7 +147,7 @@ func TestKeywordQuotaOutlivesShortExpires(t *testing.T) {
 
 func fillKeyQuota(t *testing.T, n *Node, target recordTarget, pub [32]byte, ip netip.Addr, expires time.Duration, now time.Time) {
 	t.Helper()
-	for i := range keywordFilesPerKey {
+	for i := range ruleOf(wire.Kind_KEYWORD).perKey {
 		body := &wire.Record{Expires: uint64(now.Add(expires).Unix()), File: &wire.FileInfo{Name: "example", Root: []byte{byte(i), byte(i >> 8), 30: 0, 31: 0}, Size: 1}}
 		if r := n.records.putSigned(target, pub, ip, &wire.Signed{}, body, 0, false, now); r != wire.StoreResult_STORED {
 			t.Fatal(i, r)

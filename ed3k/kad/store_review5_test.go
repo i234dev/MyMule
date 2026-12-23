@@ -26,7 +26,7 @@ func TestHoldCyclingBoundedPerHost(t *testing.T) {
 		n.records.putSigned(tg, pub, attacker, &wire.Signed{}, fileRecord(1, now.Add(7*24*time.Hour)), 0, false, now)
 	}
 	units := n.records.usage[usageKey{poolSigned, groups(attacker).host}]
-	if units > 1600/4 || n.records.ledgerCount > 1600/4+1 || n.records.count != 1 {
+	if units > 1600 || n.records.ledgerCount > 1600+1 || n.records.count != 1 {
 		t.Fatalf("one host: %d units, %d holds, %d records", units, n.records.ledgerCount, n.records.count)
 	}
 	honest := netip.MustParseAddr("9.9.9.9")

@@ -98,66 +98,83 @@ func validAlgorithmEncoding(body []byte) bool {
 	return true
 }
 
-// VerifyRecord checks bytes, signatures, content and expiry for a core signed
+// An openedRecord is a Signed whose record passed every check but its
+// signatures.
+type openedRecord struct {
+	kind   wire.Kind
+	pub    ed25519.PublicKey
+	record *wire.Record
+	// signed is the envelope to keep: unknown metadata stripped, the original
+	// body and every algorithm's signature preserved.
+	signed *wire.Signed
+	key    recordKey
+	content
+}
+
+// openSigned checks the bytes, content, target and expiry of a signed record
+// of any version-1 kind. Its signatures are left to verify, the costly part,
+// so limits and copies already held come first (review K27).
+func openSigned(pub ed25519.PublicKey, kind wire.Kind, target ID, level uint8, signed *wire.Signed, named bool, now time.Time, storing bool) (*openedRecord, error) {
+	if signed == nil || len(pub) != ed25519.PublicKeySize || len(signed.Body) > maxSignedSize {
+		return nil, ErrRecord
+	}
+	clean := &wire.Signed{Body: slices.Clone(signed.Body)}
+	for _, sig := range signed.Sigs {
+		if sig == nil || len(sig.Sig) > maxSignedSize {
+			return nil, ErrRecord
+		}
+		clean.Sigs = append(clean.Sigs, &wire.Signature{Alg: sig.Alg, Sig: slices.Clone(sig.Sig)})
+		if proto.Size(clean) > maxSignedSize {
+			return nil, ErrRecord
+		}
+	}
+	if _, ok := ed25519Of(clean.Sigs); !ok {
+		return nil, ErrRecord
+	}
+	record := new(wire.Record)
+	if err := (proto.UnmarshalOptions{RecursionLimit: 30}).Unmarshal(clean.Body, record); err != nil {
+		return nil, ErrRecord
+	}
+	if storing {
+		if record.Expires <= uint64(now.Unix()) || !atMostAhead(record.Expires, now, ruleOf(kind).lifetime+time.Hour) {
+			return nil, ErrRecord
+		}
+	} else if record.Expires <= uint64(now.Add(-time.Hour).Unix()) {
+		return nil, ErrRecord
+	}
+	c, ok := checkContent(pub, kind, target, level, record, named, now)
+	if !ok {
+		return nil, ErrRecord
+	}
+	key, ok := signedKey(kind, [32]byte(pub), record)
+	if !ok {
+		return nil, ErrRecord
+	}
+	return &openedRecord{kind: kind, pub: pub, record: record, signed: clean, key: key, content: c}, nil
+}
+
+// verify checks the record's signature and those inside it.
+func (o *openedRecord) verify() error {
+	if !(sigCheck{o.pub, signatureInput(o.kind, o.covers, o.signed.Body), o.signed.Sigs}).ok() ||
+		slices.ContainsFunc(o.checks, func(c sigCheck) bool { return !c.ok() }) {
+		return ErrRecord
+	}
+	return nil
+}
+
+// VerifyRecord checks bytes, signatures, content and expiry of a signed
 // record. The returned envelope strips unknown metadata but preserves the
 // original signed body and all accepted algorithms. The signatures are
 // verified last, after every cheaper check (review K27).
 func VerifyRecord(pub ed25519.PublicKey, kind wire.Kind, target ID, level uint8, signed *wire.Signed, now time.Time, storing bool) (*wire.Record, *wire.Signed, error) {
-	if signed == nil || len(signed.Body) > maxSignedSize {
-		return nil, nil, ErrRecord
+	opened, err := openSigned(pub, kind, target, level, signed, true, now, storing)
+	if err != nil {
+		return nil, nil, err
 	}
-	clean := &wire.Signed{Body: slices.Clone(signed.Body)}
-	algorithms := make(map[uint32]bool)
-	var ed []byte
-	for _, sig := range signed.Sigs {
-		if sig == nil || sig.Alg == 0 || algorithms[sig.Alg] || len(sig.Sig) > maxSignedSize {
-			return nil, nil, ErrRecord
-		}
-		algorithms[sig.Alg] = true
-		clean.Sigs = append(clean.Sigs, &wire.Signature{Alg: sig.Alg, Sig: slices.Clone(sig.Sig)})
-		if proto.Size(clean) > maxSignedSize {
-			return nil, nil, ErrRecord
-		}
-		if sig.Alg == 1 {
-			ed = sig.Sig
-		}
+	if err := opened.verify(); err != nil {
+		return nil, nil, err
 	}
-	if !algorithms[1] {
-		return nil, nil, ErrRecord
-	}
-	record := new(wire.Record)
-	if err := (proto.UnmarshalOptions{RecursionLimit: 30}).Unmarshal(clean.Body, record); err != nil ||
-		!recordContent(kind, target, level, record) {
-		return nil, nil, ErrRecord
-	}
-	if storing {
-		if record.Expires <= uint64(now.Unix()) || record.Expires > uint64(now.Add(7*24*time.Hour+time.Hour).Unix()) {
-			return nil, nil, ErrRecord
-		}
-	} else if record.Expires <= uint64(now.Add(-time.Hour).Unix()) {
-		return nil, nil, ErrRecord
-	}
-	if identity.VerifyStrict(pub, signatureInput(kind, target, clean.Body), ed) != nil {
-		return nil, nil, ErrRecord
-	}
-	return record, clean, nil
-}
-
-// heldKey names the record a Signed would replace, read from its body as
-// sent, not yet verified: enough to compare it with the one held.
-func heldKey(pub ed25519.PublicKey, kind wire.Kind, target ID, level uint8, signed *wire.Signed) (recordKey, bool) {
-	if signed == nil || len(pub) != ed25519.PublicKeySize {
-		return recordKey{}, false
-	}
-	key := recordKey{pub: [32]byte(pub)}
-	if kind == wire.Kind_KEYWORD {
-		record := new(wire.Record)
-		if (proto.UnmarshalOptions{RecursionLimit: 30}).Unmarshal(signed.Body, record) != nil || len(record.GetFile().GetRoot()) != 32 {
-			return recordKey{}, false
-		}
-		key.root = [32]byte(record.File.Root)
-	}
-	return key, true
+	return opened.record, opened.signed, nil
 }
 
 func recordContent(kind wire.Kind, target ID, level uint8, record *wire.Record) bool {

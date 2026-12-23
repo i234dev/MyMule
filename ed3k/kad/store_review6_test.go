@@ -77,7 +77,7 @@ func TestSearchPages(t *testing.T) {
 	target := recordTarget{KeywordTarget("movie", 0), wire.Kind_KEYWORD}
 	fillKeyword(&n.records, target, 450, now)
 	var all [][]byte
-	for offset := uint32(0); ; offset += pageSize {
+	for offset := uint32(0); ; offset += 100 {
 		a := new(wire.KadAnswer)
 		n.records.search(target, &wire.Query{Offset: offset}, a, now)
 		for _, f := range a.Files {
@@ -103,8 +103,8 @@ func TestSearchPages(t *testing.T) {
 	}
 	fillKeyword(&n.records, target, maxPaged+200, now)
 	a := new(wire.KadAnswer)
-	n.records.search(target, &wire.Query{Offset: maxPaged - pageSize}, a, now)
-	if len(a.Files) != pageSize || a.More {
+	n.records.search(target, &wire.Query{Offset: maxPaged - 100}, a, now)
+	if len(a.Files) != 100 || a.More {
 		t.Fatal("last page:", len(a.Files), a.More)
 	}
 	a = new(wire.KadAnswer)

@@ -4,40 +4,43 @@ import (
 	"bytes"
 	"container/heap"
 	"crypto/rand"
+	"encoding/binary"
 	"net/netip"
 	"slices"
 	"sync"
 	"time"
+
+	"google.golang.org/protobuf/proto"
 
 	"mymule/ed3k/identity"
 	"mymule/ed3k/internal/endpoint"
 	wire "mymule/ed3k/proto"
 )
 
-// Store-wide bounds (docs/store-eviction.md §2, §5; §11 Limits over all
-// targets). The store holds capacity records, sized from memory unless
+// Store-wide bounds (docs/store-eviction.md §2, §5; §10.8, §11 Limits over
+// all targets). The store holds capacity records, sized from memory unless
 // configured. One publisher host address, site and block may each hold
-// only a share of it over all targets, quota holds of §10.8 included: a
-// record beyond its share is REJECTED, not BUSY, so one address range can
-// no longer fill the node for everyone (review K23, K24). SOURCE records and
-// signed records (KEYWORD holds, NOTE) are counted apart, so a host's
-// keyword volume never refuses its SOURCE records (review K41).
+// only a share of it over all targets, quota holds of §10.8 included, so one
+// address range can not fill the node for everyone (review K23, K24). At an
+// index node the bound is an address limit, REJECTED (ip-diversity.md §2.4);
+// at a router it is own policy, DECLINED: another router may take the record
+// (§10.8). Source records, signed records and mail are counted apart, so a
+// host's keyword volume never refuses its SOURCE records (review K41).
 //
 // A Kad router sees a fraction of all targets: 1/16, 1/8 and 1/4 of its
 // store per host, site and block once the store is half full
-// (docs/store-eviction.md §5), so in a small network a large honest
-// publisher is not refused while the node has room. Below half full a looser
-// bound still holds, 1/4, 1/4 and 1/2 of the store, so one host never takes
-// a router's store or its quota ledger at any fill level. Half full counts
-// the records held and the quota holds (at most 2 per record), whichever is
-// fuller: holds outlive the records that charged them, so a host replacing
-// its own record under fresh publisher keys fills the ledger, not the store
-// (internal review 5, item 1). An index node holds every target, so it MUST
-// bound them always (§11): up to indexHostRecords per host, as the
-// reference index, and is sized larger from memory (1/8 of it, or 524,288
-// records where memory is not read).
+// (docs/store-eviction.md §5). Below that one address range may take up to
+// that half: in a network of few routers each holds everything, and a host
+// sharing many files must not be refused while there is room (review K46).
+// Half full counts the records held and the quota holds (at most 2 per
+// record), whichever is fuller: holds outlive the records that charged them,
+// so a host replacing its own record under fresh publisher keys fills the
+// ledger, not the store (internal review 5, item 1). An index node holds
+// every target, so it MUST bound them always (§11): up to indexHostRecords
+// per host, as the reference index, and is sized larger from memory (1/8 of
+// it, or 524,288 records where memory is not read).
 const (
-	minStoreRecords  = 32768
+	minStoreRecords  = 65536
 	maxStoreRecords  = 1 << 22
 	recordMemory     = 2048    // bytes one held record may take, maps included
 	holdMemory       = 512     // bytes one quota hold may take, ledger, files and heap
@@ -49,6 +52,9 @@ const (
 	hostShare        = 16      // at a router a host address holds at most 1/16 of capacity
 	siteShare        = 8       // a site at most 1/8
 	blockShare       = 4       // a block (/16, /32) at most 1/4
+	looseShare       = 2       // below half full any of them up to 1/2
+	sitesPerRecord   = 4       // publisher sites remembered (§10.8 sites) per record of capacity
+	linkUnit         = 1024    // bytes of http and links one unit of their bound stands for
 	sweepPause       = 10 * time.Second
 )
 
@@ -56,19 +62,29 @@ const (
 type pool uint8
 
 const (
-	poolSource pool = iota // SOURCE records
-	poolSigned             // NOTE records and KEYWORD quota holds
+	poolSource pool = iota // SOURCE and the other connection-bound records
+	poolSigned             // signed records, a placed kind's by its quota holds
+	poolMail               // MAIL records
+	poolLinks              // http and links of source records, in units of linkUnit
 )
 
 func poolOf(kind wire.Kind) pool {
-	if kind == wire.Kind_SOURCE {
+	switch ruleOf(kind).shape {
+	case shapePeer:
 		return poolSource
+	case shapeMail:
+		return poolMail
 	}
 	return poolSigned
 }
 
 type usageKey struct {
 	pool   pool
+	prefix netip.Prefix
+}
+
+type heldKey struct {
+	class  heldClass
 	prefix netip.Prefix
 }
 
@@ -101,6 +117,42 @@ type storedRecord struct {
 	// when stored: pages[gen&1] under the secret, the other under the
 	// prior one while the target still pages by it (pageSlot).
 	pages [2][32]byte
+	// more holds what only some kinds have; nil = none of it.
+	more *extra
+}
+
+// extra is the part of a record few records need. It is never changed once
+// stored: answers are built from it outside the store's lock.
+type extra struct {
+	order recordOrder // the kinds with an order of their own
+	alias *wire.Alias // ALIAS: the claim, for the paging order
+	first time.Time   // CLAIM: when this publisher's record was first stored
+	seq   uint64      // MAIL: arrival order
+	// sealed is a FRIEND or MAIL record.
+	sealed []byte
+	// http and links came with a SOURCE record (http-source.md §2.2,
+	// hoster.md §2) and live and go with it (review K45).
+	http, links []*wire.HttpSource
+}
+
+var noExtra extra
+
+func (r storedRecord) x() *extra {
+	if r.more == nil {
+		return &noExtra
+	}
+	return r.more
+}
+
+// linkUnits is what the record's http and links count in poolLinks.
+func (r storedRecord) linkUnits() int {
+	size := 0
+	for _, list := range [][]*wire.HttpSource{r.x().http, r.x().links} {
+		for _, source := range list {
+			size += proto.Size(source) + 128
+		}
+	}
+	return (size + linkUnit - 1) / linkUnit
 }
 
 func (r storedRecord) groups() addressGroups { return addressGroups{r.host, r.site, r.block} }
@@ -123,6 +175,20 @@ type recordStore struct {
 	// that are not KEYWORD, and the per-key quota holds (which stand for
 	// keyword records, one each).
 	usage map[usageKey]int
+	// held counts the records of the kinds bounded over all targets per host
+	// and site (ip-diversity.md §2.4), linkUnits the poolLinks units in all.
+	held      map[heldKey]int
+	linkUnits int
+	// sites are the publisher sites counted per entry of MEMBER, ALIAS and
+	// CLAIM, refused the CLAIM zones answered FULL (sites.go).
+	sites     map[recordTarget]map[[32]byte]siteSet
+	refused   map[recordTarget]map[[32]byte]*refusedZone
+	siteLapse siteHeap
+	siteCount int
+	// boxes is the mail_epoch of each MAIL target held, arrivals the last
+	// arrival number given (mail.md §4).
+	boxes    map[recordTarget]uint64
+	arrivals uint64
 	// mu is held for reading by searches, so they run side by side and a
 	// waiting Store gets in after those already running (internal review
 	// 6, kad 1).
@@ -167,7 +233,7 @@ func storeCapacity(configured int, index bool) int {
 	if configured > 0 {
 		return configured
 	}
-	share, unknown := uint64(storeMemory), 2*minStoreRecords
+	share, unknown := uint64(storeMemory), minStoreRecords
 	if index {
 		share, unknown = indexMemory, minIndexRecords
 	}
@@ -198,7 +264,7 @@ func (s *recordStore) init(config Config) {
 		s.levelSize = indexLevelSize
 	}
 	s.hostLimit, s.siteLimit, s.blockLimit = max(s.hostLimit, 1), max(s.siteLimit, 1), max(s.blockLimit, 1)
-	s.looseHost, s.looseSite, s.looseBlock = max(capacity/4, s.hostLimit), max(capacity/4, s.siteLimit), max(capacity/2, s.blockLimit)
+	s.looseHost, s.looseSite, s.looseBlock = max(capacity/looseShare, s.hostLimit), max(capacity/looseShare, s.siteLimit), max(capacity/looseShare, s.blockLimit)
 	if config.LevelSize > 0 {
 		s.levelSize = config.LevelSize
 	}
@@ -208,6 +274,10 @@ func (s *recordStore) init(config Config) {
 	s.ledgers = make(map[recordTarget]map[quotaKey]hold)
 	s.files = make(map[recordTarget]map[quotaKey]int)
 	s.spill = make(map[recordTarget]time.Time)
+	s.held = make(map[heldKey]int)
+	s.sites = make(map[recordTarget]map[[32]byte]siteSet)
+	s.refused = make(map[recordTarget]map[[32]byte]*refusedZone)
+	s.boxes = make(map[recordTarget]uint64)
 }
 
 // set returns the records of target, dropping those expired.
@@ -268,6 +338,70 @@ func (s *recordStore) sweep(now time.Time) {
 	s.swept = now
 	s.expire(now)
 	s.pruneLedgers(now)
+	s.pruneSites(now)
+}
+
+// overResult answers a record over a store-wide share (§10.8, §11).
+func (s *recordStore) overResult() wire.StoreResult {
+	if s.index {
+		return wire.StoreResult_REJECTED
+	}
+	return wire.StoreResult_DECLINED
+}
+
+// adjustHeld counts a record of a kind bounded over all targets.
+func (s *recordStore) adjustHeld(kind wire.Kind, g addressGroups, delta int) {
+	class := ruleOf(kind).held
+	if class == heldNone {
+		return
+	}
+	for _, p := range []netip.Prefix{g.host, g.site} {
+		k := heldKey{class, p}
+		if s.held[k] += delta; s.held[k] <= 0 {
+			delete(s.held, k)
+		}
+	}
+}
+
+// overHeld reports a host or site at its bound over all targets for the
+// kind. A record replacing one from the same host or site adds none there.
+func (s *recordStore) overHeld(kind wire.Kind, g, except addressGroups) bool {
+	rule := ruleOf(kind)
+	if rule.held == heldNone || s.exempt(g.host) {
+		return false
+	}
+	return g.host != except.host && s.held[heldKey{rule.held, g.host}] >= rule.heldHost ||
+		g.site != except.site && s.held[heldKey{rule.held, g.site}] >= rule.heldSite
+}
+
+func (s *recordStore) overHeldNow(kind wire.Kind, g, except addressGroups, now time.Time) bool {
+	if !s.overHeld(kind, g, except) {
+		return false
+	}
+	s.sweep(now)
+	return s.overHeld(kind, g, except)
+}
+
+// overTarget reports the target holding as many records of the host or site
+// as the kind allows, the record of key itself left out (ip-diversity.md §2.4).
+func (s *recordStore) overTarget(target recordTarget, key recordKey, g addressGroups) bool {
+	rule := ruleOf(target.kind)
+	if rule.host == 0 || s.exempt(g.host) {
+		return false
+	}
+	hosts, sites := 0, 0
+	for other, r := range s.sets[target] {
+		if other == key {
+			continue
+		}
+		if r.host == g.host {
+			hosts++
+		}
+		if r.site == g.site {
+			sites++
+		}
+	}
+	return hosts >= rule.host || sites >= rule.site
 }
 
 func (s *recordStore) adjust(pl pool, g addressGroups, delta int) {
@@ -365,7 +499,15 @@ func (s *recordStore) add(target recordTarget, key recordKey, r storedRecord) {
 	set[key] = r
 	s.count++
 	heap.Push(&s.expiry, expiring{r.expires, target, key})
-	if target.kind != wire.Kind_KEYWORD {
+	s.adjustHeld(target.kind, r.groups(), 1)
+	if units := r.linkUnits(); units != 0 {
+		s.adjust(poolLinks, r.groups(), units)
+		s.linkUnits += units
+	}
+	if target.kind == wire.Kind_MAIL && s.boxes[target] == 0 {
+		s.boxes[target] = newEpoch()
+	}
+	if !placed(target.kind) {
 		s.adjust(poolOf(target.kind), r.groups(), 1)
 		return
 	}
@@ -393,7 +535,20 @@ func (s *recordStore) remove(target recordTarget, key recordKey) storedRecord {
 		delete(s.moved, target)
 	}
 	s.count--
-	if target.kind != wire.Kind_KEYWORD {
+	s.adjustHeld(target.kind, r.groups(), -1)
+	if units := r.linkUnits(); units != 0 {
+		s.adjust(poolLinks, r.groups(), -units)
+		s.linkUnits -= units
+	}
+	if target.kind == wire.Kind_MAIL {
+		// An offset into the old sequence would skip mail (mail.md §4).
+		if len(set) == 0 {
+			delete(s.boxes, target)
+		} else {
+			s.boxes[target] = newEpoch()
+		}
+	}
+	if !placed(target.kind) {
 		s.adjust(poolOf(target.kind), r.groups(), -1)
 		return r
 	}
@@ -411,7 +566,7 @@ func (s *recordStore) remove(target recordTarget, key recordKey) storedRecord {
 
 func (s *recordStore) insert(target recordTarget, key recordKey, record storedRecord, now time.Time) wire.StoreResult {
 	old, found := s.sets[target][key]
-	counted := target.kind != wire.Kind_KEYWORD
+	counted := !placed(target.kind)
 	var except addressGroups
 	if found {
 		except = old.groups()
@@ -420,7 +575,7 @@ func (s *recordStore) insert(target recordTarget, key recordKey, record storedRe
 	if over() || !found && s.count >= s.capacity {
 		s.sweep(now)
 		if over() {
-			return wire.StoreResult_REJECTED
+			return s.overResult()
 		}
 		old, found = s.sets[target][key]
 	}
@@ -434,51 +589,200 @@ func (s *recordStore) insert(target recordTarget, key recordKey, record storedRe
 	return wire.StoreResult_STORED
 }
 
+// A peerStore is one connection-bound record of a Store: SOURCE, the kinds
+// stored like it, and FRIEND.
+type peerStore struct {
+	// pub is the publisher's node ID, then zeros; for an ad its key.
+	id, pub [32]byte
+	source  *wire.Peer
+	name    string
+	// http and links came with the record; keep leaves the stored http,
+	// links and name where this one has none (a Store with also, §10.3).
+	http, links []*wire.HttpSource
+	keep        bool
+	// ad is the signed ad of PROXY and SVC, ending at until.
+	ad     *wire.Signed
+	until  time.Time
+	sealed []byte
+}
+
+// putSource stores a SOURCE record as a Store without also does: a held one
+// is replaced whole.
 func (s *recordStore) putSource(target recordTarget, source *wire.Peer, name string, ip netip.Addr, now time.Time) wire.StoreResult {
+	p := peerStore{source: source, name: name}
+	copy(p.id[:], source.Id)
+	p.pub = p.id
+	return s.putPeer(target, p, ip, now)
+}
+
+func (s *recordStore) putPeer(target recordTarget, p peerStore, ip netip.Addr, now time.Time) wire.StoreResult {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var key recordKey
-	copy(key.pub[:], source.Id)
+	rule := ruleOf(target.kind)
+	key := recordKey{pub: p.id}
 	set := s.set(target, now)
-	if name == "" {
-		name = set[key].name
+	old, held := set[key]
+	until := now.Add(rule.lifetime)
+	if p.ad != nil {
+		if until = p.until; held && !until.After(old.expires) {
+			return wire.StoreResult_OLDER
+		}
+	}
+	if p.keep && held {
+		if p.name == "" {
+			p.name = old.name
+		}
+		if len(p.http) == 0 {
+			p.http = old.x().http
+		}
+		if len(p.links) == 0 {
+			p.links = old.x().links
+		}
 	}
 	origin := s.origin(ip)
-	hostCount, siteCount := 0, 0
-	for other, record := range set {
-		if other == key || s.exempt(origin.host) {
-			continue
-		}
-		if record.host == origin.host {
-			hostCount++
-		}
-		if record.site == origin.site {
-			siteCount++
-		}
+	record := storedRecord{pub: p.pub, host: origin.host, site: origin.site, block: origin.block,
+		source: p.source, name: p.name, signed: p.ad, expires: until, stored: now}
+	if len(p.http)+len(p.links)+len(p.sealed) != 0 {
+		record.more = &extra{http: p.http, links: p.links, sealed: p.sealed}
 	}
-	if hostCount >= 8 || siteCount >= 32 {
+	// Address limits, the store-wide share, then the target's room
+	// (ip-diversity.md §2.4).
+	if s.overTarget(target, key, origin) || s.overHeldNow(target.kind, origin, old.groups(), now) {
 		return wire.StoreResult_REJECTED
 	}
-	old, held := set[key]
 	if s.overShareNow(poolSource, origin, old.groups(), now) {
-		return wire.StoreResult_REJECTED // the store-wide share before the target's room (ip-diversity.md §2.4)
+		return s.overResult()
 	}
-	if !held && len(set) >= 10000 {
+	if result := s.linksFit(record, old); result != wire.StoreResult_STORED {
+		return result
+	}
+	if !held && len(set) >= rule.max && !(adKind(target.kind) && s.yieldSite(target, origin.site)) {
 		return s.full(target, now)
 	}
+	return s.insert(target, key, record, now)
+}
+
+// linksFit bounds the http and links kept with source records, up to some
+// 4 KiB each, which the record count alone would not: half a unit per
+// record of capacity in all, and the host, site and block shares of that.
+func (s *recordStore) linksFit(record, old storedRecord) wire.StoreResult {
+	units := record.linkUnits()
+	if units == 0 {
+		return wire.StoreResult_STORED
+	}
+	had := old.linkUnits()
+	host, site, block := s.shares()
+	for _, l := range []struct {
+		p, old netip.Prefix
+		limit  int
+	}{{record.host, old.host, host}, {record.site, old.site, site}, {record.block, old.block, block}} {
+		used := s.usage[usageKey{poolLinks, l.p}]
+		if l.p == l.old {
+			used -= had
+		}
+		if !s.exempt(record.host) && used+units > max(l.limit/2, units) {
+			return s.overResult()
+		}
+	}
+	if s.linkUnits-had+units > max(s.capacity/2, units) {
+		return wire.StoreResult_BUSY
+	}
+	return wire.StoreResult_STORED
+}
+
+// yieldSite makes room in a full PROXY or SVC target for a record from a
+// site holding fewer than the one holding most: of that site (ties by the
+// lowest page rank of the site) the record stored longest ago goes, tie the
+// lower node ID (proxy.md §9). So a few sites can't lock out the rest.
+func (s *recordStore) yieldSite(target recordTarget, site netip.Prefix) bool {
+	set := s.sets[target]
+	sites := make(map[netip.Prefix]int)
+	for _, r := range set {
+		sites[r.site]++
+	}
+	var most netip.Prefix
+	var rank [32]byte
+	for p, n := range sites {
+		h := identity.H("ed3k v1 page", s.secret[:], siteBytes(p))
+		if !most.IsValid() || n > sites[most] || n == sites[most] && bytes.Compare(h[:], rank[:]) < 0 {
+			most, rank = p, h
+		}
+	}
+	if !most.IsValid() || sites[site] >= sites[most] {
+		return false
+	}
+	var victim *recordKey
+	for key, r := range set {
+		if r.site != most {
+			continue
+		}
+		if victim == nil || r.stored.Before(set[*victim].stored) ||
+			r.stored.Equal(set[*victim].stored) && bytes.Compare(key.pub[:], victim.pub[:]) < 0 {
+			victim = &key
+		}
+	}
+	s.remove(target, *victim)
+	return true
+}
+
+// siteBytes is a site as an input of H.
+func siteBytes(site netip.Prefix) []byte { return append(site.Addr().AsSlice(), byte(site.Bits())) }
+
+// putMail stores one sealed MAIL record (mail.md §4): the same bytes again
+// change nothing, records only come and expire.
+func (s *recordStore) putMail(target recordTarget, sealed []byte, ip netip.Addr, now time.Time) wire.StoreResult {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := recordKey{pub: identity.H("MyMule mail record", sealed)}
+	set := s.set(target, now)
+	if _, held := set[key]; held {
+		return wire.StoreResult_STORED
+	}
+	origin := s.origin(ip)
+	if s.overTarget(target, key, origin) || s.overHeldNow(target.kind, origin, addressGroups{}, now) {
+		return wire.StoreResult_REJECTED
+	}
+	if s.overShareNow(poolMail, origin, addressGroups{}, now) {
+		return s.overResult()
+	}
+	if len(set) >= ruleOf(target.kind).max {
+		return s.full(target, now)
+	}
+	s.arrivals++
 	return s.insert(target, key, storedRecord{pub: key.pub, host: origin.host, site: origin.site, block: origin.block,
-		source: source, name: name, expires: now.Add(5 * time.Hour), stored: now}, now)
+		expires: mailEnd(now), stored: now, more: &extra{seq: s.arrivals, sealed: sealed}}, now)
+}
+
+// mailEnd is 8 days after arrival, rounded up to the hour, so records of a
+// target expire together and mail_epoch changes at most once an hour for it.
+func mailEnd(now time.Time) time.Time {
+	end := now.Add(ruleOf(wire.Kind_MAIL).lifetime)
+	if hour := end.Truncate(time.Hour); hour.Before(end) {
+		return hour.Add(time.Hour)
+	}
+	return end
+}
+
+// newEpoch is a random mail_epoch, never 0 (none held).
+func newEpoch() uint64 {
+	var b [8]byte
+	for {
+		rand.Read(b[:])
+		if epoch := binary.BigEndian.Uint64(b[:]); epoch != 0 {
+			return epoch
+		}
+	}
 }
 
 // identical reports a Signed byte-identical to the record held for the
 // key, which a node MAY answer OLDER without verifying again (§11 Load;
 // review K27). Not for a direct Store meeting a record held via signer: that
 // one credits its site (§10.7).
-func (s *recordStore) identical(target recordTarget, key recordKey, signed *wire.Signed, forwarded bool, now time.Time) bool {
+func (s *recordStore) identical(target recordTarget, key recordKey, pub [32]byte, signed *wire.Signed, forwarded bool, now time.Time) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	old, held := s.sets[target][key]
-	if !held || !now.Before(old.expires) || old.signed == nil || old.forwarded && !forwarded ||
+	if !held || !now.Before(old.expires) || old.signed == nil || old.pub != pub || old.forwarded && !forwarded ||
 		!bytes.Equal(old.signed.Body, signed.Body) || len(old.signed.Sigs) != len(signed.Sigs) {
 		return false
 	}
@@ -491,83 +795,113 @@ func (s *recordStore) identical(target recordTarget, key recordKey, signed *wire
 }
 
 // admits reports whether a host may store a signed record now, before its
-// signature is verified: one at its share gets REJECTED. A key already held
+// signature is verified: one at its share is refused. A key already held
 // under the target, as a record or a per-key quota hold, is let through:
 // putSigned answers OLDER before any address limit and judges a renewal by
 // where the held record came from (ip-diversity.md §2.4; review K40).
-func (s *recordStore) admits(target recordTarget, key recordKey, keyed bool, ip netip.Addr, now time.Time) bool {
+func (s *recordStore) admits(target recordTarget, key recordKey, ip netip.Addr, now time.Time) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if keyed {
-		if r, held := s.sets[target][key]; held && now.Before(r.expires) {
-			return true
-		}
-		if h, held := s.ledgers[target][quotaKey{pub: key.pub, root: key.root}]; held && now.Before(h.until) {
-			return true
-		}
+	if r, held := s.sets[target][key]; held && now.Before(r.expires) {
+		return true
+	}
+	if h, held := s.ledgers[target][quotaKey{pub: key.pub, root: key.root}]; held && now.Before(h.until) {
+		return true
 	}
 	return !s.overShare(poolOf(target.kind), s.origin(ip), addressGroups{})
 }
 
+// putSigned stores a verified signed record that ends at its expires.
 func (s *recordStore) putSigned(target recordTarget, pub [32]byte, ip netip.Addr, signed *wire.Signed, body *wire.Record, level uint8, forwarded bool, now time.Time) wire.StoreResult {
+	return s.putUntil(target, pub, ip, signed, body, time.Unix(int64(body.Expires), 0), level, forwarded, now)
+}
+
+// putUntil stores a verified signed record until the time its kind allows.
+func (s *recordStore) putUntil(target recordTarget, pub [32]byte, ip netip.Addr, signed *wire.Signed, body *wire.Record, until time.Time, level uint8, forwarded bool, now time.Time) wire.StoreResult {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	key := recordKey{pub: pub}
-	if body.File != nil {
-		key.root = [32]byte(body.File.Root)
+	key, ok := signedKey(target.kind, pub, body)
+	if !ok {
+		return wire.StoreResult_REJECTED
 	}
 	set := s.set(target, now)
 	origin := s.origin(ip)
-	expiry := time.Unix(int64(body.Expires), 0)
 	old, held := set[key]
-	if held && (old.expires.After(expiry) || old.expires.Equal(expiry) && (!old.forwarded || forwarded)) {
+	record := newSigned(target.kind, pub, key.root, origin, signed, body, until, level, forwarded, now)
+	if held && !supersedes(target.kind, record, old) {
 		return wire.StoreResult_OLDER
 	}
-	record := storedRecord{pub: pub, root: key.root, host: origin.host, site: origin.site, block: origin.block,
-		level: level, forwarded: forwarded, signed: signed, file: body.File, expires: expiry, stored: now}
-	if target.kind == wire.Kind_NOTE {
-		hosts, sites := 0, 0
-		for other, r := range set {
-			if other == key || s.exempt(origin.host) {
-				continue
-			}
-			if r.host == origin.host {
-				hosts++
-			}
-			if r.site == origin.site {
-				sites++
-			}
-		}
-		if hosts >= 4 || sites >= 8 {
-			return wire.StoreResult_REJECTED
-		}
-		var except addressGroups
-		if held {
-			except = old.groups()
-		}
-		if s.overShareNow(poolSigned, origin, except, now) {
-			return wire.StoreResult_REJECTED // before the target's room (ip-diversity.md §2.4)
-		}
-		if !held && len(set) >= 64 {
-			return s.full(target, now)
-		}
-		return s.insert(target, key, record, now)
+	rule := ruleOf(target.kind)
+	if rule.shape == shapePlaced {
+		return s.place(target, key, record, now)
 	}
-	return s.placeKeyword(target, key, record, now)
+	// Address limits, the store-wide share, then the target's room
+	// (ip-diversity.md §2.4).
+	if s.overTarget(target, key, origin) || s.overHeldNow(target.kind, origin, old.groups(), now) {
+		return wire.StoreResult_REJECTED
+	}
+	if s.overShareNow(poolSigned, origin, old.groups(), now) {
+		return s.overResult()
+	}
+	if !held && len(set) >= rule.max {
+		return s.full(target, now)
+	}
+	return s.insert(target, key, record, now)
 }
 
-// placeKeyword applies the per-file places of §10.8: at most keepPerFile
-// records of one file, chosen by the node-local site rank, never by how often
-// a site renews. The per-publisher-key and per-site limits are checked first,
-// also for a record that then gets no place (review K22); a record that wins
-// no place is answered STORED, or REJECTED when stored with signer.
-func (s *recordStore) placeKeyword(target recordTarget, key recordKey, record storedRecord, now time.Time) wire.StoreResult {
+// newSigned builds the record held for a verified Signed.
+func newSigned(kind wire.Kind, pub, root [32]byte, g addressGroups, signed *wire.Signed, body *wire.Record, until time.Time, level uint8, forwarded bool, now time.Time) storedRecord {
+	r := storedRecord{pub: pub, root: root, host: g.host, site: g.site, block: g.block, level: level, forwarded: forwarded,
+		signed: signed, expires: until, stored: now}
+	switch {
+	case kind == wire.Kind_KEYWORD:
+		r.file = body.File
+	case kind == wire.Kind_ALIAS:
+		r.more = &extra{alias: body.Alias}
+	case kind == wire.Kind_CLAIM:
+		r.more = &extra{first: now}
+	case ownOrder(kind):
+		r.more = &extra{order: orderOf(kind, body, signed.Body)}
+	}
+	return r
+}
+
+// supersedes reports whether a valid record replaces the one held under its
+// key (§10.7 Newer): by the kind's own order, or by the later expires; of two
+// NAME records else equal the lower body wins (name.md §3.2). A direct Store
+// of the very record held through signer goes on too, crediting its own site.
+func supersedes(kind wire.Kind, r, old storedRecord) bool {
+	c := r.x().order.compare(old.x().order)
+	if c == 0 {
+		c = r.expires.Compare(old.expires)
+	}
+	if c != 0 {
+		return c > 0
+	}
+	if ownOrder(kind) {
+		if bodies := bytes.Compare(old.signed.Body, r.signed.Body); bodies != 0 {
+			return kind == wire.Kind_NAME && bodies > 0
+		}
+	}
+	return old.forwarded && !r.forwarded
+}
+
+// place applies the places of §10.8 per entry of a placed kind (a KEYWORD
+// file, a MEMBER set, an ALIAS claim tuple, a CLAIM zone): at most
+// keepPerFile records of one, chosen by the node-local site rank, never by
+// how often a site renews. The per-publisher-key and per-site limits are
+// checked first, also for a record that then gets no place (review K22); a
+// record that wins no place is answered STORED, or REJECTED when stored with
+// signer.
+func (s *recordStore) place(target recordTarget, key recordKey, record storedRecord, now time.Time) wire.StoreResult {
 	s.pruneLedgers(now)
+	s.pruneSites(now)
 	s.rotateSecret(now)
+	rule := ruleOf(target.kind)
 	set := s.sets[target]
 	remaining := record.expires.Sub(now)
 	mayEvict := func(victim storedRecord) bool {
-		return remaining >= min(victim.expires.Sub(now), keywordLifetime/2)
+		return remaining >= min(victim.expires.Sub(now), placedLifetime/2)
 	}
 	rank := func(site netip.Prefix) [32]byte { return s.keepRank(target.target, key.root, site) }
 	worse := func(a, b netip.Prefix) bool {
@@ -594,7 +928,7 @@ func (s *recordStore) placeKeyword(target recordTarget, key recordKey, record st
 	// A file already counted for the key or the site adds nothing to it, so
 	// re-storing one never meets the limit (review K16).
 	byKey, bySite := quotaKey{pub: key.pub, root: key.root}, quotaKey{site: record.site, root: key.root}
-	if s.overQuota(target, byKey, keywordFilesPerKey) || s.overQuota(target, bySite, keywordFilesPerSite) {
+	if s.overQuota(target, byKey, rule.perKey) || s.overQuota(target, bySite, rule.perSite) {
 		return wire.StoreResult_REJECTED
 	}
 	// The holds this record charges count in the store-wide shares of its
@@ -607,30 +941,42 @@ func (s *recordStore) placeKeyword(target recordTarget, key recordKey, record st
 			charges++
 		}
 		if k.charged() && (!found || h.g != record.groups()) && s.overShare(poolSigned, record.groups(), h.g) {
-			return wire.StoreResult_REJECTED
+			return s.overResult()
 		}
 	}
-	_, held := set[key]
-	if kept == 0 && !held && len(s.roots[target]) >= s.levelSize {
-		return s.full(target, now)
+	old, held := set[key]
+	if held && target.kind == wire.Kind_CLAIM {
+		record.more = &extra{first: old.x().first} // a renewal is no first store
 	}
-	noPlace := wire.StoreResult_STORED
-	if record.forwarded {
-		noPlace = wire.StoreResult_REJECTED // signer adds no site (§10.8)
+	if kept == 0 && !held && len(s.roots[target]) >= s.targetSize(target.kind) {
+		if target.kind != wire.Kind_CLAIM {
+			return s.full(target, now)
+		}
+		if result := s.claimZone(target, key, record, charges, now); result != wire.StoreResult_STORED {
+			return result
+		}
+		// Its holds may stand from the refusals before (claimZone).
+	}
+	noPlace := func() wire.StoreResult {
+		if record.forwarded {
+			return wire.StoreResult_REJECTED // signer adds no site (§10.8)
+		}
+		s.countSite(target, key.root, record, now)
+		return wire.StoreResult_STORED
 	}
 	var victim *recordKey
 	switch {
 	case held: // rule 1
 	case sameSite != nil: // rule 2
 		if !mayEvict(set[*sameSite]) {
-			return noPlace
+			return noPlace()
 		}
 		victim = sameSite
 	case kept < keepPerFile: // rule 3, free place
 	default: // rule 3, ranked place
 		w := set[*worst]
 		if !worse(w.site, record.site) || !mayEvict(w) || record.forwarded && w.pub != key.pub {
-			return noPlace
+			return noPlace()
 		}
 		victim = worst
 	}
@@ -653,17 +999,26 @@ func (s *recordStore) placeKeyword(target recordTarget, key recordKey, record st
 	}
 	// A hold lasts at least half a lifetime from the store and as long as
 	// the record may be kept (§10.8 "for at least kind lifetime / 2").
-	until := later(now.Add(keywordLifetime/2), record.expires)
+	until := later(now.Add(placedLifetime/2), record.expires)
 	s.charge(target, byKey, until, record.groups())
 	s.charge(target, bySite, until, record.groups())
+	if !record.forwarded {
+		s.countSite(target, key.root, record, now)
+	}
 	return wire.StoreResult_STORED
 }
 
+// targetSize is how many entries a target of a placed kind holds.
+func (s *recordStore) targetSize(kind wire.Kind) int {
+	if kind == wire.Kind_KEYWORD {
+		return s.levelSize
+	}
+	return ruleOf(kind).max
+}
+
 const (
-	keywordLifetime     = 7 * 24 * time.Hour
-	keepPerFile         = 3
-	keywordFilesPerKey  = 1000
-	keywordFilesPerSite = 2000
+	placedLifetime = 7 * day // of every placed kind (§10.3)
+	keepPerFile    = 3
 )
 
 // A quotaKey names one file of one publisher key or of one publisher site.
@@ -900,24 +1255,32 @@ func (s *recordStore) movePages() {
 }
 
 // pageRank is a record's place in the paging order of §10.3: a keyword
-// record by its root and publisher key, a note by its publisher key, a
-// source by its node ID (the key's first 16 bytes).
+// record by its root and publisher key, a source or anonymous source by its
+// node ID, a note or a set's part by its publisher key. The kinds ordered by
+// site count or arrival take no place from it.
 func pageRank(kind wire.Kind, key recordKey, secret *[32]byte) [32]byte {
-	switch kind {
-	case wire.Kind_SOURCE:
-		return identity.H("ed3k v1 page", secret[:], key.pub[:16])
-	case wire.Kind_KEYWORD:
+	switch {
+	case kind == wire.Kind_KEYWORD:
 		return identity.H("ed3k v1 page", secret[:], key.root[:], key.pub[:])
+	case ruleOf(kind).shape == shapePeer:
+		return identity.H("ed3k v1 page", secret[:], key.pub[:16])
+	case kind == wire.Kind_ANON:
+		id, _ := identity.NodeID(key.pub[:])
+		return identity.H("ed3k v1 page", secret[:], id[:])
+	case kind == wire.Kind_NOTE, kind == wire.Kind_PART:
+		return identity.H("ed3k v1 page", secret[:], key.pub[:])
 	}
-	return identity.H("ed3k v1 page", secret[:], key.pub[:])
+	return [32]byte{}
 }
 
 // Paging bounds (§10.3 Paging; pages asked of one node are local policy).
 const (
-	pageSize = 100
 	// maxPaged records of a target are paged: a search with a higher
 	// offset gets none, so the records a search keeps are bounded.
 	maxPaged = 5000
+	// maxAnswerLinks is how many http, and how many links, an answer carries
+	// (http-source.md §2, hoster.md §2).
+	maxAnswerLinks = 16
 )
 
 // paged is a record taking part in a search: its place and key.
@@ -938,76 +1301,6 @@ func (h *pageHeap) Pop() any {
 	x := old[len(old)-1]
 	*h = old[:len(old)-1]
 	return x
-}
-
-// search answers a page of a target's records (§10.3 Paging). The store is
-// held for reading only, so searches run side by side and a Store waits for
-// at most those already running; each search does a bounded pass: names
-// split and ranks computed when stored, only matches ranked, and only the
-// offset+101 lowest kept (internal review 6, kad 1). Expired records are left
-// out, not dropped: the sweep and the next Store drop them.
-func (s *recordStore) search(target recordTarget, q *wire.Query, answer *wire.KadAnswer, now time.Time) {
-	s.mu.RLock()
-	rotate, moving := !now.Before(s.rotate), s.moving
-	s.mu.RUnlock()
-	if rotate {
-		s.mu.Lock()
-		s.rotateSecret(now)
-		moving = s.moving
-		s.mu.Unlock()
-	}
-	if moving {
-		s.movePages()
-	}
-	if q.Offset >= maxPaged {
-		return
-	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	set := s.sets[target]
-	slot := s.pageSlot(target)
-	keep := int(q.Offset) + pageSize + 1
-	top := make(pageHeap, 0, min(keep, len(set)))
-	for key, record := range set {
-		if !now.Before(record.expires) ||
-			target.kind == wire.Kind_KEYWORD && (record.file == nil || !matchesRecord(q, record.file, record.words, record.ext, record.codec)) {
-			continue
-		}
-		switch {
-		case len(top) < keep:
-			heap.Push(&top, paged{record.pages[slot], key})
-		case bytes.Compare(record.pages[slot][:], top[0].rank[:]) < 0:
-			top[0] = paged{record.pages[slot], key}
-			heap.Fix(&top, 0)
-		}
-	}
-	slices.SortFunc(top, func(a, b paged) int { return bytes.Compare(a.rank[:], b.rank[:]) })
-	if int(q.Offset) >= len(top) {
-		return
-	}
-	page := top[q.Offset:]
-	answer.More = len(page) > pageSize && int(q.Offset)+pageSize < maxPaged
-	keys := make(map[[32]byte]uint32)
-	for _, item := range page[:min(pageSize, len(page))] {
-		record := set[item.key]
-		if record.source != nil {
-			answer.Sources = append(answer.Sources, record.source)
-			answer.FileNames = append(answer.FileNames, record.name)
-			continue
-		}
-		index, found := keys[record.pub]
-		if !found {
-			index = uint32(len(answer.Keys))
-			keys[record.pub] = index
-			answer.Keys = append(answer.Keys, bytes.Clone(record.pub[:]))
-		}
-		msg := &wire.Signed{Body: record.signed.Body, Sigs: record.signed.Sigs, Key: index}
-		if record.file == nil {
-			answer.Notes = append(answer.Notes, msg)
-		} else {
-			answer.Files = append(answer.Files, msg)
-		}
-	}
 }
 
 func matchesQuery(q *wire.Query, f *wire.FileInfo) bool {
@@ -1042,10 +1335,7 @@ func matchesRecord(q *wire.Query, f *wire.FileInfo, words []string, ext, codec s
 // store as a whole running out of room is BUSY, never FULL, and never a
 // hint to change levels.
 func (s *recordStore) full(target recordTarget, now time.Time) wire.StoreResult {
-	lifetime := 7 * 24 * time.Hour
-	if target.kind == wire.Kind_SOURCE {
-		lifetime = 5 * time.Hour
-	}
+	lifetime := ruleOf(target.kind).lifetime
 	if len(s.spill) >= s.capacity {
 		for t, end := range s.spill {
 			if !now.Before(end) {

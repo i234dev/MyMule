@@ -214,14 +214,14 @@ func TestIdenticalRecordShortcut(t *testing.T) {
 	if r := n.records.putSigned(target, key.pub, netip.MustParseAddr("8.8.8.8"), signed, keywordRecord(1, now.Add(time.Hour)), 0, true, now); r != wire.StoreResult_STORED {
 		t.Fatal(r)
 	}
-	if !n.records.identical(target, key, signed, true, now) {
+	if !n.records.identical(target, key, key.pub, signed, true, now) {
 		t.Fatal("identical copy via signer not recognised")
 	}
-	if n.records.identical(target, key, signed, false, now) {
+	if n.records.identical(target, key, key.pub, signed, false, now) {
 		t.Fatal("a direct Store must credit its site")
 	}
 	other := &wire.Signed{Body: []byte{1, 2, 3}, Sigs: []*wire.Signature{{Alg: 1, Sig: []byte{5}}}}
-	if n.records.identical(target, key, other, true, now) {
+	if n.records.identical(target, key, key.pub, other, true, now) {
 		t.Fatal("other signature taken as identical")
 	}
 }

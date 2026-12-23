@@ -1,8 +1,10 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"net"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -52,5 +54,40 @@ func TestRouterKeepsRecords(t *testing.T) {
 	found, _, err := searcher.routing.Ask(ctx, &wire.KadRequest{Kind: wire.Kind_SOURCE, Target: target[:], Search: &wire.Query{}}, contact, searcher.kadConnect())
 	if err != nil || len(found.Sources) != 1 || kad.ID(found.Sources[0].Id) != client.id {
 		t.Fatal("record lost over the restart", found, err)
+	}
+}
+
+// Review K48: an unreadable or damaged store file costs the records, not
+// the start; the file is kept aside.
+func TestDamagedStoreStartsEmpty(t *testing.T) {
+	key, err := identity.GenerateNodeKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string][]byte{"empty": {}, "short": []byte("x"), "garbage": bytes.Repeat([]byte("garbage "), 100)} {
+		path := filepath.Join(t.TempDir(), "store.dat")
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pc.Close()
+		address, _ := endpoint.UDP(pc.LocalAddr())
+		var warned error
+		n, err := Start(pc, key, Config{NetworkName: "runtime-test", Address4: address, IndexPath: path, Warn: func(err error) { warned = err }})
+		if err != nil {
+			t.Fatal(name, err)
+		}
+		if warned == nil {
+			t.Fatal(name, "no warning")
+		}
+		if kept, err := os.ReadFile(path + ".damaged"); err != nil || !bytes.Equal(kept, data) {
+			t.Fatal(name, "file not kept aside", err)
+		}
+		if err := n.Close(); err != nil {
+			t.Fatal(name, "saving afresh:", err)
+		}
 	}
 }

@@ -4,9 +4,11 @@ package node
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"slices"
 	"sync"
 	"time"
@@ -35,8 +37,13 @@ type Config struct {
 	PublishPath string
 	// IndexPath, when set, keeps the records this node holds as index
 	// node or as ROUTER over a restart, each until its own end, with their
-	// site counts (§10.3 Restart). A Leaf holds none and takes no path.
-	IndexPath          string
+	// site counts (§10.3 Restart). A Leaf holds none and takes no path. A
+	// file that can't be read is moved aside to IndexPath.damaged, told to
+	// Warn, and the node starts empty (review K48).
+	IndexPath string
+	// Warn, when set, is told of trouble that does not keep the node from
+	// running.
+	Warn               func(error)
 	Indexes            []kad.Contact
 	NetworkName        string
 	Agent, Nick        string
@@ -45,12 +52,11 @@ type Config struct {
 	UploadSlots        int
 	// Leaf opts out of the ROUTER role. By default a node advertises
 	// ROUTER while open in ≥ 1 family (§2): it may be placed in routing
-	// tables, stores SOURCE, KEYWORD and NOTE records for the targets it is
-	// responsible for (§10.3), and offers the relay service then, setting
-	// RELAY unless out of slots (§9.4). Kinds of the optional extensions
-	// are declined as a whole (kad.declinedKind). A Leaf node, and an index
-	// node (Index, §2 and §11 Kad duty), never sets ROUTER: it uses Kad as
-	// a client only.
+	// tables, stores records of every version-1 kind for the targets it is
+	// responsible for, those of the optional extensions included (§10.3,
+	// §13.1), and offers the relay service then, setting RELAY unless out of
+	// slots (§9.4). A Leaf node, and an index node (Index, §2 and §11 Kad
+	// duty), never sets ROUTER: it uses Kad as a client only.
 	Leaf bool
 }
 
@@ -140,9 +146,14 @@ func Start(pc net.PacketConn, key *identity.NodeKey, config Config) (*Node, erro
 			return nil, errors.New("ed3k: record store path for a Leaf")
 		}
 		if err := n.routing.LoadIndex(n.indexFile(), time.Now()); err != nil {
-			cancel()
-			tr.Close()
-			return nil, err
+			err = fmt.Errorf("ed3k: held records not loaded, starting empty: %w", err)
+			// The next save must not overwrite what may still be of use.
+			if moved := os.Rename(config.IndexPath, config.IndexPath+".damaged"); moved != nil {
+				err = errors.Join(err, moved)
+			}
+			if config.Warn != nil {
+				config.Warn(err)
+			}
 		}
 	}
 	if config.Address4.Addr().Is4() {

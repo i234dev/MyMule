@@ -120,11 +120,15 @@ func TestKeptRelayOnlySourcesSearchedAgain(t *testing.T) {
 	client, _ := testNode(t, false)
 	client.traversal.budget.exemptPrivate = false
 	client.traversal.timing.relayDial = 200 * time.Millisecond
+	client.traversal.timing.direct = 200 * time.Millisecond
 	var answer wire.KadAnswer
 	answer.Responsible = true
-	for i := range 5 {
+	for i := range 10 {
 		id, relay := kad.ID{0xee, byte(i)}, kad.ID{0xcc, byte(i)}
-		p := &wire.Peer{Id: id[:], Relays4: endpoint.Append(relay[:], netip.MustParseAddrPort("10.0.0.1:9"))}
+		p := &wire.Peer{Id: id[:], Relays4: endpoint.Append(relay[:], netip.MustParseAddrPort("127.0.0.2:9"))}
+		if i%2 == 0 { // these have an endpoint, the others only the relay
+			p.Ep4, p.Relays4 = endpoint.Append(nil, netip.MustParseAddrPort("127.0.0.3:9")), nil
+		}
 		answer.Sources = append(answer.Sources, p)
 	}
 	index, served := fakeIndexNode(t, func(*wire.KadRequest) (proto.Message, error) { return &answer, nil })
@@ -138,7 +142,7 @@ func TestKeptRelayOnlySourcesSearchedAgain(t *testing.T) {
 	for round := range int32(2) {
 		err := client.Resume(ctx, sources, filehash.Digest{1}, 1000, dst, nil)
 		var kept *SourcesKeptError
-		if !errors.As(err, &kept) || kept.Kept < 3 || len(kept.Sources) != 0 {
+		if !errors.As(err, &kept) || kept.Kept < 6 || len(kept.Sources) != 0 {
 			t.Fatalf("round %d: %v %+v", round, err, kept)
 		}
 		if served.Load() != round+1 {

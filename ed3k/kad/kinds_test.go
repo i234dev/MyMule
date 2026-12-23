@@ -817,7 +817,7 @@ func TestClaimFullTarget(t *testing.T) {
 	n.records.pruneLedgers(now.Add(30 * day))
 	n.records.pruneSites(now.Add(30 * day))
 	n.records.mu.Unlock()
-	if s := &n.records; s.count+s.siteCount+s.ledgerCount+len(s.usage)+len(s.sites)+len(s.refused)+len(s.roots) != 0 {
+	if s := &n.records; s.count+s.siteCount+s.ledgerCount+len(s.usage)+s.units+len(s.sites)+len(s.refused)+len(s.roots) != 0 {
 		t.Fatal("left after everything ended:", s.count, s.siteCount, s.ledgerCount, len(s.usage), len(s.sites), len(s.refused))
 	}
 }
@@ -866,36 +866,7 @@ func TestSourceLinks(t *testing.T) {
 		t.Fatal("a refused Store changed the record:", a)
 	}
 	store(&wire.Store{})
-	if a := held(target); len(a.Http)+len(a.Links) != 0 || a.FileNames[0] != "" || node.records.linkUnits != 0 {
-		t.Fatal("a Store without also did not replace the record whole:", a, node.records.linkUnits)
-	}
-}
-
-// At most 16 http per answer, in sources order; their bytes are bounded per
-// host beside the record count.
-func TestLinksBounded(t *testing.T) {
-	now := time.Now()
-	n := NewNode(Config{MaxRecords: 1600})
-	put := func(i int, ip netip.Addr) wire.StoreResult {
-		p := peerStore{id: [32]byte{byte(i), byte(i >> 8), 1}, source: &wire.Peer{}, http: slices.Repeat([]*wire.HttpSource{{Url: string(bytes.Repeat([]byte{'u'}, 250))}}, 3)}
-		return n.records.putPeer(recordTarget{ID{byte(i / 200)}, wire.Kind_SOURCE}, p, ip, now)
-	}
-	for i := range 10 {
-		if r := put(i, siteAddr(i)); r != stored {
-			t.Fatal(i, r)
-		}
-	}
-	if a := find(n, wire.Kind_SOURCE, ID{}, 0, now); len(a.Sources) != 10 || len(a.Http) != 16 {
-		t.Fatal(len(a.Sources), len(a.Http))
-	}
-	declined := 0
-	for i := range 400 {
-		ip := netip.AddrFrom16([16]byte{0x2a, 1, 0, 0, 0, 0, 0, byte(i / 8)})
-		if put(1000+i*200, ip) == wire.StoreResult_DECLINED {
-			declined++
-		}
-	}
-	if declined == 0 || n.records.linkUnits > n.records.capacity/2 {
-		t.Fatal("link bytes unbounded:", declined, n.records.linkUnits)
+	if a := held(target); len(a.Http)+len(a.Links) != 0 || a.FileNames[0] != "" {
+		t.Fatal("a Store without also did not replace the record whole:", a)
 	}
 }

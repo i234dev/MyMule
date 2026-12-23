@@ -42,8 +42,10 @@ import (
 const (
 	minStoreRecords  = 65536
 	maxStoreRecords  = 1 << 22
-	recordMemory     = 2048    // bytes one held record may take, maps included
-	holdMemory       = 512     // bytes one quota hold may take, ledger, files and heap
+	memoryUnit       = 1024 // records are weighed in units of 1 KiB (storedRecord.units)
+	unitsPerRecord   = 3    // the store's room in units, per record of capacity
+	recordMemory     = unitsPerRecord * memoryUnit
+	holdMemory       = 1024    // bytes one quota hold may take, ledger, files and heap
 	holdsPerRecord   = 2       // the ledger holds at most 2 quota holds per record of capacity
 	storeMemory      = 32      // a router's store takes at most 1/32 of the memory
 	indexMemory      = 8       // an index node's at most 1/8
@@ -53,8 +55,8 @@ const (
 	siteShare        = 8       // a site at most 1/8
 	blockShare       = 4       // a block (/16, /32) at most 1/4
 	looseShare       = 2       // below half full any of them up to 1/2
+	leastMemory      = 8       // the smallest store takes no more than 1/8 of the memory
 	sitesPerRecord   = 4       // publisher sites remembered (§10.8 sites) per record of capacity
-	linkUnit         = 1024    // bytes of http and links one unit of their bound stands for
 	sweepPause       = 10 * time.Second
 )
 
@@ -65,7 +67,6 @@ const (
 	poolSource pool = iota // SOURCE and the other connection-bound records
 	poolSigned             // signed records, a placed kind's by its quota holds
 	poolMail               // MAIL records
-	poolLinks              // http and links of source records, in units of linkUnit
 )
 
 func poolOf(kind wire.Kind) pool {
@@ -81,6 +82,8 @@ func poolOf(kind wire.Kind) pool {
 type usageKey struct {
 	pool   pool
 	prefix netip.Prefix
+	// memory: the entry counts units of the records held, not records.
+	memory bool
 }
 
 type heldKey struct {
@@ -125,7 +128,7 @@ type storedRecord struct {
 // stored: answers are built from it outside the store's lock.
 type extra struct {
 	order recordOrder // the kinds with an order of their own
-	alias *wire.Alias // ALIAS: the claim, for the paging order
+	alias *wire.Alias // ALIAS: the claim tuple alone, for the paging order
 	first time.Time   // CLAIM: when this publisher's record was first stored
 	seq   uint64      // MAIL: arrival order
 	// sealed is a FRIEND or MAIL record.
@@ -144,15 +147,33 @@ func (r storedRecord) x() *extra {
 	return r.more
 }
 
-// linkUnits is what the record's http and links count in poolLinks.
-func (r storedRecord) linkUnits() int {
-	size := 0
+// units is the memory a record is taken to use, in KiB: the messages and
+// strings it holds, and its share of the maps of its target. A signed record
+// of a placed kind is held encoded and in part decoded, and a target of
+// its own costs it a map of each index. Measured with near-maximum records
+// one per target: ALIAS 8.5 KB, KEYWORD, MEMBER and CLAIM 7 KB (4 KB for
+// KEYWORDs sharing a target), the others 1.5 to 3 KB (internal review 7, M3).
+func (r storedRecord) units(kind wire.Kind) int {
+	size := 1100 + len(r.name) + len(r.x().sealed)
+	if r.source != nil {
+		size += proto.Size(r.source)
+	}
 	for _, list := range [][]*wire.HttpSource{r.x().http, r.x().links} {
 		for _, source := range list {
 			size += proto.Size(source) + 128
 		}
 	}
-	return (size + linkUnit - 1) / linkUnit
+	if r.signed != nil {
+		signed := proto.Size(r.signed)
+		size += signed
+		switch {
+		case kind == wire.Kind_KEYWORD:
+			size += 900 + 2*signed
+		case placed(kind):
+			size += 4900 + signed
+		}
+	}
+	return (size + memoryUnit - 1) / memoryUnit
 }
 
 func (r storedRecord) groups() addressGroups { return addressGroups{r.host, r.site, r.block} }
@@ -176,9 +197,13 @@ type recordStore struct {
 	// keyword records, one each).
 	usage map[usageKey]int
 	// held counts the records of the kinds bounded over all targets per host
-	// and site (ip-diversity.md §2.4), linkUnits the poolLinks units in all.
-	held      map[heldKey]int
-	linkUnits int
+	// and site (ip-diversity.md §2.4), units the memory of all records.
+	held  map[heldKey]int
+	units int
+	// crowds counts, for a target of many records of a kind bounded per host
+	// and site there, those of each host and site, so a Store does not walk
+	// the target (internal review 7, M4).
+	crowds map[recordTarget]map[netip.Prefix]int
 	// sites are the publisher sites counted per entry of MEMBER, ALIAS and
 	// CLAIM, refused the CLAIM zones answered FULL (sites.go).
 	sites     map[recordTarget]map[[32]byte]siteSet
@@ -241,8 +266,11 @@ func storeCapacity(configured int, index bool) int {
 	if memory == 0 {
 		return unknown
 	}
-	// Each record of capacity comes with up to two quota holds (§10.8).
-	return int(min(max(memory/share/(recordMemory+holdsPerRecord*holdMemory), minStoreRecords), maxStoreRecords))
+	// Each record of capacity comes with up to two quota holds (§10.8). The
+	// smallest store must not take a small machine's memory either.
+	const each = recordMemory + holdsPerRecord*holdMemory
+	least := max(min(memory/leastMemory/each, minStoreRecords), 4096)
+	return int(min(max(memory/share/each, least), maxStoreRecords))
 }
 
 // Level sizes of §10.8: the initial 100,000 at a Kad router; at an index
@@ -278,7 +306,11 @@ func (s *recordStore) init(config Config) {
 	s.sites = make(map[recordTarget]map[[32]byte]siteSet)
 	s.refused = make(map[recordTarget]map[[32]byte]*refusedZone)
 	s.boxes = make(map[recordTarget]uint64)
+	s.crowds = make(map[recordTarget]map[netip.Prefix]int)
 }
+
+// maxUnits is the store's room in memory units.
+func (s *recordStore) maxUnits() int { return unitsPerRecord * s.capacity }
 
 // set returns the records of target, dropping those expired.
 func (s *recordStore) set(target recordTarget, now time.Time) map[recordKey]storedRecord {
@@ -390,18 +422,50 @@ func (s *recordStore) overTarget(target recordTarget, key recordKey, g addressGr
 		return false
 	}
 	hosts, sites := 0, 0
-	for other, r := range s.sets[target] {
-		if other == key {
-			continue
+	set := s.sets[target]
+	if crowd := s.crowds[target]; crowd != nil {
+		hosts, sites = crowd[g.host], crowd[g.site]
+		if r, held := set[key]; held {
+			hosts, sites = hosts-one(r.host == g.host), sites-one(r.site == g.site)
 		}
-		if r.host == g.host {
-			hosts++
-		}
-		if r.site == g.site {
-			sites++
+	} else {
+		for other, r := range set {
+			if other != key {
+				hosts, sites = hosts+one(r.host == g.host), sites+one(r.site == g.site)
+			}
 		}
 	}
 	return hosts >= rule.host || sites >= rule.site
+}
+
+// A target gets a crowd above crowdFrom records and loses it below half.
+const crowdFrom = 64
+
+// countCrowd keeps a target's crowd as a record comes (1) or has gone (-1).
+func (s *recordStore) countCrowd(target recordTarget, r storedRecord, delta int) {
+	if ruleOf(target.kind).host == 0 {
+		return
+	}
+	crowd, set := s.crowds[target], s.sets[target]
+	count := func(r storedRecord, delta int) {
+		for _, p := range []netip.Prefix{r.host, r.site} {
+			if crowd[p] += delta; crowd[p] <= 0 {
+				delete(crowd, p)
+			}
+		}
+	}
+	switch {
+	case crowd != nil && len(set) < crowdFrom/2:
+		delete(s.crowds, target)
+	case crowd != nil:
+		count(r, delta)
+	case len(set) > crowdFrom:
+		crowd = make(map[netip.Prefix]int)
+		s.crowds[target] = crowd
+		for _, held := range set {
+			count(held, 1)
+		}
+	}
 }
 
 func (s *recordStore) adjust(pl pool, g addressGroups, delta int) {
@@ -409,12 +473,57 @@ func (s *recordStore) adjust(pl pool, g addressGroups, delta int) {
 		if !p.IsValid() {
 			continue
 		}
-		k := usageKey{pl, p}
+		k := usageKey{pool: pl, prefix: p}
 		s.usage[k] += delta
 		if s.usage[k] <= 0 {
 			delete(s.usage, k)
 		}
 	}
+}
+
+// weigh counts a record's memory, in all and per address and pool.
+func (s *recordStore) weigh(kind wire.Kind, r storedRecord, sign int) {
+	units := sign * r.units(kind)
+	s.units += units
+	for _, p := range []netip.Prefix{r.host, r.site, r.block} {
+		if !p.IsValid() {
+			continue
+		}
+		k := usageKey{poolOf(kind), p, true}
+		if s.usage[k] += units; s.usage[k] <= 0 {
+			delete(s.usage, k)
+		}
+	}
+}
+
+// overWeight reports a host, site or block over its share of the store's
+// memory with the record in place of old: records differ in size, so their
+// number alone would not bound what one address range takes.
+func (s *recordStore) overWeight(kind wire.Kind, r, old storedRecord) bool {
+	if s.exempt(r.host) {
+		return false
+	}
+	units, had := r.units(kind), 0
+	if old.host.IsValid() {
+		had = old.units(kind)
+	}
+	host, site, block := s.shares()
+	for _, l := range []struct {
+		p, old netip.Prefix
+		limit  int
+	}{{r.host, old.host, host}, {r.site, old.site, site}, {r.block, old.block, block}} {
+		if !l.p.IsValid() || l.p == l.old && units <= had {
+			continue
+		}
+		used := s.usage[usageKey{poolOf(kind), l.p, true}]
+		if l.p == l.old {
+			used -= had
+		}
+		if used > 0 && used+units > l.limit*unitsPerRecord {
+			return true
+		}
+	}
+	return false
 }
 
 // exempt reports a private address of a named network: exempt from every
@@ -448,7 +557,7 @@ func (s *recordStore) overShare(pl pool, g addressGroups, except addressGroups) 
 		limit     int
 	}{{g.host, except.host, host}, {g.site, except.site, site}, {g.block, except.block, block}}
 	for _, l := range limits {
-		if l.p.IsValid() && l.p != l.except && s.usage[usageKey{pl, l.p}] >= l.limit {
+		if l.p.IsValid() && l.p != l.except && s.usage[usageKey{pool: pl, prefix: l.p}] >= l.limit {
 			return true
 		}
 	}
@@ -457,10 +566,10 @@ func (s *recordStore) overShare(pl pool, g addressGroups, except addressGroups) 
 
 // shares returns the store-wide shares in force: at an index node always the
 // index ones; at a router 1/16, 1/8 and 1/4 once the store is half full
-// (docs/store-eviction.md §5) by records or by quota holds, and the loose
+// (docs/store-eviction.md §5) by records, memory or quota holds, and the loose
 // ones below that.
 func (s *recordStore) shares() (host, site, block int) {
-	if s.index || 2*s.count >= s.capacity || s.ledgerCount >= holdsPerRecord*s.capacity/2 {
+	if s.index || 2*s.count >= s.capacity || 2*s.units >= s.maxUnits() || s.ledgerCount >= holdsPerRecord*s.capacity/2 {
 		return s.hostLimit, s.siteLimit, s.blockLimit
 	}
 	return s.looseHost, s.looseSite, s.looseBlock
@@ -500,10 +609,8 @@ func (s *recordStore) add(target recordTarget, key recordKey, r storedRecord) {
 	s.count++
 	heap.Push(&s.expiry, expiring{r.expires, target, key})
 	s.adjustHeld(target.kind, r.groups(), 1)
-	if units := r.linkUnits(); units != 0 {
-		s.adjust(poolLinks, r.groups(), units)
-		s.linkUnits += units
-	}
+	s.weigh(target.kind, r, 1)
+	s.countCrowd(target, r, 1)
 	if target.kind == wire.Kind_MAIL && s.boxes[target] == 0 {
 		s.boxes[target] = newEpoch()
 	}
@@ -536,10 +643,8 @@ func (s *recordStore) remove(target recordTarget, key recordKey) storedRecord {
 	}
 	s.count--
 	s.adjustHeld(target.kind, r.groups(), -1)
-	if units := r.linkUnits(); units != 0 {
-		s.adjust(poolLinks, r.groups(), -units)
-		s.linkUnits -= units
-	}
+	s.weigh(target.kind, r, -1)
+	s.countCrowd(target, r, -1)
 	if target.kind == wire.Kind_MAIL {
 		// An offset into the old sequence would skip mail (mail.md §4).
 		if len(set) == 0 {
@@ -567,22 +672,29 @@ func (s *recordStore) remove(target recordTarget, key recordKey) storedRecord {
 func (s *recordStore) insert(target recordTarget, key recordKey, record storedRecord, now time.Time) wire.StoreResult {
 	old, found := s.sets[target][key]
 	counted := !placed(target.kind)
-	var except addressGroups
-	if found {
-		except = old.groups()
+	over := func() bool {
+		return counted && s.overShare(poolOf(target.kind), record.groups(), old.groups()) || s.overWeight(target.kind, record, old)
 	}
-	over := func() bool { return counted && s.overShare(poolOf(target.kind), record.groups(), except) }
-	if over() || !found && s.count >= s.capacity {
+	// A record in place of a held one takes no further place in the count.
+	units := record.units(target.kind)
+	noRoom := func() bool {
+		had := 0
+		if found {
+			had = old.units(target.kind)
+		}
+		return !found && s.count >= s.capacity || units > had && s.units-had+units > s.maxUnits()
+	}
+	if over() || noRoom() {
 		s.sweep(now)
+		old, found = s.sets[target][key]
 		if over() {
 			return s.overResult()
 		}
-		old, found = s.sets[target][key]
 	}
-	if !found && s.count >= s.capacity && s.evictFar(now) == 0 {
+	if noRoom() && (s.evictFar(now) == 0 || noRoom()) {
 		return wire.StoreResult_BUSY
 	}
-	if found {
+	if old, found = s.sets[target][key]; found {
 		s.remove(target, key)
 	}
 	s.add(target, key, record)
@@ -653,41 +765,13 @@ func (s *recordStore) putPeer(target recordTarget, p peerStore, ip netip.Addr, n
 	if s.overShareNow(poolSource, origin, old.groups(), now) {
 		return s.overResult()
 	}
-	if result := s.linksFit(record, old); result != wire.StoreResult_STORED {
-		return result
+	if s.overWeight(target.kind, record, old) {
+		return s.overResult()
 	}
 	if !held && len(set) >= rule.max && !(adKind(target.kind) && s.yieldSite(target, origin.site)) {
 		return s.full(target, now)
 	}
 	return s.insert(target, key, record, now)
-}
-
-// linksFit bounds the http and links kept with source records, up to some
-// 4 KiB each, which the record count alone would not: half a unit per
-// record of capacity in all, and the host, site and block shares of that.
-func (s *recordStore) linksFit(record, old storedRecord) wire.StoreResult {
-	units := record.linkUnits()
-	if units == 0 {
-		return wire.StoreResult_STORED
-	}
-	had := old.linkUnits()
-	host, site, block := s.shares()
-	for _, l := range []struct {
-		p, old netip.Prefix
-		limit  int
-	}{{record.host, old.host, host}, {record.site, old.site, site}, {record.block, old.block, block}} {
-		used := s.usage[usageKey{poolLinks, l.p}]
-		if l.p == l.old {
-			used -= had
-		}
-		if !s.exempt(record.host) && used+units > max(l.limit/2, units) {
-			return s.overResult()
-		}
-	}
-	if s.linkUnits-had+units > max(s.capacity/2, units) {
-		return wire.StoreResult_BUSY
-	}
-	return wire.StoreResult_STORED
 }
 
 // yieldSite makes room in a full PROXY or SVC target for a record from a
@@ -857,7 +941,8 @@ func newSigned(kind wire.Kind, pub, root [32]byte, g addressGroups, signed *wire
 	case kind == wire.Kind_KEYWORD:
 		r.file = body.File
 	case kind == wire.Kind_ALIAS:
-		r.more = &extra{alias: body.Alias}
+		// Its other fields are in the signed body.
+		r.more = &extra{alias: &wire.Alias{Root: body.Alias.GetRoot(), Rel: body.Alias.GetRel(), Entry: body.Alias.GetEntry(), Password: body.Alias.GetPassword()}}
 	case kind == wire.Kind_CLAIM:
 		r.more = &extra{first: now}
 	case ownOrder(kind):
@@ -1002,6 +1087,7 @@ func (s *recordStore) place(target recordTarget, key recordKey, record storedRec
 	until := later(now.Add(placedLifetime/2), record.expires)
 	s.charge(target, byKey, until, record.groups())
 	s.charge(target, bySite, until, record.groups())
+	s.adoptRefused(target, key.root)
 	if !record.forwarded {
 		s.countSite(target, key.root, record, now)
 	}
@@ -1046,6 +1132,9 @@ type hold struct {
 // overQuota reports a record for a file not yet counted for its key or
 // site while that one already counts limit files under the target.
 func (s *recordStore) overQuota(target recordTarget, k quotaKey, limit int) bool {
+	if sited(target.kind) && k.site.IsValid() && s.exempt(k.site) {
+		return false // a row of ip-diversity.md §2.4, exempt as every other (§1)
+	}
 	if _, counted := s.ledgers[target][k]; counted {
 		return false
 	}

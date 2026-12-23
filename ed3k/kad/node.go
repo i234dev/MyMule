@@ -463,9 +463,9 @@ func (n *Node) storeSource(session *protocol.Session, r *wire.KadRequest, from s
 	source, ok := n.source(session.PeerNodeID(), s.Source, observed)
 	own, adopted, positioned := n.ownPosition(session)
 	for i := range results {
-		// At most 256 records per Store, every one after the 256th
-		// REJECTED (§10.3): targets 0 to 255 (internal review 6, kad low).
-		if err != nil || !ok || i >= storeBatch {
+		// Every also target after its 256th is REJECTED (§10.3); target 0
+		// is the request's own (internal review 7, M2).
+		if err != nil || !ok || i > storeBatch {
 			results[i] = wire.StoreResult_REJECTED
 			continue
 		}

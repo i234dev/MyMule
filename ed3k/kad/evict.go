@@ -140,7 +140,13 @@ func (s *recordStore) evictFar(now time.Time) int {
 		record := s.remove(v.target, v.key)
 		if placed(v.target.kind) {
 			s.dropHold(v.target, quotaKey{pub: record.pub, root: record.root})
-			s.dropHold(v.target, quotaKey{site: record.site, root: record.root})
+			shared := false // the site's hold stands for another kept record too
+			for pub := range s.roots[v.target][record.root] {
+				shared = shared || s.sets[v.target][recordKey{pub: pub, root: record.root}].site == record.site
+			}
+			if !shared {
+				s.dropHold(v.target, quotaKey{site: record.site, root: record.root})
+			}
 		}
 	}
 	return len(victims)

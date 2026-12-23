@@ -350,7 +350,7 @@ func validService(pub ed25519.PublicKey, target ID, s *wire.ServiceAd) bool {
 		return true
 	}
 	u, err := url.Parse(s.PayUrl)
-	return err == nil && u.Scheme == "https" && u.Hostname() != "" && u.User == nil
+	return err == nil && u.Scheme == "https" && u.Hostname() != "" && u.User == nil && !strings.Contains(s.PayUrl, "#")
 }
 
 // ownOrder reports the kinds whose records are not ordered by expires alone.

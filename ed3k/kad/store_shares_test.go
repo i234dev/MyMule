@@ -103,8 +103,8 @@ func TestSourceSharesApartFromKeywords(t *testing.T) {
 			stored++
 		}
 	}
-	if stored != 5000 || n.records.usage[usageKey{poolSigned, groups(host).host}] != 5000 {
-		t.Fatalf("stored %d keyword records, %d units", stored, n.records.usage[usageKey{poolSigned, groups(host).host}])
+	if stored != 5000 || n.records.usage[usageKey{pool: poolSigned, prefix: groups(host).host}] != 5000 {
+		t.Fatalf("stored %d keyword records, %d units", stored, n.records.usage[usageKey{pool: poolSigned, prefix: groups(host).host}])
 	}
 	n.records.hostLimit = 5000 // the signed pool is now at its share
 	if r := n.records.putSigned(recordTarget{KeywordTarget("more", 0), wire.Kind_KEYWORD}, [32]byte{1}, host, &wire.Signed{}, fileRecord(99999, now.Add(48*time.Hour)), 0, false, now); r != wire.StoreResult_REJECTED {

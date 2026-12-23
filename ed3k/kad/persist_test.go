@@ -173,7 +173,7 @@ func TestIndexRestartKeepsHoldEnds(t *testing.T) {
 	}
 	// The per-key hold counts once for the record; the per-site hold
 	// beside it does not (review K41).
-	if n.records.usage[usageKey{poolSigned, groups(ip).host}] != 1 {
+	if n.records.usage[usageKey{pool: poolSigned, prefix: groups(ip).host}] != 1 {
 		t.Fatal("holds not counted for their host", n.records.usage)
 	}
 }
@@ -262,7 +262,7 @@ func TestRestartKeepsRecordsOverShare(t *testing.T) {
 			t.Fatal(err)
 		}
 		if restarted.records.count != 901 || restarted.records.ledgerCount != 2 ||
-			restarted.records.usage[usageKey{poolSource, groups(netip.MustParseAddr("8.1.1.1")).host}] != 400 {
+			restarted.records.usage[usageKey{pool: poolSource, prefix: groups(netip.MustParseAddr("8.1.1.1")).host}] != 400 {
 			t.Fatalf("restored %d of 901 records, %d holds", restarted.records.count, restarted.records.ledgerCount)
 		}
 	}

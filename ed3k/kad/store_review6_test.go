@@ -241,8 +241,8 @@ func TestSearchRate(t *testing.T) {
 	}
 }
 
-// Internal review 6, kad low: a SOURCE Store takes at most 256 targets, the
-// main one and 255 of also.
+// Internal review 6, kad low: a SOURCE Store takes at most 257 targets, the
+// main one and 256 of also (internal review 7, M2).
 func TestSourceStoreTargets(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -262,7 +262,7 @@ func TestSourceStoreTargets(t *testing.T) {
 		t.Fatal("results", len(answer.Results))
 	}
 	for i, r := range answer.Results {
-		if i < 256 && r == wire.StoreResult_REJECTED || i >= 256 && r != wire.StoreResult_REJECTED {
+		if i <= 256 && r == wire.StoreResult_REJECTED || i > 256 && r != wire.StoreResult_REJECTED {
 			t.Fatal("target", i, r)
 		}
 	}

@@ -186,18 +186,22 @@ func (s *recordStore) claimZone(target recordTarget, key recordKey, record store
 			weakest = &h
 		}
 	}
+	// The zone's sites: of its refusals, of records it held before, and
+	// this one's.
 	refused := s.refused[target][key.root]
-	sites := 0
-	if refused != nil {
-		sites = len(refused.sites)
+	named := make(map[netip.Prefix]bool)
+	for site := range s.sites[target][key.root] {
+		named[site] = true
 	}
-	if !record.forwarded {
-		if refused == nil {
-			sites = 1
-		} else if _, found := refused.sites[record.site]; !found {
-			sites++
+	if refused != nil {
+		for site := range refused.sites {
+			named[site] = true
 		}
 	}
+	if !record.forwarded {
+		named[record.site] = true
+	}
+	sites := len(named)
 	yields := weakest.sites <= 1 || sites > weakest.sites
 	switch {
 	case record.forwarded && yields:
@@ -224,25 +228,54 @@ func (s *recordStore) claimZone(target recordTarget, key recordKey, record store
 	for pub := range s.roots[target][weakest.zone] {
 		s.remove(target, recordKey{pub: pub, root: weakest.zone})
 	}
+	// The new zone leaves the refused ones before the old one joins them.
+	s.adoptRefused(target, key.root)
 	displaced := s.sites[target][weakest.zone]
 	delete(s.sites[target], weakest.zone)
-	if refused != nil {
-		delete(s.refused[target], key.root)
-		if s.sites[target] == nil {
-			s.sites[target] = make(map[[32]byte]siteSet)
-		}
-		s.sites[target][key.root] = refused.sites
+	if len(s.sites[target]) == 0 {
+		delete(s.sites, target)
 	}
 	if len(displaced) != 0 {
 		s.rememberRefused(target, weakest.zone, displaced, now)
 	}
-	if len(s.sites[target]) == 0 {
-		delete(s.sites, target)
+	return wire.StoreResult_STORED
+}
+
+// adoptRefused gives a zone that takes a place the sites of its refusals, by
+// whatever way it got in: a zone is held or refused, never both, or its
+// sites and quota holds would be counted, and dropped, twice (internal
+// review 7, M1).
+func (s *recordStore) adoptRefused(target recordTarget, root [32]byte) {
+	zone := s.refused[target][root]
+	if zone == nil {
+		return
 	}
+	delete(s.refused[target], root)
 	if len(s.refused[target]) == 0 {
 		delete(s.refused, target)
 	}
-	return wire.StoreResult_STORED
+	if s.sites[target] == nil {
+		s.sites[target] = make(map[[32]byte]siteSet)
+	}
+	if held := s.sites[target][root]; held != nil {
+		s.mergeSites(held, zone.sites)
+	} else {
+		s.sites[target][root] = zone.sites
+	}
+}
+
+// mergeSites moves the sites of from, counted already, into set; of a site in
+// both the later end stays.
+func (s *recordStore) mergeSites(set, from siteSet) {
+	for site, until := range from {
+		end, found := set[site]
+		if found || len(set) >= maxSites {
+			s.siteCount--
+		}
+		if found && until.After(end) || !found && len(set) < maxSites {
+			set[site] = until
+		}
+	}
 }
 
 // rememberRefused adds a refused zone, whose sites are counted already. Over
@@ -250,6 +283,10 @@ func (s *recordStore) claimZone(target recordTarget, key recordKey, record store
 // with it what it counted toward the quotas.
 func (s *recordStore) rememberRefused(target recordTarget, zone [32]byte, sites siteSet, now time.Time) *refusedZone {
 	zones := s.refused[target]
+	if z := zones[zone]; z != nil {
+		s.mergeSites(z.sites, sites)
+		return z
+	}
 	if zones == nil {
 		zones = make(map[[32]byte]*refusedZone)
 		s.refused[target] = zones
@@ -267,7 +304,7 @@ func (s *recordStore) rememberRefused(target recordTarget, zone [32]byte, sites 
 		delete(zones, forget)
 		var holds []quotaKey
 		for k := range s.ledgers[target] {
-			if k.root == forget {
+			if k.root == forget && s.roots[target][forget] == nil {
 				holds = append(holds, k)
 			}
 		}

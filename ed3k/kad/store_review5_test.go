@@ -25,7 +25,7 @@ func TestHoldCyclingBoundedPerHost(t *testing.T) {
 		binary.BigEndian.PutUint32(pub[:], uint32(i)+1)
 		n.records.putSigned(tg, pub, attacker, &wire.Signed{}, fileRecord(1, now.Add(7*24*time.Hour)), 0, false, now)
 	}
-	units := n.records.usage[usageKey{poolSigned, groups(attacker).host}]
+	units := n.records.usage[usageKey{pool: poolSigned, prefix: groups(attacker).host}]
 	if units > 1600 || n.records.ledgerCount > 1600+1 || n.records.count != 1 {
 		t.Fatalf("one host: %d units, %d holds, %d records", units, n.records.ledgerCount, n.records.count)
 	}

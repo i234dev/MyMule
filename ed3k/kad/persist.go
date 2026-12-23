@@ -109,10 +109,10 @@ const (
 
 // indexFileSize bounds the checkpoint of a store of capacity records, each
 // with up to holdsPerRecord quota holds, sitesPerRecord sites, a spill mark,
-// a mail_epoch and half a unit of http and links (linksFit).
+// a mail_epoch, and http and links within the memory of its units.
 func indexFileSize(capacity int) int64 {
 	return savedFixedSize + int64(capacity)*(savedRecordSize+holdsPerRecord*savedQuotaSize+savedSpillSize+
-		sitesPerRecord*savedSiteSize+savedBoxSize+linkUnit/2)
+		sitesPerRecord*savedSiteSize+savedBoxSize+recordMemory)
 }
 
 // SaveIndex writes the records held, their quota holds and spill marks. The
@@ -512,7 +512,7 @@ func (n *Node) LoadIndex(file checkpoint.File, now time.Time) error {
 	}
 	n.records.sets, n.records.count, n.records.usage, n.records.roots = t.sets, t.count, t.usage, t.roots
 	n.records.ledgers, n.records.files, n.records.lapse, n.records.ledgerCount = t.ledgers, t.files, t.lapse, t.ledgerCount
-	n.records.expiry, n.records.held, n.records.linkUnits = t.expiry, t.held, t.linkUnits
+	n.records.expiry, n.records.held, n.records.units, n.records.crowds = t.expiry, t.held, t.units, t.crowds
 	n.records.sites, n.records.refused, n.records.siteLapse, n.records.siteCount = t.sites, t.refused, t.siteLapse, t.siteCount
 	n.records.boxes, n.records.arrivals = t.boxes, t.arrivals
 	return nil
@@ -528,7 +528,7 @@ func (n *Node) decodeRecord(target recordTarget, r savedRecord, g addressGroups,
 	if signedKind(target.kind) || adKind(target.kind) || target.kind == wire.Kind_MAIL {
 		longest += time.Hour // the clock tolerance of §10.7, mailEnd's rounding
 	}
-	if rule.shape == 0 || r.Expires.After(now.Add(longest)) || len(r.Name) > 255 {
+	if !n.stores(&wire.KadRequest{Kind: target.kind}) || rule.shape == 0 || r.Expires.After(now.Add(longest)) || len(r.Name) > 255 {
 		return none()
 	}
 	open := func(signed *wire.Signed) *openedRecord {
@@ -582,6 +582,9 @@ func (n *Node) decodeRecord(target recordTarget, r savedRecord, g addressGroups,
 
 // restoreRefused puts back one site of a refused CLAIM zone.
 func (s *recordStore) restoreRefused(target recordTarget, st savedSite) {
+	if s.roots[target][st.Root] != nil {
+		return // held
+	}
 	zone := s.refused[target][st.Root]
 	if zone == nil {
 		if len(s.refused[target]) >= maxRefused || s.siteCount >= sitesPerRecord*s.capacity {
@@ -599,7 +602,7 @@ func (s *recordStore) restoreRefused(target recordTarget, st savedSite) {
 // review 5, item 3). A KEYWORD record gets its quota holds back, each lasting
 // at least as long as the record.
 func (s *recordStore) restore(target recordTarget, key recordKey, r storedRecord) bool {
-	if s.count >= s.capacity {
+	if s.count >= s.capacity || s.units+r.units(target.kind) > s.maxUnits() {
 		return false
 	}
 	if _, held := s.sets[target][key]; held {

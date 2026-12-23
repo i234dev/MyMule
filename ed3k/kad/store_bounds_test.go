@@ -35,7 +35,7 @@ func TestLedgerFloodRefusesOnlyFlooder(t *testing.T) {
 	if results[wire.StoreResult_BUSY] != 0 || results[wire.StoreResult_REJECTED] == 0 {
 		t.Fatalf("flooder results %v", results)
 	}
-	if limit, used := n.records.hostLimit, n.records.usage[usageKey{poolSigned, groups(attacker).host}]; used > limit {
+	if limit, used := n.records.hostLimit, n.records.usage[usageKey{pool: poolSigned, prefix: groups(attacker).host}]; used > limit {
 		t.Fatalf("flooder holds %d, share %d", used, limit)
 	}
 	honest := recordTarget{KeywordTarget("honest", 0), wire.Kind_KEYWORD}

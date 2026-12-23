@@ -113,21 +113,21 @@ func (r *storeRate) take(ip netip.Addr, kind wire.Kind, now time.Time) time.Dura
 	params := r.params()
 	g := groups(ip)
 	var buckets [rateLevels]*rateBucket
-	var wait time.Duration
-	for level, prefix := range [rateLevels]netip.Prefix{g.host, g.site, g.block} {
+	prefixes := [rateLevels]netip.Prefix{g.host, g.site, g.block}
+	// The widest first: an address whose block or site is over its rate gets
+	// no bucket of its own, so cycling through one site's hosts can't use up
+	// the level's buckets for everyone (internal review 7, M5).
+	for level := rateLevels - 1; level >= 0; level-- {
 		p := params[level]
-		b := r.bucket(rateKey{prefix, uint8(level), kind}, p, now)
+		b := r.bucket(rateKey{prefixes[level], uint8(level), kind}, p, now)
 		if elapsed := now.Sub(b.at); elapsed > 0 {
 			b.tokens = min(p.burst, b.tokens+elapsed.Seconds()*p.perSecond)
 			b.at = now
 		}
 		if b.tokens < 1 {
-			wait = max(wait, time.Duration(math.Ceil((1-b.tokens)/p.perSecond*float64(time.Second))))
+			return time.Duration(math.Ceil((1 - b.tokens) / p.perSecond * float64(time.Second)))
 		}
 		buckets[level] = b
-	}
-	if wait > 0 {
-		return wait
 	}
 	for _, b := range buckets {
 		b.tokens--
@@ -136,9 +136,9 @@ func (r *storeRate) take(ip netip.Addr, kind wire.Kind, now time.Time) time.Dura
 }
 
 // bucket returns the bucket of key, making one with the level's start if
-// there is room. A full level first forgets the buckets that have filled
-// again (one made anew starts lower, never higher). It never forgets one
-// still drained: an address whose bucket is forgotten would come back with
+// there is room. A full level first forgets the buckets holding the start
+// or more: one made anew gains nothing by it, and a sender must keep spending
+// to keep a bucket occupied. It never forgets one still drained: an address whose bucket is forgotten would come back with
 // tokens it has spent. While the level holds only drained buckets, an
 // address without one shares the level's bucket for all such addresses.
 func (r *storeRate) bucket(key rateKey, p rateParams, now time.Time) *rateBucket {
@@ -167,10 +167,10 @@ func (r *storeRate) bucket(key rateKey, p rateParams, now time.Time) *rateBucket
 	return b
 }
 
-// prune forgets the buckets of a level that have filled again.
+// prune forgets the buckets of a level holding their start or more.
 func (r *storeRate) prune(level uint8, p rateParams, now time.Time) {
 	for key, b := range r.buckets {
-		if key.level == level && key.prefix.IsValid() && b.tokens+now.Sub(b.at).Seconds()*p.perSecond >= p.burst {
+		if key.level == level && key.prefix.IsValid() && b.tokens+now.Sub(b.at).Seconds()*p.perSecond >= p.start {
 			delete(r.buckets, key)
 			r.sizes[level]--
 		}

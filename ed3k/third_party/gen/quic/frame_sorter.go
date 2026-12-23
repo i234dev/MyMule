@@ -7,6 +7,7 @@ import (
 	"sort"
 
 	protocol "mymule/ed3k/third_party/gen/quic/internal/protocol"
+	wire "mymule/ed3k/third_party/gen/quic/internal/wire"
 )
 
 const (
@@ -172,7 +173,7 @@ func (s *frameSorter) push(data []byte, offset protocol.ByteCount, doneCb func()
 		s.replaceGaps(startPos, endPos, remaining)
 	}
 
-	if wasCut && len(data) < protocol.MinStreamFrameBufferSize {
+	if wasCut && len(data) < wire.MinStreamFrameBufferSize {
 		newData := make([]byte, len(data))
 		copy(newData, data)
 		data = newData

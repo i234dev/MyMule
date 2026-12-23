@@ -6,7 +6,7 @@ identifiers cipherSuitesTLS13 (cipher_suites.go), defaultCipherSuitesTLS13 and
 defaultCipherSuitesTLS13NoAES (defaults.go), and aeadAESGCMTLS13
 (cipher_suites.go).
 
-Why: quic-go v0.66.0 pulls these four symbols from crypto/tls with
+Why: quic-go v0.67.0 pulls these four symbols from crypto/tls with
 go:linkname. Its copy in gen/quic must use this fork, whose symbols are not
 named crypto/tls.*, so patch QUIC-001 replaces the linknames with calls to
 these functions. Pointers (not copies) are returned

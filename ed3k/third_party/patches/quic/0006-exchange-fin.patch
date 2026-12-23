@@ -9,7 +9,7 @@ Hello is pending without changing the negotiated idle timeout.
 
 --- a/quic/connection.go
 +++ b/quic/connection.go
-@@ -215,6 +215,7 @@
+@@ -214,6 +214,7 @@
  
  	// the minimum of the max_idle_timeout values advertised by both endpoints
  	idleTimeout  time.Duration
@@ -17,7 +17,7 @@ Hello is pending without changing the negotiated idle timeout.
  	creationTime monotime.Time
  	// The idle timeout is set based on the max of the time we received the last packet...
  	lastPacketReceivedTime monotime.Time
-@@ -702,7 +703,11 @@
+@@ -704,7 +705,11 @@
  			idleTimeoutStartTime := c.idleTimeoutStartTime()
  			if (!c.handshakeComplete && now.Sub(idleTimeoutStartTime) >= c.config.HandshakeIdleTimeout) ||
  				(c.handshakeComplete && !now.Before(c.nextIdleTimeoutTime())) {
@@ -30,7 +30,7 @@ Hello is pending without changing the negotiated idle timeout.
  				break runLoop
  			}
  		}
-@@ -2376,6 +2381,15 @@
+@@ -2371,6 +2376,15 @@
  	c.setCloseError(&closeError{err: e, immediate: true})
  }
  
@@ -48,17 +48,17 @@ Hello is pending without changing the negotiated idle timeout.
  func (c *Conn) CloseWithError(code ApplicationErrorCode, desc string) error {
 --- a/quic/send_stream.go
 +++ b/quic/send_stream.go
-@@ -71,6 +71,9 @@
- 	// or because Write returned the error (for remote cancellations).
+@@ -72,6 +72,9 @@
  	cancellationFlagged bool
  	completed           bool // set when this stream no longer needs to be scheduled
-+
+ 
 +	finAcknowledged bool
 +	completionWait  chan struct{}
- 
++
  	priorityValue atomic.Uint64
  
-@@ -601,7 +604,8 @@
+ 	writeChan chan struct{}
+@@ -611,7 +614,8 @@
  	}
  	// The stream is completed if we sent the FIN.
  	if s.finSent {
@@ -68,7 +68,7 @@ Hello is pending without changing the negotiated idle timeout.
  		return true
  	}
  	// The stream is also completed if:
-@@ -610,11 +614,43 @@
+@@ -620,13 +624,45 @@
  	// 		* the application consumed the error via Write, or
  	//		* the application called Close
  	if s.resetErr != nil && (s.cancellationFlagged || s.finishedWriting) {
@@ -78,8 +78,8 @@ Hello is pending without changing the negotiated idle timeout.
  		return true
  	}
  	return false
-+}
-+
+ }
+ 
 +// completeSend is called with the mutex held.
 +func (s *SendStream) completeSend() {
 +	if !s.completed {
@@ -110,10 +110,12 @@ Hello is pending without changing the negotiated idle timeout.
 +		return fmt.Errorf("quic: stream closed before its send data was acknowledged")
 +	}
 +	return nil
- }
- 
++}
++
  // Close closes the write-direction of the stream.
-@@ -903,7 +939,7 @@
+ // Future calls to [SendStream.Write] are not permitted after calling Close.
+ // It must not be called concurrently with [SendStream.Write].
+@@ -917,7 +953,7 @@
  // The peer will NOT be informed about this: the stream is closed without sending a FIN or RST.
  func (s *SendStream) closeForShutdown(err error) {
  	s.mutex.Lock()
@@ -124,7 +126,7 @@ Hello is pending without changing the negotiated idle timeout.
  		s.returnFramesToPool()
 --- a/quic/stream.go
 +++ b/quic/stream.go
-@@ -57,6 +57,7 @@
+@@ -58,6 +58,7 @@
  type Stream struct {
  	receiveStr *ReceiveStream
  	sendStr    *SendStream
@@ -133,8 +135,8 @@ Hello is pending without changing the negotiated idle timeout.
  	completedMutex         sync.Mutex
  	sender                 streamSender
 @@ -78,7 +79,7 @@
+ 	sender streamSender,
  	flowController *streamFlowController,
- 	supportsResetStreamAt bool,
  ) *Stream {
 -	s := &Stream{sender: sender}
 +	s := &Stream{sender: sender, openedAt: time.Now()}

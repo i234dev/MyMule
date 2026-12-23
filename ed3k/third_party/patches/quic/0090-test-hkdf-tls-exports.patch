@@ -1,6 +1,6 @@
 ed3k QUIC-090 (test only): TestHKDF uses the tls fork's exports.
 
-Upstream file: internal/handshake/hkdf_test.go (quic-go v0.66.0).
+Upstream file: internal/handshake/hkdf_test.go (quic-go v0.67.0).
 
 Why: the test pulls crypto/tls.cipherSuitesTLS13 and
 crypto/tls.(*cipherSuiteTLS13).nextTrafficSecret with go:linkname. In

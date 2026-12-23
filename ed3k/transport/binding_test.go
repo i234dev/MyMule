@@ -7,6 +7,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	quic "mymule/ed3k/third_party/gen/quic"
 )
 
 type dropSmallFlights struct {
@@ -114,6 +116,8 @@ func relayRebinding(t *testing.T, server, updatedServer *net.UDPAddr, second *ne
 }
 
 func TestBindingValidatesReboundRoute(t *testing.T) {
+	var ql qlogCollector
+	setHooks(t, func(_ bool, c *quic.Config) { c.Tracer = ql.tracer }, nil, nil)
 	srv := newNode(t, Config{})
 	relay, updated, rebind, sawExpanded := relayRebinding(t, srv.addr(), srv.addr(), newUDP(t))
 	tr := transportWithKey(t, newKey(t), Config{})
@@ -145,6 +149,11 @@ func TestBindingValidatesReboundRoute(t *testing.T) {
 		t.Fatal("client did not expand its path response on the wire")
 	}
 	roundTrip(t, c, s)
+	// QUIC-005: a token must not stand in for the binding's own validation,
+	// neither after the handshake nor after the switch to the new route.
+	if n := ql.newTokensSent(); n != 0 {
+		t.Fatalf("server sent %d NEW_TOKEN frames over the binding", n)
+	}
 }
 
 func TestObfuscatedDialWithWrongNodeID(t *testing.T) {

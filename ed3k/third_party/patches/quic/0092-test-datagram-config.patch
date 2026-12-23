@@ -24,7 +24,7 @@ callbacks survive both Clone and population of defaults.
  			// Can't compare functions.
  		case "Versions":
  			f.Set(reflect.ValueOf([]Version{1, 2, 3}))
-@@ -202,3 +205,20 @@
+@@ -204,3 +207,20 @@
  	require.Zero(t, c.MaxIncomingStreams)
  	require.Zero(t, c.MaxIncomingUniStreams)
  }

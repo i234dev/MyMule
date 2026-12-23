@@ -13,8 +13,8 @@ can fund the full-sized follow-up when the first challenge was short.
 
 --- a/quic/config.go
 +++ b/quic/config.go
-@@ -109,6 +109,7 @@
- 		maxIncomingUniStreams = 0
+@@ -100,6 +100,7 @@
+ 		initialPacketSize = protocol.MinInitialPacketSize
  	}
  	return &Config{
 +		UnvalidatedDatagramSize:          config.UnvalidatedDatagramSize,
@@ -23,18 +23,18 @@ can fund the full-sized follow-up when the first challenge was short.
  		GetConfigForClient:               config.GetConfigForClient,
 --- a/quic/connection.go
 +++ b/quic/connection.go
-@@ -510,7 +510,9 @@
+@@ -516,7 +516,9 @@
  	)
  	s.cryptoStreamHandler = cs
  	s.unpacker = newPacketUnpacker(cs, s.srcConnIDLen)
--	s.packer = newPacketPacker(srcConnID, s.connIDManager.Get, s.cryptoStreamManager, s.sentPacketHandler, s.retransmissionQueue, cs, s.framer, &s.receivedPacketHandler, s.datagramQueue, s.perspective, s.qlogger)
-+	packer := newPacketPacker(srcConnID, s.connIDManager.Get, s.cryptoStreamManager, s.sentPacketHandler, s.retransmissionQueue, cs, s.framer, &s.receivedPacketHandler, s.datagramQueue, s.perspective, s.qlogger)
+-	s.packer = newPacketPacker(srcConnID, s.connIDManager.Get, s.cryptoStreamManager, s.sentPacketHandler, cs, s.framer, &s.receivedPacketHandler, s.datagramQueue, s.perspective, s.qlogger)
++	packer := newPacketPacker(srcConnID, s.connIDManager.Get, s.cryptoStreamManager, s.sentPacketHandler, cs, s.framer, &s.receivedPacketHandler, s.datagramQueue, s.perspective, s.qlogger)
 +	packer.padPathResponses = s.config.NewDatagramWriter != nil
 +	s.packer = packer
  	if token != nil {
  		s.packer.SetToken(token.data)
  	}
-@@ -1332,7 +1334,7 @@
+@@ -1333,7 +1335,7 @@
  	}
  	destConnID, frames, shouldSwitchPath := c.pathManager.HandlePacket(p.remoteAddr, p.rcvTime, pathChallenge, isNonProbing)
  	if len(frames) > 0 {
@@ -43,7 +43,7 @@ can fund the full-sized follow-up when the first challenge was short.
  		if err != nil {
  			return true, err
  		}
-@@ -1370,6 +1372,16 @@
+@@ -1371,6 +1373,16 @@
  	return true, nil
  }
  
@@ -62,7 +62,7 @@ can fund the full-sized follow-up when the first challenge was short.
  	hdr *wire.Header,
 --- a/quic/interface.go
 +++ b/quic/interface.go
-@@ -113,6 +113,9 @@
+@@ -126,6 +126,9 @@
  	// Use a PacketConn that delivers decoded QUIC datagrams. The PacketConn
  	// still writes stateless replies. Custom writers do not receive GSO batches.
  	NewDatagramWriter func() DatagramWriter
@@ -74,15 +74,15 @@ can fund the full-sized follow-up when the first challenge was short.
  	// send that close code. Do not call blocking Conn methods in the hook.
 --- a/quic/packet_packer.go
 +++ b/quic/packet_packer.go
-@@ -143,6 +143,7 @@
- 	retransmissionQueue *retransmissionQueue
- 	rand                rand.Rand
+@@ -146,6 +146,7 @@
+ 	datagramQueue *datagramQueue
+ 	rand          rand.Rand
  
 +	padPathResponses       bool
  	numNonAckElicitingAcks int
  	qlogger                qlogwriter.Recorder
  }
-@@ -891,6 +892,10 @@
+@@ -855,6 +856,10 @@
  }
  
  func (p *packetPacker) PackPathProbePacket(connID protocol.ConnectionID, frames []ackhandler.Frame, v protocol.Version) (shortHeaderPacket, *udp.PacketBuffer, error) {
@@ -93,7 +93,7 @@ can fund the full-sized follow-up when the first challenge was short.
  	pn, pnLen := p.pnManager.PeekPacketNumber(protocol.PacketNumberSpaceAppData)
  	buf := udp.GetPacketBuffer()
  	s, err := p.cryptoSetup.Get1RTTSealer()
-@@ -905,8 +910,9 @@
+@@ -869,8 +874,9 @@
  		frames: frames,
  		length: l,
  	}
@@ -105,7 +105,7 @@ can fund the full-sized follow-up when the first challenge was short.
  	if err != nil {
  		return shortHeaderPacket{}, nil, err
  	}
-@@ -996,6 +1002,18 @@
+@@ -963,6 +969,18 @@
  	}
  	payloadOffset := protocol.ByteCount(len(raw))
  

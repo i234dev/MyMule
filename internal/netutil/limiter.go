@@ -8,6 +8,10 @@ import (
 
 // Limiter spreads bytes over time to a rate (a token bucket).
 type Limiter struct {
+	// turn is held while waiting: who comes first is served first. Else
+	// small requests would always empty the bucket before a larger one fits.
+	turn sync.Mutex
+
 	mu     sync.Mutex
 	rate   float64 // bytes per second; 0 = unlimited
 	tokens float64
@@ -52,6 +56,12 @@ func (l *Limiter) Wait(n int) time.Duration {
 		return 0
 	}
 	var waited time.Duration
+	if !l.turn.TryLock() {
+		start := time.Now()
+		l.turn.Lock()
+		waited = time.Since(start)
+	}
+	defer l.turn.Unlock()
 	for !l.stopped.Load() {
 		l.mu.Lock()
 		if l.rate <= 0 { // unlimited (perhaps since the rate changed)

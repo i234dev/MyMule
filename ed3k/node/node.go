@@ -541,6 +541,16 @@ func (n *Node) Punch(ctx context.Context, relay kad.Contact, target kad.ID) (*pr
 	return nil, errors.Join(out.errs...)
 }
 
+// DownloadsFrom reports whether the peer with this derived user hash is a
+// source of root for a running download: connected for it, or holding our
+// place in its queue.
+func (n *Node) DownloadsFrom(user [16]byte, root filehash.Digest) bool {
+	if _, ok := identity.ED2KHint(user); !ok {
+		return false
+	}
+	return n.downloads.WaitingAt(user, root)
+}
+
 // PreferED3K is the opt-in coexistence decision for a classic peer (§14.4).
 // Match an authenticated session or a queue place or slot held over ed3k in
 // either direction, connected or not, never just a shared address.

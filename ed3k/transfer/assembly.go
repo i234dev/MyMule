@@ -18,6 +18,19 @@ type Storage interface {
 	io.WriterAt
 }
 
+// A Chooser is a Storage that shares the file with another network. Wants
+// reports whether the block at off may be fetched now; an unwanted one is
+// asked about again as the job goes on. Checked tells that the bytes held at
+// off were read and match the root.
+type Chooser interface {
+	Wants(off int64, n int) bool
+	Checked(off int64, n int)
+}
+
+// ErrUnwanted is returned by a Chooser's WriteAt for a block it no longer
+// wants: the source is not to blame and the job goes on.
+var ErrUnwanted = errors.New("ed3k: block not wanted now")
+
 var ErrIncomplete = errors.New("ed3k: missing verified blocks")
 
 type assembly struct {

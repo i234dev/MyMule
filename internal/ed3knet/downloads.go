@@ -14,6 +14,7 @@ import (
 
 	"mymule/internal/download"
 	"mymule/internal/ed2k"
+	"mymule/internal/netutil"
 	"mymule/internal/safe"
 	"mymule/internal/server"
 )
@@ -27,8 +28,12 @@ var (
 	findAgain  = 30 * time.Minute // looking for the root of a file by its name
 )
 
-// maxJobs is how many downloads look for sources on ed3k at a time.
-const maxJobs = 10
+// maxJobs is how many downloads run on ed3k at a time, most of them waiting
+// in queues, and maxStarts how many start, with a search, at each look.
+const (
+	maxJobs   = 60
+	maxStarts = 2
+)
 
 // maxClaims is how many roots are remembered for one eD2K file, and
 // maxPairs for how many files.
@@ -54,8 +59,11 @@ func (p *pairs) add(h ed2k.Hash, size int64, root filehash.Digest) {
 	defer p.mu.Unlock()
 	k := pairKey{h, size}
 	have, known := p.claims[k]
-	if slices.Contains(have, root) || len(have) >= maxClaims {
+	if slices.Contains(have, root) {
 		return
+	}
+	if len(have) >= maxClaims {
+		have = have[1:] // false ones must not keep the right one out
 	}
 	if p.claims == nil {
 		p.claims = map[pairKey][]filehash.Digest{}
@@ -70,6 +78,15 @@ func (p *pairs) add(h ed2k.Hash, size int64, root filehash.Digest) {
 	p.claims[k] = append(have, root)
 }
 
+func (p *pairs) drop(h ed2k.Hash, size int64, root filehash.Digest) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	k := pairKey{h, size}
+	if have, known := p.claims[k]; known {
+		p.claims[k] = slices.DeleteFunc(slices.Clone(have), func(r filehash.Digest) bool { return r == root })
+	}
+}
+
 func (p *pairs) get(h ed2k.Hash, size int64) []filehash.Digest {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -80,6 +97,7 @@ func (p *pairs) get(h ed2k.Hash, size int64) []filehash.Digest {
 type job struct {
 	running bool
 	active  bool // it knows a root and looks for its data
+	root    filehash.Digest
 	cancel  context.CancelFunc
 	next    time.Time // not started again before
 	find    time.Time // its root is not looked for again before
@@ -96,12 +114,17 @@ func (e *Engine) runDownloads(ctx context.Context) {
 		}
 		wants := dl.ED3KWants()
 		now := time.Now()
+		// The manager is asked without e.mu (see PreferED3K).
+		stop := map[ed2k.Hash]bool{}
+		for _, h := range e.running() {
+			stop[h] = !dl.ED3KRunning(h)
+		}
 		e.mu.Lock()
-		running := 0
+		running, starts := 0, 0
 		for h, j := range e.jobs {
 			if j.running {
 				running++
-				if !dl.ED3KRunning(h) {
+				if stop[h] {
 					j.cancel()
 				}
 			} else if !slices.ContainsFunc(wants, func(w download.ED3KWant) bool { return w.Hash == h }) {
@@ -116,7 +139,7 @@ func (e *Engine) runDownloads(ctx context.Context) {
 			return e.nextLocked(a.Hash).Compare(e.nextLocked(b.Hash))
 		})
 		for _, w := range wants {
-			if running >= maxJobs {
+			if running >= maxJobs || starts >= maxStarts {
 				break
 			}
 			j := e.jobs[w.Hash]
@@ -128,6 +151,7 @@ func (e *Engine) runDownloads(ctx context.Context) {
 				continue
 			}
 			running++
+			starts++
 			jctx, cancel := context.WithCancel(ctx)
 			j.running, j.cancel = true, cancel
 			wg.Go(func() {
@@ -143,6 +167,18 @@ func (e *Engine) runDownloads(ctx context.Context) {
 	}
 }
 
+func (e *Engine) running() []ed2k.Hash {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var out []ed2k.Hash
+	for h, j := range e.jobs {
+		if j.running {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
 func (e *Engine) nextLocked(h ed2k.Hash) time.Time {
 	if j := e.jobs[h]; j != nil {
 		return j.next
@@ -154,11 +190,12 @@ func (e *Engine) nextLocked(h ed2k.Hash) time.Time {
 func (e *Engine) download(ctx context.Context, dl Downloads, w download.ED3KWant, j *job) time.Time {
 	root := filehash.Digest(w.Root)
 	if root == (filehash.Digest{}) {
-		claims := e.pairs.get(w.Hash, w.Size)
-		if len(claims) == 0 && !time.Now().Before(j.find) {
+		claims := e.claims(dl, w)
+		// Looked for again even when some are known: they may be false.
+		if (len(claims) == 0 || j.claim >= len(claims)) && !time.Now().Before(j.find) {
 			j.find = time.Now().Add(findAgain)
 			e.findRoots(ctx, w)
-			claims = e.pairs.get(w.Hash, w.Size)
+			claims = e.claims(dl, w)
 		}
 		if len(claims) == 0 {
 			return j.find
@@ -172,32 +209,42 @@ func (e *Engine) download(ctx context.Context, dl Downloads, w download.ED3KWant
 	}
 	defer f.Close()
 	e.mu.Lock()
-	j.active = true
+	j.active, j.root = true, root
 	e.mu.Unlock()
 	// Everything may be here already, only the eD2K part hashes missing.
-	if err := f.Complete(); err != nil {
+	if err := f.Complete(ctx); err != nil {
 		e.cfg.Debug("ed3k: %s: %v", w.Name, err)
 	}
 	if !dl.ED3KRunning(w.Hash) {
 		return time.Now().Add(time.Minute)
 	}
+	before := e.received.Load()
 	err := e.node.Resume(ctx, nil, root, uint64(w.Size), f, nil)
 	if err == nil {
-		err = f.Complete()
+		err = f.Complete(ctx)
 	}
 	var kept *node.SourcesKeptError
 	switch {
 	case err == nil:
 		e.cfg.Debug("ed3k: %s: all of it is here", w.Name)
-	case errors.Is(err, download.ErrPairFalse):
+	case errors.Is(err, download.ErrPairFalse) || f.Bad():
+		e.pairs.drop(w.Hash, w.Size, root)
 		e.cfg.Log("%s: the ed3k file named for it is another file; not used any more", w.Name)
 		return time.Now().Add(time.Minute)
 	case errors.As(err, &kept):
 		return later(time.Now().Add(retryAfter), kept.Retry)
 	case ctx.Err() == nil:
 		e.cfg.Debug("ed3k: %s: %v", w.Name, err)
+		if e.received.Load() > before {
+			return time.Now().Add(min(retryAfter, time.Minute)) // it goes on
+		}
 	}
 	return time.Now().Add(retryAfter)
+}
+
+// claims are the roots named for a download, those found false left out.
+func (e *Engine) claims(dl Downloads, w download.ED3KWant) []filehash.Digest {
+	return slices.DeleteFunc(e.pairs.get(w.Hash, w.Size), func(root filehash.Digest) bool { return dl.ED3KBadRoot(w.Hash, root) })
 }
 
 func later(a, b time.Time) time.Time {
@@ -261,7 +308,10 @@ func (e *Engine) Search(ctx context.Context, q server.Query, found func(server.R
 		if !e.learn(f) {
 			continue
 		}
-		r := server.Result{Hash: ed2k.Hash(f.Ed2K), Name: f.Name, Size: f.Size, Type: server.FileTypeFor(f.Name), Sources: max(f.Sources, 1)}
+		r := server.Result{Hash: ed2k.Hash(f.Ed2K), Name: netutil.CleanText(f.Name, 1024), Size: f.Size, Type: server.FileTypeFor(f.Name), Sources: max(f.Sources, 1)}
+		if r.Name == "" {
+			continue
+		}
 		name := strings.ToLower(r.Name)
 		if q.MinSize > 0 && r.Size < q.MinSize || q.MaxSize > 0 && r.Size > q.MaxSize ||
 			q.Type != "" && r.Type != q.Type && !(r.Type == server.TypeProgram && (q.Type == server.TypeArchive || q.Type == server.TypeCDImage)) ||

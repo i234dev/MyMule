@@ -47,3 +47,29 @@ func TestUserHashWithED3K(t *testing.T) {
 		t.Fatal("the old hash is not kept:", err)
 	}
 }
+
+// Trouble with the ed3k key costs ed3k, never eD2K: a new installation then
+// starts with an ordinary user hash. A key file cut short is made again.
+func TestUserHashWithoutKey(t *testing.T) {
+	old := settings
+	t.Cleanup(func() { settings = old })
+	settings = config.Defaults()
+	dir := t.TempDir()
+	t.Setenv("MYMULE_HOME", dir)
+	os.Mkdir(filepath.Join(dir, ed3kKeyFile), 0o755) // cannot be a key
+	h, err := userHash()
+	if err != nil || h == (ed2k.Hash{}) || ed3knet.IsDerived(h) {
+		t.Fatal(h, err)
+	}
+	dir = t.TempDir()
+	t.Setenv("MYMULE_HOME", dir)
+	os.WriteFile(filepath.Join(dir, ed3kKeyFile), nil, 0o600)
+	if h, err := userHash(); err != nil || !ed3knet.IsDerived(h) {
+		t.Fatal(h, err)
+	}
+	// Readable by others (a copy, a restore): made private, not refused.
+	os.Chmod(filepath.Join(dir, ed3kKeyFile), 0o644)
+	if _, err := ed3knet.LoadKey(filepath.Join(dir, ed3kKeyFile)); err != nil {
+		t.Fatal(err)
+	}
+}

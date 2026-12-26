@@ -40,16 +40,23 @@ type PartFile struct {
 	Added   time.Time
 	hashSet []ed2k.Hash // nil until known; not needed for single-part files
 
-	done     RangeSet            // bytes written to disk
-	b3       RangeSet            // of done: checked against root in this run (see ed3k.go)
-	root     [32]byte            // BLAKE3 root (ed3k), zero until known
-	rootKept bool                // root came with a link, or data came for it
-	badRoots map[[32]byte]bool   // roots found to be another file's
-	verified []bool              // per part: hash checked OK
-	checked  []bool              // per part: verified in this run, not just per the state file
-	reserved map[int64]string    // block start -> owner (peer key)
-	resAt    map[int64]time.Time // block start -> reserved or last written
-	corrupt  int                 // parts that failed verification (stats)
+	done     RangeSet // bytes written to disk
+	b3       RangeSet // of done: checked against root in this run (see ed3k.go)
+	root     [32]byte // BLAKE3 root (ed3k), zero until known
+	rootKept bool     // root came with a link, or is proven
+	// proven: data passed both root and the eD2K hash (see ed3k.go). Until
+	// then ed3k fills whole parts of its own, held for it in b3Hold.
+	proven    bool
+	b3Hold    map[int]*b3Hold
+	rootFails int                 // parts of data from both networks that failed
+	rootIdle  int                 // tries of an unproven root that brought nothing
+	rootSeen  int64               // bytes in b3 at the last of them
+	badRoots  map[[32]byte]bool   // roots found to be another file's
+	verified  []bool              // per part: hash checked OK
+	checked   []bool              // per part: verified in this run, not just per the state file
+	reserved  map[int64]string    // block start -> owner (peer key)
+	resAt     map[int64]time.Time // block start -> reserved or last written
+	corrupt   int                 // parts that failed verification (stats)
 	// verifying: parts complete and being hashed without pf.mu (see
 	// writeNew); nothing is written into them meanwhile.
 	verifying map[int]bool
@@ -108,6 +115,8 @@ type partMeta struct {
 	AICHOff bool `json:"aich_off,omitempty"`
 	// Root is the file's BLAKE3 root (ed3k), in hexadecimal.
 	Root string `json:"root,omitempty"`
+	// BadRoots are roots found to be another file's.
+	BadRoots []string `json:"bad_roots,omitempty"`
 	// Priority and Preview: see PartFile.
 	Priority int  `json:"priority,omitempty"`
 	Preview  bool `json:"preview,omitempty"`
@@ -260,6 +269,14 @@ func Open(metaPath string) (*PartFile, error) {
 	pf.aich.off = m.AICHOff
 	if b, err := hex.DecodeString(m.Root); err == nil && len(b) == 32 {
 		pf.root, pf.rootKept = [32]byte(b), true
+	}
+	for _, s := range m.BadRoots {
+		if b, err := hex.DecodeString(s); err == nil && len(b) == 32 && len(pf.badRoots) < maxBadRoots {
+			if pf.badRoots == nil {
+				pf.badRoots = map[[32]byte]bool{}
+			}
+			pf.badRoots[[32]byte(b)] = true
+		}
 	}
 	pf.priority, pf.preview = min(max(m.Priority, Low), High), m.Preview
 	if pf.hashSet == nil && !pf.rootIsPartHash() {
@@ -465,6 +482,9 @@ func (pf *PartFile) metaLocked() ([]byte, error) {
 	if pf.rootKept {
 		m.Root = hex.EncodeToString(pf.root[:])
 	}
+	for root := range pf.badRoots {
+		m.BadRoots = append(m.BadRoots, hex.EncodeToString(root[:]))
+	}
 	m.Priority, m.Preview = pf.priority, pf.preview
 	for _, h := range pf.hashSet {
 		m.HashSet = append(m.HashSet, h.String())
@@ -544,26 +564,28 @@ func (pf *PartFile) NeedsHashSet() bool {
 // that they hash to the file's root hash.
 func (pf *PartFile) SetHashSet(set []ed2k.Hash) error {
 	pf.mu.Lock()
-	defer pf.mu.Unlock()
 	if pf.hashSet != nil || pf.rootIsPartHash() {
+		pf.mu.Unlock()
 		return nil
 	}
 	// eD2K hash sets have size/PartSize+1 entries (the last may be the
 	// hash of an empty part when the size is an exact multiple).
 	if want := int(pf.Size/ed2k.PartSize) + 1; len(set) != want {
+		pf.mu.Unlock()
 		return fmt.Errorf("hashset has %d entries, want %d", len(set), want)
 	}
 	if !validHashSet(pf.Hash, pf.Size, set) {
+		pf.mu.Unlock()
 		return errors.New("hashset does not match file hash")
 	}
 	pf.hashSet = set
 	pf.dirty = true
-	// Verify parts that completed before we had the hash set.
-	for p := range pf.verified {
-		if !pf.verified[p] && pf.done.Contains(pf.partRange(p)) {
-			pf.verifyLocked(p)
-		}
-	}
+	// Verify parts that completed before we had the hash set; without the
+	// lock, there may be many (see writeNew).
+	jobs := pf.completedLocked(0, pf.Size)
+	f := pf.f
+	pf.mu.Unlock()
+	pf.verifyUnlocked(f, jobs)
 	return nil
 }
 
@@ -635,6 +657,9 @@ func (pf *PartFile) Reserve(owner string, avail []bool, n int) []Range {
 		if pf.aichHeldLocked(p, now) {
 			continue // waiting for its AICH recovery data
 		}
+		if pf.heldForB3Locked(p, now) {
+			continue // ed3k fills it alone, to prove its root
+		}
 		if pf.isolate[p] && pf.writtenByOther(p, owner) && !others[p] && time.Since(pf.lastWr[p]) > isolateAbandon {
 			// Its single peer went away: start the part over, and take
 			// the part's blocks from it.
@@ -675,6 +700,9 @@ func (pf *PartFile) Reserve(owner string, avail []bool, n int) []Range {
 		pr := pf.partRange(c.part)
 		for start := pr.Start; start < pr.End && len(out) < n; start += peer.BlockSize {
 			blk := Range{start, min(start+peer.BlockSize, pr.End)}
+			if start == pr.Start {
+				pf.takeFromB3Locked(c.part)
+			}
 			if pf.done.Contains(blk) {
 				continue
 			}
@@ -916,6 +944,10 @@ func (pf *PartFile) applyVerifyLocked(p int, ok bool) {
 		pf.verified[p] = true
 		pf.checked[p] = true
 		delete(pf.isolate, p)
+		pf.aichDropLocked(p)
+		if pf.b3.Contains(pr) {
+			pf.proveRootLocked()
+		}
 	} else {
 		pf.done.Remove(pr)
 		pf.corrupt++
@@ -924,11 +956,20 @@ func (pf *PartFile) applyVerifyLocked(p int, ok bool) {
 			// another file, and no peer is to blame (§14.4).
 			pf.dropRootLocked()
 		} else {
+			if pf.b3.Covered(pr) > 0 {
+				// The root, or an eD2K peer: ed3k has to prove itself again
+				// with a part of its own.
+				pf.proven = false
+				if pf.rootFails++; pf.rootFails >= maxRootFails {
+					pf.dropRootLocked()
+				}
+			}
 			pf.blameLocked(p)
 			pf.aichFailedLocked(p)
 		}
 	}
 	pf.b3.Remove(pr)
+	delete(pf.b3Hold, p)
 	delete(pf.writers, p)
 	delete(pf.unknown, p)
 	delete(pf.lastWr, p)

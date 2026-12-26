@@ -217,16 +217,28 @@ func (u *Uploader) sendProof(stream *transport.Stream, frame protocol.Frame, fil
 		// No fault: a lower count fits at once.
 		return false, false, protocol.WriteFrame(stream, &wire.Error{Code: wire.Error_BUSY}, false)
 	}
+	if _, kept := file.tree.(*storedTree); kept {
+		// Its values come from disk: charged first, or requests over the
+		// budget would still cost the reading.
+		if ok, retry := u.hashes.charge(id, address, n, count, u.named, time.Now()); !ok {
+			return false, false, protocol.WriteFrame(stream, &wire.Error{Code: wire.Error_BUSY, RetryAfter: retry}, false)
+		}
+	}
 	// Values not held are refused before anything is charged.
 	proof, err := file.tree.Proof(request.First, request.Count)
 	if errors.Is(err, filehash.ErrUnavailable) {
 		return false, false, protocol.WriteFrame(stream, &wire.Error{Code: wire.Error_NOT_FOUND}, false)
 	}
 	if err != nil {
+		if _, kept := file.tree.(*storedTree); kept {
+			return true, false, finishError(stream, wire.Error_NOT_FOUND)
+		}
 		return true, false, finishError(stream, wire.Error_MALFORMED)
 	}
-	if ok, retry := u.hashes.charge(id, address, n, count, u.named, time.Now()); !ok {
-		return false, false, protocol.WriteFrame(stream, &wire.Error{Code: wire.Error_BUSY, RetryAfter: retry}, false)
+	if _, kept := file.tree.(*storedTree); !kept {
+		if ok, retry := u.hashes.charge(id, address, n, count, u.named, time.Now()); !ok {
+			return false, false, protocol.WriteFrame(stream, &wire.Error{Code: wire.Error_BUSY, RetryAfter: retry}, false)
+		}
 	}
 	if err := protocol.WriteFrame(paced{stream, time.Now().Add(answerLimit), u.answerStall}, proof, true); err != nil {
 		return false, false, err

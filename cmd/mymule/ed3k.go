@@ -43,8 +43,13 @@ func userHash() (ed2k.Hash, error) {
 		}
 		return ed3knet.UserHash(key), nil
 	}
-	have, err := config.UserHash(derived)
-	if err != nil {
+	orRandom := derived
+	if _, err := derived(); err != nil {
+		logf("%v: MyMule goes on without ed3k", err)
+		orRandom = nil // eD2K and Kad must work whatever happens to ed3k
+	}
+	have, err := config.UserHash(orRandom)
+	if err != nil || orRandom == nil {
 		return have, err
 	}
 	// A derived hash of another key (the key file was lost) would send

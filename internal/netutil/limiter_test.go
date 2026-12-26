@@ -1,6 +1,7 @@
 package netutil
 
 import (
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -45,5 +46,31 @@ func TestLimiterSetRate(t *testing.T) {
 	l.Wait(25_000)
 	if time.Since(start) > 2*time.Second {
 		t.Fatal("new rate not used")
+	}
+}
+
+// Who asks for more at a time gets its turns too: small requests used to empty
+// the bucket before a large one fitted.
+func TestLimiterServesLargeRequests(t *testing.T) {
+	l := NewLimiter(100 << 10)
+	var large atomic.Int64
+	for range 3 {
+		go func() {
+			for !l.stopped.Load() {
+				l.Wait(10 << 10)
+			}
+		}()
+	}
+	go func() {
+		for !l.stopped.Load() {
+			l.Wait(16 << 10)
+			large.Add(16 << 10)
+		}
+	}()
+	time.Sleep(3 * time.Second)
+	got := large.Load()
+	l.Stop()
+	if got < 64<<10 { // its share is about 140 KB
+		t.Fatalf("large requests got %d KB of 400", got>>10)
 	}
 }

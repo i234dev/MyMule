@@ -36,6 +36,7 @@ type Downloads interface {
 	ED3KWants() []download.ED3KWant
 	ED3KOpen(h ed2k.Hash, root [32]byte) *download.ED3KFile
 	ED3KRunning(h ed2k.Hash) bool
+	ED3KBadRoot(h ed2k.Hash, root [32]byte) bool
 }
 
 // Config configures an Engine.
@@ -70,6 +71,7 @@ type Engine struct {
 	trees treeCache
 
 	sent, received atomic.Int64
+	resync         atomic.Bool // the library is to be looked at again
 
 	mu     sync.Mutex
 	shared map[ed2k.Hash]*sharedFile
@@ -86,7 +88,19 @@ type Engine struct {
 // and with it a derived eD2K user hash, comes from it.
 func LoadKey(path string) (*identity.NodeKey, error) {
 	key, err := identity.LoadNodeKey(path)
-	if !errors.Is(err, os.ErrNotExist) {
+	if errors.Is(err, identity.ErrKeyFileMode) {
+		// Made private again; where that has no effect the file system keeps
+		// no permissions.
+		if os.Chmod(path, 0o600) == nil {
+			if key, err = identity.LoadNodeKey(path); errors.Is(err, identity.ErrKeyFileMode) {
+				return identity.LoadNodeKeyAnyMode(path)
+			}
+		}
+		return key, err
+	}
+	if errors.Is(err, identity.ErrKeyFileEmpty) {
+		os.Remove(path) // cut short when it was made: there is no key in it
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return key, err
 	}
 	if key, err = identity.GenerateNodeKey(); err != nil {
@@ -276,14 +290,23 @@ func (e *Engine) AddNode(ctx context.Context, text string) error {
 
 // PreferED3K reports whether a peer, by its eD2K user hash, is reached over
 // ed3k for a file that we know there (§14.4).
+//
+// It is called with the download manager's lock held: nothing here may call
+// the manager with e.mu held.
 func (e *Engine) PreferED3K(user, file ed2k.Hash) bool {
 	e.mu.Lock()
-	known := e.shared[file] != nil
+	shared := e.shared[file] != nil
+	var root [32]byte
 	if j := e.jobs[file]; j != nil && j.active {
-		known = true
+		root = j.root
 	}
 	e.mu.Unlock()
-	return known && e.node.PreferED3K(user)
+	if shared {
+		return e.node.PreferED3K(user) // it can have all of it there
+	}
+	// Only a peer that is a source there too: another may not have the file
+	// on ed3k yet, and eD2K is the way then.
+	return root != [32]byte{} && e.node.DownloadsFrom(user, root)
 }
 
 // ---- status ----

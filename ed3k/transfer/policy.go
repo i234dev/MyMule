@@ -243,6 +243,24 @@ func (d *Downloader) fault(s *protocol.Session, root filehash.Digest, provenBad 
 	return err
 }
 
+// WaitingAt is WaitingFor for one file.
+func (d *Downloader) WaitingAt(user [16]byte, root filehash.Digest) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for id := range d.waiting {
+		if id.root == root && identity.ED2KUserHash(id.peer) == user {
+			return true
+		}
+	}
+	now := time.Now()
+	for id, until := range d.places {
+		if id.root == root && now.Before(until) && identity.ED2KUserHash(id.peer) == user {
+			return true
+		}
+	}
+	return false
+}
+
 // WaitingFor reports a queue place or slot held at an uploader, connected or
 // not, for a derived user hash (§14.4). This never starts a dial, changes the
 // eD2K identity or authenticates a peer.

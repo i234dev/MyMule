@@ -64,7 +64,7 @@ func (e *Engine) runShares(ctx context.Context) {
 	failed := map[ed2k.Hash]time.Time{} // files that could not be read
 	var todo []share.File
 	for {
-		if v := e.cfg.Library.Version(); v != version {
+		if v := e.cfg.Library.Version(); v != version || e.resync.Swap(false) {
 			version = v
 			todo = e.syncShares()
 		}
@@ -191,7 +191,11 @@ func (e *Engine) share(f share.File, root filehash.Digest) error {
 	path, size, h := e.treePath(f), uint64(f.FileSize()), f.FileHash()
 	reader := libraryFile{e.cfg.Library, h}
 	shared, err := transfer.OpenShared(reader, root, size, shareName(f), h, func() (*filehash.Tree, error) {
-		return e.trees.get(root, func() (*filehash.Tree, error) { return readTree(path, reader, root, size) })
+		t, err := e.trees.get(root, size, func() (*filehash.Tree, error) { return readTree(path, reader, root, size) })
+		if errors.Is(err, errTree) {
+			e.unshare(h, root) // read again for a new tree
+		}
+		return t, err
 	})
 	if err != nil {
 		return err
@@ -201,6 +205,21 @@ func (e *Engine) share(f share.File, root filehash.Digest) error {
 	e.shared[h] = &sharedFile{root: root, name: shareName(f)}
 	e.mu.Unlock()
 	return nil
+}
+
+// unshare takes a file off ed3k until the next look at the library.
+func (e *Engine) unshare(h ed2k.Hash, root filehash.Digest) {
+	e.mu.Lock()
+	s := e.shared[h]
+	mine := s != nil && s.root == root
+	if mine {
+		delete(e.shared, h)
+	}
+	e.mu.Unlock()
+	if mine {
+		e.resync.Store(true)
+		go e.node.RemoveShare(root) // the caller serves it now
+	}
 }
 
 // index reads a file for its hash tree, keeps it and shares the file.
@@ -317,44 +336,71 @@ func readTree(path string, file io.ReaderAt, root filehash.Digest, size uint64) 
 		return filehash.Build(io.NewSectionReader(file, 0, int64(size)), size)
 	}
 	b, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	if len(b) < treeHeader {
-		return nil, errTree
-	}
-	t, err := filehash.LoadTree(root, size, b[treeHeader:])
-	if err != nil {
-		os.Remove(path) // damaged: the file is read again at the next start
-	}
-	return t, err
-}
-
-// A treeCache keeps the trees of the files being uploaded.
-type treeCache struct {
-	mu    sync.Mutex
-	trees []*filehash.Tree // the last used at the end
-}
-
-const maxTrees = 8
-
-func (c *treeCache) get(root filehash.Digest, load func() (*filehash.Tree, error)) (*filehash.Tree, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for i, t := range c.trees {
-		if t.Root() == root {
-			copy(c.trees[i:], c.trees[i+1:])
-			c.trees[len(c.trees)-1] = t
+	if err == nil && len(b) >= treeHeader {
+		if t, err := filehash.LoadTree(root, size, b[treeHeader:]); err == nil {
 			return t, nil
 		}
 	}
-	t, err := load()
-	if err != nil {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	if len(c.trees) >= maxTrees {
-		c.trees = append(c.trees[:0], c.trees[1:]...)
+	os.Remove(path)
+	return nil, errTree
+}
+
+// A treeCache keeps the trees of the files being uploaded, up to maxTreeBytes.
+type treeCache struct {
+	mu    sync.Mutex
+	trees []*cachedTree // the last used at the end
+}
+
+type cachedTree struct {
+	root  filehash.Digest
+	bytes int64
+	ready chan struct{} // closed once loaded
+	tree  *filehash.Tree
+	err   error
+}
+
+const maxTreeBytes = 48 << 20
+
+// treeBytes is the memory a file's tree takes: twice its block values.
+func treeBytes(size uint64) int64 { return 64 * int64(size/filehash.BlockSize+1) }
+
+// get returns the tree of root, loaded once however many ask for it, and
+// without holding up those who want another.
+func (c *treeCache) get(root filehash.Digest, size uint64, load func() (*filehash.Tree, error)) (*filehash.Tree, error) {
+	c.mu.Lock()
+	for i, t := range c.trees {
+		if t.root == root {
+			copy(c.trees[i:], c.trees[i+1:])
+			c.trees[len(c.trees)-1] = t
+			c.mu.Unlock()
+			<-t.ready
+			return t.tree, t.err
+		}
 	}
+	t := &cachedTree{root: root, bytes: treeBytes(size), ready: make(chan struct{})}
 	c.trees = append(c.trees, t)
-	return t, nil
+	total := int64(0)
+	for i := len(c.trees) - 1; i >= 0; i-- {
+		if total += c.trees[i].bytes; total > maxTreeBytes && i < len(c.trees)-1 {
+			c.trees = append([]*cachedTree(nil), c.trees[i+1:]...)
+			break
+		}
+	}
+	c.mu.Unlock()
+	t.tree, t.err = load()
+	close(t.ready)
+	if t.err != nil {
+		c.mu.Lock()
+		for i, have := range c.trees {
+			if have == t {
+				c.trees = append(c.trees[:i:i], c.trees[i+1:]...)
+				break
+			}
+		}
+		c.mu.Unlock()
+	}
+	return t.tree, t.err
 }

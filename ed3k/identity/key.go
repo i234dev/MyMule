@@ -113,7 +113,18 @@ func NodeKeyFromSeed(seed []byte) (*NodeKey, error) {
 // Unix-like systems the open uses O_NOFOLLOW and O_NONBLOCK, so a file swapped
 // between the two checks cannot make it follow a link or block. Directories
 // on the way to path may be symbolic links.
-func LoadNodeKey(path string) (*NodeKey, error) {
+func LoadNodeKey(path string) (*NodeKey, error) { return loadNodeKey(path, true) }
+
+// ErrKeyFileMode is wrapped by LoadNodeKey's error for a file that others may
+// read.
+var ErrKeyFileMode = errors.New("a node key file must not be accessible to group or others (use 0600)")
+
+// LoadNodeKeyAnyMode is LoadNodeKey for file systems that keep no permissions
+// (FAT, some network folders): there every file looks open to all, and
+// refusing it would protect nothing.
+func LoadNodeKeyAnyMode(path string) (*NodeKey, error) { return loadNodeKey(path, false) }
+
+func loadNodeKey(path string, private bool) (*NodeKey, error) {
 	lfi, err := os.Lstat(path)
 	if err != nil {
 		return nil, fmt.Errorf("ed3k identity: %w", err)
@@ -136,8 +147,8 @@ func LoadNodeKey(path string) (*NodeKey, error) {
 	if !fi.Mode().IsRegular() || !os.SameFile(lfi, fi) {
 		return nil, fmt.Errorf("ed3k identity: %s is not a regular file, or changed while being opened", path)
 	}
-	if runtime.GOOS != "windows" && fi.Mode().Perm()&0o077 != 0 {
-		return nil, fmt.Errorf("ed3k identity: %s has mode %v; a node key file must not be accessible to group or others (use 0600)", path, fi.Mode().Perm())
+	if private && runtime.GOOS != "windows" && fi.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("ed3k identity: %s has mode %v; %w", path, fi.Mode().Perm(), ErrKeyFileMode)
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxKeyFileSize+1))
 	if err != nil {
@@ -206,7 +217,7 @@ var testHookSaveBeforeLink func(tmp string) error
 // The key is written to a new temporary file in the same directory (created
 // with O_EXCL, mode 0600), synced, then hard-linked to path (os.Link, which
 // fails if path exists), after which the temporary name is removed and the
-// directory is synced. The file system must support hard links.
+// directory is synced. Without hard links it is created with O_EXCL instead.
 //
 // Leftovers of an interrupted Save are only temporary files named
 // "." + base(path) + ".tmp-" + random digits; they never block a later Save
@@ -253,13 +264,39 @@ func (k *NodeKey) Save(path string) (err error) {
 	if err != nil {
 		return fmt.Errorf("ed3k identity: writing node key: %w", err)
 	}
-	if err := os.Link(tmp, path); err != nil {
+	if err := linkFile(tmp, path); errors.Is(err, fs.ErrExist) {
 		return fmt.Errorf("ed3k identity: %w", err)
+	} else if err != nil {
+		// No hard links (FAT, some network folders): an exclusive create
+		// never overwrites either, but a crash here can leave a file cut
+		// short, which LoadNodeKey reports.
+		if err := writeExclusive(path, data); err != nil {
+			return fmt.Errorf("ed3k identity: %w", err)
+		}
 	}
 	if err := os.Remove(tmp); err != nil {
 		return fmt.Errorf("ed3k identity: removing temporary file: %w", err)
 	}
 	return syncDir(dir)
+}
+
+var linkFile = os.Link // replaced in tests
+
+func writeExclusive(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err = f.Write(data); err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(path) // ours: O_EXCL made it
+	}
+	return err
 }
 
 // syncDir makes the new directory entry durable. Windows cannot sync a

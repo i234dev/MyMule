@@ -534,38 +534,100 @@ func TestFalseRootsDisk(t *testing.T) {
 	f = m.ED3KOpen(h, [32]byte{8})
 	putBlocks(t, f, random(int64(len(data))), int(ed2k.PartSize)/b3Block*b3Block+b3Block, len(data)-3*b3Block)
 	pf.freeSides()
-	if len(pf.sides) != 0 {
+	if len(pf.sides) != 1 || len(pf.sides[0].have) != 0 {
 		t.Fatal("kept on a full disk")
-	}
-	if _, err := f.WriteAt(data[:b3Block], 0); err == nil {
-		t.Fatal("still filled")
 	}
 	f.Close()
 }
 
-func TestUnsettledLimit(t *testing.T) {
-	const parts = 20
-	hash := ed2k.Hash{1}
+func bigFile(t *testing.T, parts int64) (*PartFile, *side, []ed2k.Hash) {
+	t.Helper()
+	zero := make([]byte, ed2k.PartSize)
+	var set []ed2k.Hash
+	var all []byte
+	h := hashOf(zero)
+	for range parts {
+		set = append(set, h)
+		all = append(all, h[:]...)
+	}
+	h = hashOf(nil)
+	set = append(set, h)
+	hash := hashOf(append(all, h[:]...))
 	pf, err := create(t.TempDir(), ed2k.Link{Name: "f", Size: parts * ed2k.PartSize, Hash: hash}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pf.Close()
-	pf.hashSet = make([]ed2k.Hash, parts+1)
-	s := pf.openSide([32]byte{1})
+	t.Cleanup(func() { pf.Close() })
+	return pf, pf.openSide([32]byte{1}), set
+}
+
+// Fourth review, 1: a hash set that comes late costs nothing of what is whole
+// and waits to be checked, with blocks still coming and a full disk.
+func TestLateHashSetKeepsData(t *testing.T) {
+	pf, s, set := bigFile(t, 20)
 	block := make([]byte, b3Block)
-	written := int64(0)
-	for off := int64(0); off+b3Block <= pf.Size; off += b3Block {
-		if off%ed2k.PartSize < b3Block {
-			continue // no part gets whole
+	const have = 16 * ed2k.PartSize / b3Block * b3Block // more than maxPartial
+	for off := int64(0); off < have; off += b3Block {
+		if _, err := pf.writeSide(s, block, off); err != nil {
+			t.Fatal(err)
 		}
-		if _, err = pf.writeSide(s, block, off); err != nil {
-			break
-		}
-		written += b3Block
 	}
-	if !errors.Is(err, errNoWholePart) || written > maxUnsettled+b3Block || len(pf.sides) != 0 {
-		t.Fatal(err, written, len(pf.sides))
+	if err := pf.SetHashSet(set); err != nil {
+		t.Fatal(err)
+	}
+	for off := int64(have); off < have+20*b3Block; off += b3Block {
+		if _, err := pf.writeSide(s, block, off); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pf.freeSides()
+	if now, _ := pf.Progress(); now < 15*ed2k.PartSize {
+		t.Fatalf("%d of %d bytes left", now, int64(have))
+	}
+	pf.settleSides(func() bool { return false })
+	for p := range 15 {
+		if !pf.verified[p] {
+			t.Fatal("part", p, "not taken")
+		}
+	}
+}
+
+// Second to fourth review: parts that never get whole have a limit, proven
+// root or not; at it nothing is dropped to be fetched again, and a source with
+// all of the file still completes it.
+func TestPartialLimit(t *testing.T) {
+	for _, good := range []bool{false, true} {
+		pf, s, set := bigFile(t, 24)
+		pf.SetHashSet(set)
+		s.good = good
+		block := make([]byte, b3Block)
+		var err error
+		for off := int64(6 * ed2k.PartSize / b3Block * b3Block); off+b3Block <= pf.Size; off += b3Block {
+			if off%ed2k.PartSize < b3Block {
+				continue // no part gets whole
+			}
+			if _, err = pf.writeSide(s, block, off); err != nil {
+				break
+			}
+		}
+		had := s.have.Total()
+		if !errors.Is(err, errManyPartial) || had < maxPartial || had > maxPartial+2*ed2k.PartSize {
+			t.Fatal(err, had)
+		}
+		n := pf.Size / b3Block
+		for i := range n + 1 {
+			off := (i + n) % (n + 1) * b3Block
+			if off >= pf.Size {
+				continue
+			}
+			if _, err := pf.writeSide(s, block[:min(b3Block, pf.Size-off)], off); err != nil {
+				t.Fatal(off/ed2k.PartSize, err)
+			}
+		}
+		if !pf.Complete() {
+			t.Fatal("not complete")
+		}
+		pf.Close()
 	}
 }
 

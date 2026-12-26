@@ -32,10 +32,11 @@ const (
 	maxBadRoots = 32
 	sideSuffix  = ".ed3k" // of the folder with the data
 
-	// While the eD2K hashes are known, whole parts do not stay here. A root
-	// that proved nothing yet may leave this much, or a quarter of the file,
-	// in parts that never get whole; then its data goes.
-	maxUnsettled = 128 << 20
+	// While the eD2K hashes are known, whole parts do not stay here. What a
+	// root may have in parts that are not whole is this much, or a quarter of
+	// the file; at that, it starts no other parts (see mayStartLocked).
+	maxPartial = 128 << 20
+	leadParts  = 4
 	// saveParts is how many parts go into the download before its state is
 	// saved, which is when they are deleted here.
 	saveParts = 16
@@ -126,12 +127,25 @@ func (pf *PartFile) makeRoomLocked(s *side) {
 	}
 }
 
-// freeSides gives up, on a nearly full disk, data of roots that proved
-// nothing: all of it when eD2K's hashes are known (it is in parts that are
-// not whole), else all but the root with most.
+// freeSides gives up data on a nearly full disk: with eD2K's hashes known,
+// the parts that are not whole; else, of roots that proved nothing, all but
+// the one with most.
 func (pf *PartFile) freeSides() {
 	pf.mu.Lock()
 	defer pf.mu.Unlock()
+	if pf.hashSet != nil || pf.rootIsPartHash() {
+		for _, s := range append([]*side(nil), pf.sides...) {
+			for p := range pf.verified {
+				if pf.partialLocked(s, p) > 0 {
+					pf.clearSideLocked(s, p)
+				}
+			}
+			if len(s.have) == 0 && !s.good && !s.open {
+				pf.removeSideLocked(s)
+			}
+		}
+		return
+	}
 	var keep *side
 	for _, s := range pf.sides {
 		if keep == nil || s.good && !keep.good || s.good == keep.good && s.have.Total() > keep.have.Total() {
@@ -139,21 +153,38 @@ func (pf *PartFile) freeSides() {
 		}
 	}
 	for _, s := range append([]*side(nil), pf.sides...) {
-		if !s.good && (s != keep || pf.hashSet != nil || pf.rootIsPartHash()) {
+		if !s.good && s != keep {
 			pf.removeSideLocked(s)
 		}
 	}
 }
 
-// unsettledLocked is how much s has in parts that are not verified.
-func (pf *PartFile) unsettledLocked(s *side) int64 {
-	n := s.have.Total()
-	for p, ok := range pf.verified {
-		if ok {
-			n -= s.have.Covered(pf.partRange(p))
+// partialLocked is how much s has of part p, if that is not all of it and the
+// part is not verified.
+func (pf *PartFile) partialLocked(s *side, p int) int64 {
+	pr := pf.partRange(p)
+	if n := s.have.Covered(pr); !pf.verified[p] && n < pr.Len() {
+		return n
+	}
+	return 0
+}
+
+// mayStartLocked reports whether s may begin part p, of which it has nothing.
+// At the limit it still may begin the last part and the first ones open, in
+// the order they are fetched: a source with all of the file always goes on.
+func (pf *PartFile) mayStartLocked(s *side, p int) bool {
+	limit := max(maxPartial, pf.Size/4)
+	if p == len(pf.verified)-1 || pf.hashSet == nil && !pf.rootIsPartHash() || s.have.Total() <= limit {
+		return true
+	}
+	partial, before := int64(0), 0
+	for q := range pf.verified {
+		partial += pf.partialLocked(s, q)
+		if q < p && !pf.verified[q] && !s.have.Contains(pf.partRange(q)) {
+			before++
 		}
 	}
-	return n
+	return partial <= limit || before < leadParts
 }
 
 // ---- parts that are in the download ----
@@ -467,6 +498,9 @@ func (pf *PartFile) writeSide(s *side, b []byte, off int64) (fresh int64, err er
 			if len(s.have) == 0 {
 				pf.makeRoomLocked(s)
 			}
+			if s.have.Covered(pf.partRange(p)) == 0 && !pf.mayStartLocked(s, p) {
+				return errManyPartial
+			}
 			if err := os.MkdirAll(pf.sideDir(s), 0o700); err != nil {
 				return err
 			}
@@ -494,19 +528,10 @@ func (pf *PartFile) writeSide(s *side, b []byte, off int64) (fresh int64, err er
 	if err != nil {
 		return fresh, err
 	}
-	if err := partsOf(off, off+int64(len(b)), func(p int) error { return pf.settle(s, p) }); err != nil {
-		return fresh, err
-	}
-	pf.mu.Lock()
-	defer pf.mu.Unlock()
-	if limit := max(maxUnsettled, pf.Size/4); !s.good && (pf.hashSet != nil || pf.rootIsPartHash()) && s.have.Total() > limit && pf.unsettledLocked(s) > limit {
-		pf.removeSideLocked(s)
-		return fresh, errNoWholePart
-	}
-	return fresh, nil
+	return fresh, partsOf(off, off+int64(len(b)), func(p int) error { return pf.settle(s, p) })
 }
 
-var errNoWholePart = errors.New("much ed3k data and not one whole part: given up")
+var errManyPartial = errors.New("much ed3k data in parts that do not get whole: no more of them begun")
 
 // partsOf calls f for each part of off to end.
 func partsOf(off, end int64, f func(p int) error) error {

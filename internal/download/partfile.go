@@ -381,6 +381,7 @@ func (pf *PartFile) Save() error {
 		return err
 	}
 	f, saves := pf.f, pf.saves
+	settled := pf.settledLocked()
 	pf.dirty = false // a write from now on makes it dirty again
 	pf.mu.Unlock()
 
@@ -389,24 +390,32 @@ func (pf *PartFile) Save() error {
 		syncErr = syncData(f)
 	}
 
-	pf.mu.Lock()
-	defer pf.mu.Unlock()
-	switch {
-	case pf.deleted:
+	err = func() error {
+		pf.mu.Lock()
+		defer pf.mu.Unlock()
+		switch {
+		case pf.deleted:
+			settled = nil
+			return nil
+		case pf.f != f || pf.saves != saves:
+			// Closed, finished or saved meanwhile: that state is newer.
+			settled = nil
+			return nil
+		case syncErr != nil:
+			pf.dirty = true
+			return syncErr
+		}
+		if err := fsutil.WriteFile(pf.metaPath, data, 0o600); err != nil {
+			pf.dirty = true
+			return err
+		}
+		pf.saves++
 		return nil
-	case pf.f != f || pf.saves != saves:
-		// Closed, finished or saved meanwhile: that state is newer.
-		return nil
-	case syncErr != nil:
-		pf.dirty = true
-		return syncErr
+	}()
+	if err == nil {
+		pf.tidySides(settled)
 	}
-	if err := fsutil.WriteFile(pf.metaPath, data, 0o600); err != nil {
-		pf.dirty = true
-		return err
-	}
-	pf.saves++
-	return nil
+	return err
 }
 
 // saveLocked writes the state file now, flushing the data first, all
@@ -937,11 +946,6 @@ func (pf *PartFile) applyVerifyLocked(p int, ok bool) {
 		pf.checked[p] = true
 		delete(pf.isolate, p)
 		pf.aichDropLocked(p)
-		for _, s := range pf.sides {
-			if !s.busy[p] {
-				pf.clearSideLocked(s, p)
-			}
-		}
 	} else {
 		pf.done.Remove(pr)
 		pf.corrupt++

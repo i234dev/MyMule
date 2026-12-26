@@ -1481,12 +1481,17 @@ func (m *Manager) checkDisk() {
 	case !low && free < diskLowAt:
 		m.diskLow.Store(true)
 		m.mu.Lock()
+		var pfs []*PartFile
 		for _, f := range m.files {
 			if !f.finished {
 				m.closeFileConnsLocked(f)
+				pfs = append(pfs, f.pf)
 			}
 		}
 		m.mu.Unlock()
+		for _, pf := range pfs {
+			pf.freeSides()
+		}
 		m.cfg.Log("disk nearly full (%d MB free where partial downloads are): downloads stopped until there is %d MB free",
 			free>>20, uint64(diskOKAt)>>20)
 	case low && free >= diskOKAt:

@@ -81,11 +81,23 @@ func (m *Manager) hashSetCame(h ed2k.Hash) {
 	}
 	m.wg.Go(func() {
 		safe.Catch(m.cfg.Log, "checking ed3k data", func() {
-			if f.pf.settleSides() {
+			stop := func() bool {
+				m.mu.Lock()
+				defer m.mu.Unlock()
+				return m.closing || f.paused
+			}
+			if f.pf.settleSides(stop) {
 				m.finishED3K(f)
 			}
 		})
 	})
+}
+
+// Proven reports whether a part from Root had the eD2K hash too.
+func (e *ED3KFile) Proven() bool {
+	e.f.pf.mu.Lock()
+	defer e.f.pf.mu.Unlock()
+	return e.side.good
 }
 
 // Bad reports that Root was found to be another file's.

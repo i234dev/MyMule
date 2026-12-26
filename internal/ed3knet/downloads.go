@@ -24,9 +24,11 @@ import (
 
 // Timing, variables for tests.
 var (
-	wantsEvery = 5 * time.Second
-	retryAfter = 10 * time.Minute // a download's next try, after no source or an error
-	findAgain  = 30 * time.Minute // looking for the root of a file by its name
+	wantsEvery  = 5 * time.Second
+	retryAfter  = 10 * time.Minute // a download's next try, after no source or an error
+	tryUnproven = 15 * time.Minute // for one of several roots claimed
+	tryProven   = 2 * time.Hour    // the same, once a part of it was right
+	findAgain   = 30 * time.Minute // looking for the root of a file by its name
 )
 
 // maxJobs is how many downloads run on ed3k at a time, most of them waiting
@@ -100,9 +102,9 @@ type job struct {
 	active  bool // it knows a root and looks for its data
 	root    filehash.Digest
 	cancel  context.CancelFunc
-	next    time.Time // not started again before
-	find    time.Time // its root is not looked for again before
-	claim   int       // of the claimed roots, the one to try next
+	next    time.Time                     // not started again before
+	find    time.Time                     // its root is not looked for again before
+	tried   map[filehash.Digest]time.Time // when each claimed root was
 }
 
 func (e *Engine) runDownloads(ctx context.Context) {
@@ -191,7 +193,7 @@ func (e *Engine) nextLocked(h ed2k.Hash) time.Time {
 func (e *Engine) download(ctx context.Context, dl Downloads, w download.ED3KWant, j *job) time.Time {
 	claims := e.claims(dl, w)
 	// Looked for again even when some are known: they may be false.
-	if (len(claims) == 0 || j.claim >= len(claims)) && !time.Now().Before(j.find) {
+	if !slices.ContainsFunc(claims, func(r filehash.Digest) bool { return j.tried[r].IsZero() }) && !time.Now().Before(j.find) {
 		j.find = time.Now().Add(findAgain)
 		e.findRoots(ctx, w)
 		claims = e.claims(dl, w)
@@ -199,7 +201,13 @@ func (e *Engine) download(ctx context.Context, dl Downloads, w download.ED3KWant
 	if len(claims) == 0 {
 		return j.find
 	}
-	root := claims[j.claim%len(claims)]
+	// One at a time, the one not tried for longest, and none for long: a false
+	// one whose source trickles must not keep the right one waiting.
+	root := slices.MinFunc(claims, func(a, b filehash.Digest) int { return j.tried[a].Compare(j.tried[b]) })
+	if j.tried == nil {
+		j.tried = map[filehash.Digest]time.Time{}
+	}
+	j.tried[root] = time.Now()
 	f := dl.ED3KOpen(w.Hash, root)
 	if f == nil {
 		return time.Now().Add(time.Minute) // stopped, or that root was wrong
@@ -216,7 +224,17 @@ func (e *Engine) download(ctx context.Context, dl Downloads, w download.ED3KWant
 		return time.Now().Add(time.Minute)
 	}
 	in := &counting{ED3KFile: f}
-	err := e.node.Resume(ctx, nil, root, uint64(w.Size), in, f.Unchecked())
+	tryCtx, others := ctx, len(claims) > 1
+	if others {
+		limit := tryUnproven
+		if f.Proven() {
+			limit = tryProven
+		}
+		var cancel context.CancelFunc
+		tryCtx, cancel = context.WithTimeout(ctx, limit)
+		defer cancel()
+	}
+	err := e.node.Resume(tryCtx, nil, root, uint64(w.Size), in, f.Unchecked())
 	if err == nil {
 		err = f.Complete(ctx)
 	}
@@ -228,6 +246,9 @@ func (e *Engine) download(ctx context.Context, dl Downloads, w download.ED3KWant
 		e.pairs.drop(w.Hash, w.Size, root)
 		e.cfg.Log("%s: the ed3k file named for it is another file; not used any more", w.Name)
 		return time.Now().Add(time.Minute)
+	case others && ctx.Err() == nil:
+		e.cfg.Debug("ed3k: %s: %v; trying another root", w.Name, err)
+		return time.Now().Add(min(retryAfter, time.Minute))
 	case errors.As(err, &kept):
 		return later(time.Now().Add(retryAfter), kept.Retry)
 	case ctx.Err() == nil:
@@ -236,7 +257,6 @@ func (e *Engine) download(ctx context.Context, dl Downloads, w download.ED3KWant
 			return time.Now().Add(min(retryAfter, time.Minute)) // it goes on
 		}
 	}
-	j.claim++ // it brought nothing: another root next, if one is known
 	return time.Now().Add(retryAfter)
 }
 

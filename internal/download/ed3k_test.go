@@ -2,6 +2,7 @@ package download
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
@@ -470,4 +471,182 @@ func TestRootKept(t *testing.T) {
 	if m.ED3KOpen(h, [32]byte{4}) != nil {
 		t.Fatal("a false root is taken again after a restart")
 	}
+}
+
+// Third review, 3: killed at any moment, MyMule loses nothing of the parts
+// that just went into the download.
+func TestED3KSurvivesKill(t *testing.T) {
+	data := random(3*ed2k.PartSize + 5)
+	m, h, set, done := ed3kManager(t, data)
+	fetch(t, m, h, [32]byte{1}, data, 80)
+	pf := m.files[h].pf
+	if err := pf.Save(); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := pf.Progress()
+	state, _ := os.ReadFile(pf.metaPath)
+	pf.SetHashSet(set)
+	if pf.settleSides(func() bool { return false }); !pf.verified[0] || !pf.verified[1] {
+		t.Fatal("nothing settled")
+	}
+	pf.mu.Lock()
+	pf.dirty = false // killed: neither saved nor tidied
+	pf.mu.Unlock()
+	pf.Close()
+	os.WriteFile(pf.metaPath, state, 0o600)
+	pf = reopen(t, m, h)
+	if now, _ := pf.Progress(); now < before {
+		t.Fatalf("lost: %d of %d bytes left", now, before)
+	}
+	pf.SetHashSet(set)
+	pf.settleSides(func() bool { return false })
+	if err := pf.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(pf.sidePath(pf.sides[0], 0)); !errors.Is(err, os.ErrNotExist) || !pf.sides[0].good {
+		t.Fatal("the part stays beside the download:", err)
+	}
+	if _, err := fetch(t, m, h, [32]byte{1}, data, 1000); err != nil {
+		t.Fatal(err)
+	}
+	finished(t, m, done, data)
+}
+
+// Third review, 2: a false root that never makes a part whole is found out by
+// a part eD2K verified, and cannot take much disk before.
+func TestFalseRootsDisk(t *testing.T) {
+	data := random(2*ed2k.PartSize + 5)
+	m, h, set, _ := ed3kManager(t, data)
+	pf := m.files[h].pf
+	pf.SetHashSet(set)
+	f := m.ED3KOpen(h, [32]byte{9})
+	if err := putBlocks(t, f, random(int64(len(data))), 0, 30*b3Block); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	peerFills(t, pf, "p", []bool{true, false, false}, data, 1000)
+	if err := pf.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if !pf.BadRoot([32]byte{9}) || len(pf.sides) != 0 {
+		t.Fatal("still trusted")
+	}
+	f = m.ED3KOpen(h, [32]byte{8})
+	putBlocks(t, f, random(int64(len(data))), int(ed2k.PartSize)/b3Block*b3Block+b3Block, len(data)-3*b3Block)
+	pf.freeSides()
+	if len(pf.sides) != 0 {
+		t.Fatal("kept on a full disk")
+	}
+	if _, err := f.WriteAt(data[:b3Block], 0); err == nil {
+		t.Fatal("still filled")
+	}
+	f.Close()
+}
+
+func TestUnsettledLimit(t *testing.T) {
+	const parts = 20
+	hash := ed2k.Hash{1}
+	pf, err := create(t.TempDir(), ed2k.Link{Name: "f", Size: parts * ed2k.PartSize, Hash: hash}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pf.Close()
+	pf.hashSet = make([]ed2k.Hash, parts+1)
+	s := pf.openSide([32]byte{1})
+	block := make([]byte, b3Block)
+	written := int64(0)
+	for off := int64(0); off+b3Block <= pf.Size; off += b3Block {
+		if off%ed2k.PartSize < b3Block {
+			continue // no part gets whole
+		}
+		if _, err = pf.writeSide(s, block, off); err != nil {
+			break
+		}
+		written += b3Block
+	}
+	if !errors.Is(err, errNoWholePart) || written > maxUnsettled+b3Block || len(pf.sides) != 0 {
+		t.Fatal(err, written, len(pf.sides))
+	}
+}
+
+// Third review, 5: a verified part damaged while MyMule was stopped is got
+// again, and costs no root.
+func TestDamagedPartKeepsRoot(t *testing.T) {
+	data := random(ed2k.PartSize + 1<<20)
+	m, h, set, done := ed3kManager(t, data)
+	pf := m.files[h].pf
+	pf.SetHashSet(set)
+	peerFills(t, pf, "p", []bool{true, false}, data, 1000)
+	pf.Close()
+	b, _ := os.ReadFile(pf.dataPath)
+	b[7]++
+	os.WriteFile(pf.dataPath, b, 0o600)
+	pf = reopen(t, m, h)
+	for range 2 {
+		if _, err := fetch(t, m, h, [32]byte{1}, data, 1000); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if pf.BadRoot([32]byte{1}) {
+		t.Fatal("the root was blamed")
+	}
+	finished(t, m, done, data)
+}
+
+// Third review, 6: only data makes room among the roots, not a mere claim.
+func TestClaimCostsNoData(t *testing.T) {
+	data := random(5 << 20)
+	m, h, _, _ := ed3kManager(t, data)
+	pf := m.files[h].pf
+	for i := range maxSides {
+		f := m.ED3KOpen(h, [32]byte{byte(i + 1)})
+		putBlocks(t, f, data, 0, (i+1)*b3Block)
+		f.Close()
+	}
+	f := m.ED3KOpen(h, [32]byte{99})
+	if len(pf.SideRoots()) != maxSides+1 {
+		t.Fatal(pf.SideRoots())
+	}
+	putBlocks(t, f, data, 0, b3Block)
+	f.Close()
+	if roots := pf.SideRoots(); len(roots) != maxSides || roots[0] != [32]byte{maxSides} {
+		t.Fatal(roots)
+	}
+}
+
+// Second review, F: a try cancelled while the hash set comes leaves nothing
+// that later checks do not finish.
+func TestCompleteCancelled(t *testing.T) {
+	data := random(3*ed2k.PartSize + 5)
+	m, h, set, done := ed3kManager(t, data)
+	pf := m.files[h].pf
+	f := m.ED3KOpen(h, [32]byte{1})
+	if err := putBlocks(t, f, data, 0, len(data)); err != nil {
+		t.Fatal(err)
+	}
+	ctx := &cancelledLater{Context: t.Context(), at: func() { pf.SetHashSet(set) }}
+	if err := f.Complete(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	f.Close()
+	if got, err := fetch(t, m, h, [32]byte{1}, data, 1000); err != nil || got != 0 {
+		t.Fatal(got, err)
+	}
+	finished(t, m, done, data)
+}
+
+type cancelledLater struct {
+	context.Context
+	n  int
+	at func()
+}
+
+func (c *cancelledLater) Err() error {
+	if c.n++; c.n < 3 {
+		return nil
+	}
+	if c.n == 3 {
+		c.at()
+	}
+	return context.Canceled
 }

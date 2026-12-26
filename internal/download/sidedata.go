@@ -28,9 +28,17 @@ import (
 var ErrPairFalse = errors.New("the ed3k file is not the eD2K file")
 
 const (
-	maxSides    = 4 // roots of one download with data beside it
+	maxSides    = 3 // roots of one download with data beside it
 	maxBadRoots = 32
 	sideSuffix  = ".ed3k" // of the folder with the data
+
+	// While the eD2K hashes are known, whole parts do not stay here. A root
+	// that proved nothing yet may leave this much, or a quarter of the file,
+	// in parts that never get whole; then its data goes.
+	maxUnsettled = 128 << 20
+	// saveParts is how many parts go into the download before its state is
+	// saved, which is when they are deleted here.
+	saveParts = 16
 )
 
 // A side is the data of one root. PartFile.mu protects it.
@@ -40,11 +48,13 @@ type side struct {
 	now  RangeSet // of have: written in this run, so surely what matched
 	busy map[int]bool
 	open bool // in use by a job
+	good bool // a part of it had the eD2K hash too
 }
 
 type sideMeta struct {
 	Root string     `json:"root"`
 	Have [][2]int64 `json:"have"`
+	Good bool       `json:"good,omitempty"`
 }
 
 // Root returns the BLAKE3 root that came with the link, if any.
@@ -79,7 +89,7 @@ func (pf *PartFile) BadRoot(root [32]byte) bool {
 }
 
 // openSide returns the data of root, to be filled; nil for a root found to be
-// another file's. Of too many roots, the one with least data makes room.
+// another file's.
 func (pf *PartFile) openSide(root [32]byte) *side {
 	pf.mu.Lock()
 	defer pf.mu.Unlock()
@@ -88,18 +98,6 @@ func (pf *PartFile) openSide(root [32]byte) *side {
 	}
 	s := pf.sideLocked(root)
 	if s == nil {
-		if len(pf.sides) >= maxSides {
-			var least *side
-			for _, o := range pf.sides {
-				if !o.open && (least == nil || o.have.Total() < least.have.Total()) {
-					least = o
-				}
-			}
-			if least == nil {
-				return nil
-			}
-			pf.removeSideLocked(least)
-		}
 		s = &side{root: root, busy: map[int]bool{}}
 		pf.sides = append(pf.sides, s)
 	}
@@ -107,12 +105,148 @@ func (pf *PartFile) openSide(root [32]byte) *side {
 	return s
 }
 
+// makeRoomLocked is called before the first data of s: of too many roots with
+// data, one that proved nothing goes first, then the one with least.
+func (pf *PartFile) makeRoomLocked(s *side) {
+	for {
+		n, worst := 0, (*side)(nil)
+		for _, o := range pf.sides {
+			if o == s || len(o.have) == 0 {
+				continue
+			}
+			n++
+			if worst == nil || worst.good && !o.good || worst.good == o.good && o.have.Total() < worst.have.Total() {
+				worst = o
+			}
+		}
+		if n < maxSides {
+			return
+		}
+		pf.removeSideLocked(worst)
+	}
+}
+
+// freeSides gives up, on a nearly full disk, data of roots that proved
+// nothing: all of it when eD2K's hashes are known (it is in parts that are
+// not whole), else all but the root with most.
+func (pf *PartFile) freeSides() {
+	pf.mu.Lock()
+	defer pf.mu.Unlock()
+	var keep *side
+	for _, s := range pf.sides {
+		if keep == nil || s.good && !keep.good || s.good == keep.good && s.have.Total() > keep.have.Total() {
+			keep = s
+		}
+	}
+	for _, s := range append([]*side(nil), pf.sides...) {
+		if !s.good && (s != keep || pf.hashSet != nil || pf.rootIsPartHash()) {
+			pf.removeSideLocked(s)
+		}
+	}
+}
+
+// unsettledLocked is how much s has in parts that are not verified.
+func (pf *PartFile) unsettledLocked(s *side) int64 {
+	n := s.have.Total()
+	for p, ok := range pf.verified {
+		if ok {
+			n -= s.have.Covered(pf.partRange(p))
+		}
+	}
+	return n
+}
+
+// ---- parts that are in the download ----
+//
+// What is here of a verified part is deleted only when the saved state says
+// that the part is verified: a crash then loses nothing. Before, it is
+// compared with the part: a root whose data differs is another file's.
+
+type sidePart struct {
+	s *side
+	p int
+}
+
+func (pf *PartFile) settledLocked() (out []sidePart) {
+	for _, s := range pf.sides {
+		for p, ok := range pf.verified {
+			if ok && !s.busy[p] && s.have.Covered(pf.partRange(p)) > 0 {
+				out = append(out, sidePart{s, p})
+			}
+		}
+	}
+	return out
+}
+
+// tidySides is called after a save, with what was settledLocked in it.
+func (pf *PartFile) tidySides(parts []sidePart) {
+	for _, x := range parts {
+		pr := pf.partRange(x.p)
+		pf.mu.Lock()
+		if pf.sideLocked(x.s.root) != x.s || !pf.verified[x.p] {
+			pf.mu.Unlock()
+			continue
+		}
+		f, path := pf.f, pf.sidePath(x.s, x.p)
+		var ranges []Range
+		if pf.checked[x.p] && f != nil {
+			for _, r := range x.s.now {
+				if r = (Range{max(r.Start, pr.Start), min(r.End, pr.End)}); r.Len() > 0 {
+					ranges = append(ranges, r)
+				}
+			}
+		}
+		pf.mu.Unlock()
+		same, known := sameData(f, path, pr.Start, ranges)
+		pf.mu.Lock()
+		if pf.sideLocked(x.s.root) == x.s {
+			if known && !same {
+				pf.sideFalseLocked(x.s)
+			} else {
+				x.s.good = x.s.good || known
+				pf.clearSideLocked(x.s, x.p)
+			}
+		}
+		pf.mu.Unlock()
+	}
+}
+
+// sameData compares ranges of f with the file at path, whose first byte is at
+// start in f. known is false when there was nothing, or it cannot be read.
+func sameData(f *os.File, path string, start int64, ranges []Range) (same, known bool) {
+	if len(ranges) == 0 {
+		return false, false
+	}
+	g, err := openRegular(path, os.O_RDONLY, false)
+	if err != nil {
+		return false, false
+	}
+	defer g.Close()
+	a, b := make([]byte, 64<<10), make([]byte, 64<<10)
+	for _, r := range ranges {
+		for pos := r.Start; pos < r.End; {
+			n := min(int64(len(a)), r.End-pos)
+			if _, err := f.ReadAt(a[:n], pos); err != nil {
+				return false, false
+			}
+			if _, err := g.ReadAt(b[:n], pos-start); err != nil {
+				return false, false
+			}
+			if string(a[:n]) != string(b[:n]) {
+				return false, true
+			}
+			pos += n
+		}
+	}
+	return true, true
+}
+
 // closeSide ends the use of s. Without data it was a mere claim.
 func (pf *PartFile) closeSide(s *side) {
 	pf.mu.Lock()
 	defer pf.mu.Unlock()
 	s.open = false
-	if len(s.have) == 0 {
+	if len(s.have) == 0 && !s.good {
 		pf.removeSideLocked(s)
 	}
 }
@@ -181,10 +315,10 @@ func (pf *PartFile) sidePath(s *side, p int) string {
 
 func (pf *PartFile) sidesMetaLocked() (out []sideMeta) {
 	for _, s := range pf.sides {
-		if len(s.have) == 0 {
+		if len(s.have) == 0 && !s.good {
 			continue
 		}
-		m := sideMeta{Root: hex.EncodeToString(s.root[:])}
+		m := sideMeta{Root: hex.EncodeToString(s.root[:]), Good: s.good}
 		for _, r := range s.have {
 			m.Have = append(m.Have, [2]int64{r.Start, r.End})
 		}
@@ -212,18 +346,21 @@ func (pf *PartFile) loadSides(m *partMeta) {
 		if !ok || pf.badRoots[root] || pf.sideLocked(root) != nil || len(pf.sides) >= maxSides {
 			continue
 		}
-		s := &side{root: root, busy: map[int]bool{}}
+		s := &side{root: root, busy: map[int]bool{}, good: sm.Good}
 		for _, r := range sm.Have {
 			if r[0] >= 0 && r[1] > r[0] && r[0] < pf.Size {
 				s.have.Add(Range{r[0], min(r[1], pf.Size)})
 			}
 		}
 		for p := range pf.verified {
-			if _, err := os.Lstat(pf.sidePath(s, p)); err != nil || pf.verified[p] {
+			if pf.verified[p] {
+				os.Remove(pf.sidePath(s, p)) // left by a crash
+			}
+			if _, err := os.Lstat(pf.sidePath(s, p)); err != nil {
 				s.have.Remove(pf.partRange(p))
 			}
 		}
-		if len(s.have) > 0 {
+		if len(s.have) > 0 || s.good {
 			pf.sides = append(pf.sides, s)
 		}
 	}
@@ -314,11 +451,21 @@ func (pf *PartFile) writeSide(s *side, b []byte, off int64) (fresh int64, err er
 				// Right under the eD2K hash. If this is something else, the
 				// two hashes are of two files.
 				have := make([]byte, len(piece))
-				if _, err := pf.f.ReadAt(have, r.Start); err == nil && string(have) != string(piece) {
+				_, rerr := pf.f.ReadAt(have, r.Start)
+				if rerr != nil || string(have) == string(piece) {
+					s.good = s.good || rerr == nil
+					return nil
+				}
+				// Verified in this run, or only as the state file says?
+				if ok, _ := pf.checkPartLocked(p); ok {
 					pf.sideFalseLocked(s)
 					return ErrPairFalse
 				}
-				return nil
+				pf.verified[p], pf.checked[p] = false, false
+				pf.restartPartLocked(p) // damaged on the disk
+			}
+			if len(s.have) == 0 {
+				pf.makeRoomLocked(s)
 			}
 			if err := os.MkdirAll(pf.sideDir(s), 0o700); err != nil {
 				return err
@@ -347,8 +494,19 @@ func (pf *PartFile) writeSide(s *side, b []byte, off int64) (fresh int64, err er
 	if err != nil {
 		return fresh, err
 	}
-	return fresh, partsOf(off, off+int64(len(b)), func(p int) error { return pf.settle(s, p) })
+	if err := partsOf(off, off+int64(len(b)), func(p int) error { return pf.settle(s, p) }); err != nil {
+		return fresh, err
+	}
+	pf.mu.Lock()
+	defer pf.mu.Unlock()
+	if limit := max(maxUnsettled, pf.Size/4); !s.good && (pf.hashSet != nil || pf.rootIsPartHash()) && s.have.Total() > limit && pf.unsettledLocked(s) > limit {
+		pf.removeSideLocked(s)
+		return fresh, errNoWholePart
+	}
+	return fresh, nil
 }
+
+var errNoWholePart = errors.New("much ed3k data and not one whole part: given up")
 
 // partsOf calls f for each part of off to end.
 func partsOf(off, end int64, f func(p int) error) error {
@@ -391,11 +549,11 @@ func (pf *PartFile) settle(s *side, p int) error {
 	defer pf.mu.Unlock()
 	delete(s.busy, p)
 	switch {
-	case pf.verified[p]:
-		pf.clearSideLocked(s, p)
-		return nil
 	case h == want:
-		return err // the part stays here, for another try
+		s.good = s.good || err == nil
+		return err // it stays here until the state is saved, or for another try
+	case pf.verified[p]:
+		return nil // tidySides compares it
 	case err == nil && sure:
 		pf.sideFalseLocked(s)
 		return ErrPairFalse
@@ -484,35 +642,51 @@ func copyPart(dst *os.File, off int64, path string, n int64) (h ed2k.Hash, err e
 
 // settleSides checks the whole parts there are of every root, as when the
 // hash set just came. It reports whether the download is complete.
-func (pf *PartFile) settleSides() bool {
+// It ends early when stop says so.
+func (pf *PartFile) settleSides(stop func() bool) bool {
 	pf.mu.Lock()
 	sides := append([]*side(nil), pf.sides...)
 	pf.mu.Unlock()
 	for _, s := range sides {
-		for p := range pf.verified {
-			if pf.settle(s, p) != nil {
-				break
+		pf.settleAll(s, func() error {
+			if stop() {
+				return context.Canceled
+			}
+			return nil
+		})
+	}
+	return pf.Complete()
+}
+
+// settleAll settles every part of s, and saves the state now and then: the
+// disk then never holds much of the file twice.
+func (pf *PartFile) settleAll(s *side, stop func() error) error {
+	for p := range pf.verified {
+		if err := stop(); err != nil {
+			return err
+		}
+		if err := pf.settle(s, p); err != nil {
+			return err
+		}
+		if p%saveParts == saveParts-1 {
+			pf.mu.Lock()
+			n := len(pf.settledLocked())
+			pf.mu.Unlock()
+			if n >= saveParts/2 {
+				if err := pf.Save(); err != nil {
+					return err
+				}
 			}
 		}
 	}
-	return pf.Complete()
+	return nil
 }
 
 // completeSide is settle for all of s. If no eD2K peer gave the hash set, it is
 // made from s once that is whole: with the right data it must give the
 // eD2K hash.
 func (pf *PartFile) completeSide(ctx context.Context, s *side) error {
-	settle := func() error {
-		for p := range pf.verified {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if err := pf.settle(s, p); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
+	settle := func() error { return pf.settleAll(s, ctx.Err) }
 	pf.mu.Lock()
 	derive := pf.f != nil && pf.sideLocked(s.root) == s && pf.hashSet == nil && !pf.rootIsPartHash() && s.have.Contains(Range{0, pf.Size})
 	pf.mu.Unlock()

@@ -336,3 +336,31 @@ func TestEMuleSecurityOnly(t *testing.T) {
 		t.Fatal(s.EMuleSecurityOnly, err)
 	}
 }
+
+// After a failed update the version before must read mymule.conf again: what
+// the new one added goes, what the user changed meanwhile stays.
+func TestUndoAddedSettings(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("MYMULE_HOME", dir)
+	p := filepath.Join(dir, "mymule.conf")
+	old := "port = 1234\napi_key = example-key-0123456789\n\n" + addedMark + "\n\nkad = true\n"
+	os.WriteFile(p, []byte(old), 0o600)
+	if _, err := LoadSettings(); err != nil {
+		t.Fatal(err)
+	}
+	added, _ := os.ReadFile(p)
+	if !strings.Contains(string(added), "\ned3k = true") {
+		t.Fatal("nothing added")
+	}
+	os.WriteFile(p, []byte(strings.Replace(string(added), "port = 1234", "port = 4321", 1)), 0o600)
+	if err := UndoAddedSettings(); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := os.ReadFile(p)
+	if want := strings.Replace(old, "1234", "4321", 1); string(got) != want {
+		t.Fatalf("got %q\nwant %q", got, want)
+	}
+	if err := UndoAddedSettings(); err != nil {
+		t.Fatal("twice:", err)
+	}
+}

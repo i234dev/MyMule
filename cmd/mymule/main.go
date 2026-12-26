@@ -157,6 +157,9 @@ func run() {
 				}
 				if rolledBack {
 					logf("MyMule %s failed to start repeatedly; restarting the previous version", version)
+					if err := config.UndoAddedSettings(); err != nil {
+						logf("taking out the settings added by %s: %v", version, err)
+					}
 					restartPath = daemonExe
 					return
 				}

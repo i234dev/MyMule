@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -339,7 +340,9 @@ func LoadSettings() (Settings, error) {
 			if !strings.HasSuffix(text, "\n") {
 				text += "\n"
 			}
-			text += "\n# --- settings added by a newer MyMule version ---\n" + add.String()
+			// What was there before, for UndoAddedSettings.
+			fsutil.WriteFile(p+beforeSuffix, data, 0o600)
+			text += "\n" + addedMark + "\n" + add.String()
 			changed = true
 		}
 		if changed {
@@ -389,6 +392,44 @@ func applyEnv(s *Settings, lookup func(string) (string, bool)) error {
 		}
 	}
 	return nil
+}
+
+// addedMark heads the settings a newer version adds to mymule.conf, and
+// beforeSuffix names the copy of the file as it was before the last time.
+const (
+	addedMark    = "# --- settings added by a newer MyMule version ---"
+	beforeSuffix = ".before"
+)
+
+// UndoAddedSettings takes out of mymule.conf the settings this version added
+// to it last. It is for going back to the version before after a failed
+// update: that one refuses to start with settings it does not know. Other
+// changes made since stay.
+func UndoAddedSettings() error {
+	p, err := SettingsPath()
+	if err != nil {
+		return err
+	}
+	before, err := os.ReadFile(p + beforeSuffix)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil // it added none
+	}
+	if err != nil {
+		return err
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return err
+	}
+	sections := strings.Split(string(data), addedMark)
+	keep := strings.Count(string(before), addedMark) + 1
+	if len(sections) > keep {
+		text := strings.TrimRight(strings.Join(sections[:keep], addedMark), "\n") + "\n"
+		if err := fsutil.WriteFile(p, []byte(text), 0o600); err != nil {
+			return err
+		}
+	}
+	return os.Remove(p + beforeSuffix)
 }
 
 var emptyKeyLine = regexp.MustCompile(`(?m)^(\s*)api_key\s*=\s*"?"?\s*$`)

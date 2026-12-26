@@ -31,6 +31,7 @@ type Status struct {
 	Upload *upload.Status        `json:"upload,omitempty"`
 	Shared *share.Status         `json:"shared,omitempty"`
 	Kad    *KadInfo              `json:"kad,omitempty"`
+	ED3K   *download.ED3KStatus  `json:"ed3k,omitempty"`
 	Totals *stats.Totals         `json:"totals,omitempty"`
 	Router *RouterInfo           `json:"router,omitempty"` // nil: upnp off
 }

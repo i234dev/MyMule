@@ -30,5 +30,6 @@ services:
       - ./downloads:/downloads # finished files; partial ones in downloads/incomplete
     ports:
       - "4662:4662/tcp"        # peers: forward it in your router for HighID
+      - "4662:4662/udp"        # ed3k: the same number, UDP; forward it too
       - "4672:4672/udp"        # Kad: forward it in your router too
       - "127.0.0.1:4711:4711/tcp" # web interface and API: this computer only (see above)

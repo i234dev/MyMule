@@ -35,6 +35,7 @@
     <div class="chips">
       <button id="chip-server" class="chip chip-button" type="button"></button>
       <span id="chip-kad" class="chip" title="" hidden></span>
+      <span id="chip-ed3k" class="chip" title="" hidden></span>
       <span id="chip-router" class="chip" title="" hidden></span>
       <span id="chip-down" class="chip" title=""></span>
       <span id="chip-up" class="chip" title=""></span>
@@ -59,7 +60,7 @@
   <main>
     <section id="tab-downloads" class="tab">
       <form id="add-form" class="card row-form">
-        <input id="add-links" type="text" data-tp="add.placeholder" placeholder="Paste ed2k:// links here" autocomplete="off">
+        <input id="add-links" type="text" data-tp="add.placeholder" placeholder="Paste ed2k:// or ed3k: links here" autocomplete="off">
         <select id="add-cat" class="cat-pick" hidden aria-label="Category"></select>
         <button type="submit" class="primary" data-t="add.submit">Add</button>
         <button type="button" id="add-collection" class="ghost" data-t="add.file">Collection…</button>

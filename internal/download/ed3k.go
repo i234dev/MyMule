@@ -1,9 +1,12 @@
 package download
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
+	"strings"
 	"time"
 
 	"mymule/internal/ed2k"
@@ -362,3 +365,72 @@ func (m *Manager) ED3KRunning(h ed2k.Hash) bool {
 
 // ThrottleDownload waits for the download limit, for n bytes received.
 func (m *Manager) ThrottleDownload(n int) { m.dlLimit.Wait(n) }
+
+// ED3KStatus is the state of ed3k for the status pages.
+type ED3KStatus struct {
+	Error     string `json:"error,omitempty"` // why it does not run although it is on
+	ID        string `json:"id"`
+	Port      uint16 `json:"port"`
+	Contacts  int    `json:"contacts"`          // nodes known
+	Open      bool   `json:"open"`              // others can connect to us
+	Shared    int    `json:"shared"`            // files shared on ed3k
+	ToHash    int    `json:"to_hash"`           // files still to be read once for ed3k
+	Hashing   string `json:"hashing,omitempty"` // the one being read
+	Downloads int    `json:"downloads"`         // downloads getting data, or waiting for it
+	Sent      int64  `json:"sent"`              // bytes since start
+	Received  int64  `json:"received"`
+	// Link is our ed3k:node link, for others to join through; empty while
+	// nobody can connect to us.
+	Link string `json:"link,omitempty"`
+}
+
+// Summary is a one-line description: "12 nodes, open, 340 files shared".
+func (s *ED3KStatus) Summary() string {
+	switch {
+	case s == nil:
+		return "off"
+	case s.Error != "":
+		return "not running: " + s.Error
+	case s.Contacts == 0:
+		return "looking for other nodes"
+	}
+	state := "not reachable from outside"
+	if s.Open {
+		state = "open"
+	}
+	out := fmt.Sprintf("%d nodes, %s, %d files shared", s.Contacts, state, s.Shared)
+	if s.ToHash > 0 {
+		out += fmt.Sprintf(" (%d to be read)", s.ToHash)
+	}
+	return out
+}
+
+// ED3KStatus returns the state of ed3k, nil when it is off.
+func (m *Manager) ED3KStatus() *ED3KStatus {
+	if m.cfg.ED3KProblem != "" {
+		return &ED3KStatus{Error: m.cfg.ED3KProblem}
+	}
+	if m.cfg.ED3KStatus == nil {
+		return nil
+	}
+	s := m.cfg.ED3KStatus()
+	return &s
+}
+
+// ErrED3KOff is returned for an ed3k:node link when ed3k does not run.
+var ErrED3KOff = errors.New("ed3k is not running")
+
+// IsNodeLink reports whether link is an ed3k:node link (AddNodeLink).
+func IsNodeLink(link string) bool {
+	const prefix = "ed3k:node?"
+	link = strings.TrimSpace(link)
+	return len(link) > len(prefix) && strings.EqualFold(link[:len(prefix)], prefix)
+}
+
+// AddNodeLink joins ed3k through the node of an ed3k:node link.
+func (m *Manager) AddNodeLink(ctx context.Context, link string) error {
+	if m.cfg.ED3KAddNode == nil {
+		return ErrED3KOff
+	}
+	return m.cfg.ED3KAddNode(ctx, strings.TrimSpace(link))
+}

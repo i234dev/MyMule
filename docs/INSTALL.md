@@ -42,7 +42,7 @@ files go to `downloads/`, partial ones to `downloads/incomplete/`.
 Without Compose, the same in one command:
 
 ```sh
-docker run -d --name mymule --restart unless-stopped   -e PUID=1000 -e PGID=1000 -e TZ=Etc/UTC   -v ./config:/config -v ./downloads:/downloads   -p 4662:4662/tcp -p 4672:4672/udp -p 127.0.0.1:4711:4711/tcp   ghcr.io/i234dev/mymule:latest
+docker run -d --name mymule --restart unless-stopped   -e PUID=1000 -e PGID=1000 -e TZ=Etc/UTC   -v ./config:/config -v ./downloads:/downloads   -p 4662:4662/tcp -p 4662:4662/udp -p 4672:4672/udp -p 127.0.0.1:4711:4711/tcp   ghcr.io/i234dev/mymule:latest
 ```
 
 - **Which user**: MyMule never runs as root. `PUID` and `PGID` are the user
@@ -55,7 +55,7 @@ docker run -d --name mymule --restart unless-stopped   -e PUID=1000 -e PGID=1000
   (`MYMULE_WEB_UI=true`, `MYMULE_API_LISTEN=0.0.0.0:4711`).
 - **Commands**: `docker exec mymule mymule status`, `docker logs mymule`
   for the log. Commands run as the `PUID` user even from `docker exec`.
-- **HighID**: forward ports 4662 (TCP) and 4672 (UDP) in your router to
+- **HighID**: forward ports 4662 (TCP and, for ed3k, UDP) and 4672 (UDP) in your router to
   the computer running Docker.
 - **Web interface from other devices**: port 4711 (the web interface and
   the API) is published on `127.0.0.1` only. To open it from your phone

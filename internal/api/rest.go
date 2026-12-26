@@ -190,6 +190,7 @@ type RDownload struct {
 	Stream      string  `json:"stream,omitempty"`   // address to watch it (see docs/API.md)
 	Category    string  `json:"category,omitempty"` // the category it goes to
 	Media       bool    `json:"media,omitempty"`    // a movie or episode (goes to the library)
+	ED3K        bool    `json:"ed3k,omitempty"`     // ed3k looks for its data or brings it, too
 }
 
 // priorityNames are the API's names of download priorities.
@@ -216,17 +217,18 @@ type RServer struct {
 
 // RStatus is the reply to GET /api/v1/status.
 type RStatus struct {
-	Version       string          `json:"version"`
-	Server        RServer         `json:"server"`
-	DownloadSpeed float64         `json:"download_speed"`
-	Downloads     []RDownload     `json:"downloads"`
-	Upload        *upload.Status  `json:"upload,omitempty"`
-	Shared        *share.Status   `json:"shared,omitempty"`
-	Kad           *KadInfo        `json:"kad,omitempty"`
-	Totals        *stats.Totals   `json:"totals,omitempty"` // all time
-	Router        *RouterInfo     `json:"router,omitempty"` // ports opened on the router; absent: upnp off
-	Update        *update.Release `json:"update,omitempty"` // a newer MyMule that is out
-	Updater       *update.State   `json:"updater,omitempty"`
+	Version       string               `json:"version"`
+	Server        RServer              `json:"server"`
+	DownloadSpeed float64              `json:"download_speed"`
+	Downloads     []RDownload          `json:"downloads"`
+	Upload        *upload.Status       `json:"upload,omitempty"`
+	Shared        *share.Status        `json:"shared,omitempty"`
+	Kad           *KadInfo             `json:"kad,omitempty"`
+	ED3K          *download.ED3KStatus `json:"ed3k,omitempty"`
+	Totals        *stats.Totals        `json:"totals,omitempty"` // all time
+	Router        *RouterInfo          `json:"router,omitempty"` // ports opened on the router; absent: upnp off
+	Update        *update.Release      `json:"update,omitempty"` // a newer MyMule that is out
+	Updater       *update.State        `json:"updater,omitempty"`
 	// DiskLow: downloads are stopped because the disk of partial
 	// downloads is nearly full (free: bytes left).
 	DiskLow *DiskLow `json:"disk_low,omitempty"`
@@ -238,7 +240,7 @@ func ToRDownload(f download.FileStatus) RDownload {
 		Hash: f.Hash.String(), Name: f.Name, Size: f.Size, Done: f.Done, Speed: f.Speed, ETA: -1,
 		Sources: f.Sources, Downloading: f.Downloading, Queued: f.Queued, BestRank: f.BestRank,
 		Path: f.Path, Link: ed2k.Link{Name: f.Name, Size: f.Size, Hash: f.Hash}.String(),
-		Priority: priorityNames[f.Priority], Preview: f.Preview, Playable: f.Playable,
+		Priority: priorityNames[f.Priority], Preview: f.Preview, Playable: f.Playable, ED3K: f.ED3K,
 	}
 	if f.Size > 0 {
 		d.Progress = float64(f.Done) / float64(f.Size)
@@ -278,6 +280,7 @@ func (r *REST) getStatus(w http.ResponseWriter, req *http.Request) {
 	}
 	st.Upload, st.Shared = r.m.SharingStatus()
 	st.Kad = KadInfoOf(r.m.KadStatus(), r.m.KadProblem())
+	st.ED3K = r.m.ED3KStatus()
 	st.Totals = r.m.Totals()
 	st.Router = RouterInfoOf(r.m.Router())
 	if r.newer != nil {
@@ -364,6 +367,10 @@ func (r *REST) addDownloads(w http.ResponseWriter, req *http.Request) {
 	}
 	resp := AddResponse{Added: []string{}}
 	for _, l := range ar.Links {
+		if download.IsNodeLink(l) {
+			addNode(req.Context(), r.m, l, &resp)
+			continue
+		}
 		link, err := ed2k.ParseLink(l)
 		if err == nil {
 			err = r.m.AddLink(link, ar.Sources...)

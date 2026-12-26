@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"mymule/internal/ed2k"
 	"mymule/internal/fsutil"
@@ -58,7 +59,9 @@ func Path(name string) (string, error) {
 // UserHash loads our persistent 16-byte user hash, generating it on first use.
 // Bytes 5 and 14 are set to 14 and 111, which is how eMule-compatible
 // clients mark their hashes.
-func UserHash() (ed2k.Hash, error) {
+//
+// derive, when set, gives the hash of a new installation; else it is random.
+func UserHash(derive func() (ed2k.Hash, error)) (ed2k.Hash, error) {
 	var h ed2k.Hash
 	p, err := Path("userhash.dat")
 	if err != nil {
@@ -68,14 +71,35 @@ func UserHash() (ed2k.Hash, error) {
 		copy(h[:], b)
 		return h, nil
 	}
-	if _, err := rand.Read(h[:]); err != nil {
-		return h, err
+	if derive != nil {
+		if h, err = derive(); err != nil {
+			return h, err
+		}
+	} else {
+		if _, err := rand.Read(h[:]); err != nil {
+			return h, err
+		}
+		h[5], h[14] = 14, 111
 	}
-	h[5], h[14] = 14, 111
 	if err := fsutil.WriteFile(p, h[:], 0o600); err != nil {
 		return h, fmt.Errorf("saving user hash: %w", err)
 	}
 	return h, nil
+}
+
+// ReplaceUserHash makes h our user hash from now on. The one before is kept in
+// userhash.old.
+func ReplaceUserHash(h ed2k.Hash) error {
+	p, err := Path("userhash.dat")
+	if err != nil {
+		return err
+	}
+	if old, err := os.ReadFile(p); err == nil {
+		if err := fsutil.WriteFile(strings.TrimSuffix(p, ".dat")+".old", old, 0o600); err != nil {
+			return err
+		}
+	}
+	return fsutil.WriteFile(p, h[:], 0o600)
 }
 
 // SigningKey derives the key that signs web sessions and Torznab links

@@ -6,6 +6,7 @@ networks, and what it does to stay safe among strangers.
 - [mymule.conf](#mymuleconf)
 - [HighID](#highid)
 - [Kad](#kad)
+- [ed3k](#ed3k)
 - [How MyMule works with the eMule network](#how-mymule-works-with-the-emule-network)
 - [Security](#security)
 
@@ -17,6 +18,8 @@ On first run MyMule creates `mymule.conf` next to the executable:
 port = 4662            # TCP port for peers; forward it in your router for HighID
 kad = true             # Kad network (no servers needed): true or false
 kad_port = 4672        # UDP port for Kad; forward it in your router (UDP) too
+ed3k = true            # ed3k network (UDP, on the number of port): true or false
+ed3k_user_hash = false # true: change to a user hash that tells you speak ed3k (loses credits once)
 upnp = true            # open port and kad_port on the router (UPnP / NAT-PMP); false = by hand
 kad_nodes_url = https://upd.emule-security.org/nodes.dat  # first Kad nodes; empty = only from other clients
 emule_security_only = false  # restrict eD2K servers to the eMule Security list
@@ -130,6 +133,44 @@ as well as the TCP port. Without them Kad still works, behind a firewall:
 other nodes reach you through a "buddy" node, or by asking you to connect
 to them, and MyMule stores nothing for others (it could not be searched).
 `mymule status`, `mymule top` and the web interface show Kad's state.
+
+## ed3k
+
+ed3k is a new network without servers, made for eMule clients
+([specification](https://github.com/ed3k-protocol/ed3k-spec)). MyMule runs
+it beside eD2K and Kad, on by default (`ed3k = true`):
+
+- every connection is encrypted, and each 256 KB of a file is checked as
+  it arrives;
+- searches ask ed3k too, and a download takes data from eD2K and ed3k at
+  the same time. The finished file always has to match its eD2K hash;
+- your shared files are shared there too, under the same upload and
+  download limits. The first time MyMule reads each of them once more, one
+  at a time and slowly, to compute the hash ed3k uses; it keeps it in the
+  `ed3k` folder (about 120 MB for each TB shared);
+- when other users can reach you, MyMule keeps records for the network and
+  answers searches, as in Kad.
+
+**Port.** ed3k uses UDP on the *same number* as `port` (4662). Forward it
+in your router as UDP too; `upnp = true` does it by itself. With Docker,
+publish `4662:4662/udp`. `kad_port` must be another number.
+
+**Joining.** ed3k is young and there are few users yet. MyMule finds them
+through eD2K and Kad users that have it. A friend's `ed3k:node?...` link,
+pasted where links are added, joins at once; yours is in the hint of the
+ed3k chip of the web interface, and in the API, once others can reach you.
+
+**User hash.** New installations take an eD2K user hash that tells others
+they speak ed3k. An existing one keeps its hash, and the credits other
+users give it; `ed3k_user_hash = true` changes it, once, and keeps the old
+one in `userhash.old`. Such a hash links your eD2K and ed3k identities for
+anyone. The identity itself is `ed3k.key`, which backups include.
+
+**Limits for now.** Only complete files are shared on ed3k, not partial
+downloads, and only files that also have an eD2K hash can be downloaded.
+ed3k is still a draft: later versions may change it.
+
+`ed3k = false` turns it off; everything else goes on as before.
 
 ## How MyMule works with the eMule network
 

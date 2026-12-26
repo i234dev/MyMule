@@ -75,6 +75,30 @@ jobs:
           CGO_ENABLED: "1"
         run: go test -race -count=1 -timeout 20m ./...
 
+  # The ed3k module (ed3k/) is nested: ./... from the root does not enter it.
+  # Its race, fuzz and interoperability tests are in ed3k-ci.yml and
+  # ed3k-interop.yml.
+  ed3k:
+    name: Test the ed3k module
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: ed3k
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: ed3k/go.mod
+          cache-dependency-path: ed3k/go.sum
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -count=1 -timeout 15m ./...
+
   vulncheck:
     name: Known vulnerabilities
     runs-on: ubuntu-latest
@@ -89,7 +113,7 @@ jobs:
 
   build:
     name: Build ${{ matrix.goos }}/${{ matrix.goarch }}${{ matrix.goarm && format('v{0}', matrix.goarm) || '' }}
-    needs: [test, race, vulncheck]
+    needs: [test, race, ed3k, vulncheck]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -128,7 +152,7 @@ jobs:
 
           mkdir -p "dist/$name"
           go build -trimpath -ldflags "-s -w -X main.version=${version}" -o "dist/$name/$exe" ./cmd/mymule
-          cp LICENSE README.md "dist/$name/"
+          cp LICENSE THIRD-PARTY-LICENSES.txt README.md "dist/$name/"
 
           cd dist
           if [ "$GOOS" = windows ]; then
@@ -275,7 +299,7 @@ jobs:
   # :latest for pre-releases such as v1.0.0-beta1).
   docker:
     name: Container image
-    needs: [test, race, vulncheck]
+    needs: [test, race, ed3k, vulncheck]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:

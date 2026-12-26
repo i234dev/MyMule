@@ -48,6 +48,8 @@ func TestSettingsParse(t *testing.T) {
 		"# comment",
 		"port = 12345",
 		"kad = false",
+		"ed3k = false",
+		"ed3k_user_hash = true",
 		"kad_port = 5000",
 		"kad_nodes_url = https://example.org/nodes.dat",
 		"server = 192.0.2.10:4661",
@@ -79,7 +81,7 @@ func TestSettingsParse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := Settings{Port: 12345, Kad: false, KadPort: 5000, KadNodesURL: "https://example.org/nodes.dat", UPnP: true, Server: "192.0.2.10:4661", Nick: "tester",
+	want := Settings{Port: 12345, Kad: false, ED3KUserHash: true, KadPort: 5000, KadNodesURL: "https://example.org/nodes.dat", UPnP: true, Server: "192.0.2.10:4661", Nick: "tester",
 		TempDir: filepath.Join(home, "tmp"), DownloadDir: abs, MaxConns: 10, Obfuscation: "required",
 		Sharing: false, ShareDownloads: false, SharedDirs: []string{filepath.Join(home, "isos"), abs},
 		UploadSlots: 5, UploadLimit: 0, APIListen: "0.0.0.0:8080", APIKey: "example-key-0123456789",

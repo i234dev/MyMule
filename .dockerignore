@@ -4,4 +4,7 @@
 !go.sum
 !cmd
 !internal
+!ed3k
+!LICENSE
+!THIRD-PARTY-LICENSES.txt
 !docker

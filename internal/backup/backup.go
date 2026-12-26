@@ -38,6 +38,7 @@ var Files = map[string]int64{
 	"mymule.conf":      1 << 20,
 	"userhash.dat":     1 << 10,
 	"cryptkey.dat":     64 << 10,
+	"ed3k.key":         4 << 10,
 	"kad.dat":          1 << 10,
 	"credits.dat":      64 << 20,
 	"stats.json":       1 << 20,

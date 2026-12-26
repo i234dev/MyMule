@@ -44,7 +44,7 @@ func startPeer(t *testing.T, files map[string][]byte) *peerNode {
 		}
 	}
 	p.lib = share.NewLibrary([]string{p.dir}, filepath.Join(base, "known.json"), nil)
-	key, err := LoadKey(filepath.Join(base, "ed3k"))
+	key, err := LoadKey(filepath.Join(base, "ed3k.key"))
 	if err != nil {
 		t.Fatal(err)
 	}

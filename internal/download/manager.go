@@ -163,6 +163,12 @@ type Config struct {
 	OnPeerSource func(ip net.IP, port uint16, user ed2k.Hash)
 	// ED3KSearch searches ed3k for files, like KadSearch. Nil when it is off.
 	ED3KSearch func(ctx context.Context, q server.Query, found func(server.Result)) error
+	// ED3KStatus returns its state for the status pages, nil when it is
+	// off; ED3KProblem says why it does not run although it is on.
+	ED3KStatus  func() ED3KStatus
+	ED3KProblem string
+	// ED3KAddNode joins ed3k through the node of an ed3k:node link.
+	ED3KAddNode func(ctx context.Context, link string) error
 
 	// SkipFreeSpaceCheck adds downloads even if the disk has no room for
 	// them. Only for tests that use large made-up downloads.

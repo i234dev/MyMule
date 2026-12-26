@@ -27,6 +27,7 @@ import (
 	"mymule/internal/credit"
 	"mymule/internal/download"
 	"mymule/internal/ed2k"
+	"mymule/internal/ed3knet"
 	"mymule/internal/library"
 	"mymule/internal/mediaserver"
 	"mymule/internal/meta"
@@ -85,12 +86,13 @@ type engine struct {
 	*download.Manager
 	lib   *share.Library
 	up    *upload.Manager
-	prefs *prefs.Store   // preferences edited in the web interface
-	items *library.Store // downloads that are movies or episodes
-	kad   *kadEngine     // nil when Kad is off
-	cred  *credit.Store  // credits and our secure identification key
-	stats *stats.Store   // all-time upload and download totals
-	ipf   *ipFilter      // the IP filter list
+	prefs *prefs.Store    // preferences edited in the web interface
+	items *library.Store  // downloads that are movies or episodes
+	kad   *kadEngine      // nil when Kad is off
+	ed3k  *ed3knet.Engine // nil when ed3k is off
+	cred  *credit.Store   // credits and our secure identification key
+	stats *stats.Store    // all-time upload and download totals
+	ipf   *ipFilter       // the IP filter list
 	// portmap opens our ports on the router; nil when upnp is off.
 	portmap     *portmap.Mapper
 	portmapDone chan struct{}
@@ -394,6 +396,10 @@ func (e *engine) start(ctx context.Context) {
 	if e.kad != nil {
 		e.kad.run(ctx, e.ListenPortWanted())
 	}
+	if e.ed3k != nil {
+		go e.ed3k.Run(ctx)
+		go e.watchED3KPort(ctx)
+	}
 	go e.cred.Run(ctx)
 	go e.stats.Run(ctx)
 	go e.runSchedule(ctx)
@@ -443,8 +449,8 @@ func (e *engine) saveCredits() {
 	e.stats.Save()
 }
 
-func (e engineFlags) manager(tmp string, stayAlive, withKad bool) (*engine, error) {
-	uh, err := config.UserHash()
+func (e engineFlags) manager(tmp string, stayAlive, withKad, withED3K bool) (*engine, error) {
+	uh, err := userHash()
 	if err != nil {
 		return nil, err
 	}
@@ -458,7 +464,9 @@ func (e engineFlags) manager(tmp string, stayAlive, withKad bool) (*engine, erro
 		lib *share.Library
 		up  *upload.Manager
 		eng = &engine{}
+		ed3 *ed3knet.Engine // set below, before anything runs
 	)
+	preferED3K := func(user, file ed2k.Hash) bool { return ed3 != nil && ed3.PreferED3K(user, file) }
 	dataDir, err := config.Dir()
 	if err != nil {
 		return nil, err
@@ -476,6 +484,9 @@ func (e engineFlags) manager(tmp string, stayAlive, withKad bool) (*engine, erro
 		var sent int64
 		if up != nil {
 			sent = up.TotalSent()
+		}
+		if ed3 != nil {
+			sent += ed3.Status().Sent
 		}
 		if m == nil {
 			return sent, 0
@@ -502,10 +513,11 @@ func (e engineFlags) manager(tmp string, stayAlive, withKad bool) (*engine, erro
 			Dial: func(ip net.IP, port uint16, h ed2k.Hash, crypt byte) {
 				m.DialForUpload(ip, port, h, crypt) // m is set below
 			},
-			Ratio:    cred.Ratio,
-			Uploaded: cred.Uploaded,
-			Log:      logf,
-			Debug:    debug,
+			PreferED3K: preferED3K,
+			Ratio:      cred.Ratio,
+			Uploaded:   cred.Uploaded,
+			Log:        logf,
+			Debug:      debug,
 		})
 	}
 	dc := download.Config{
@@ -560,12 +572,16 @@ func (e engineFlags) manager(tmp string, stayAlive, withKad bool) (*engine, erro
 		Credits:     cred,
 		Totals:      totals.Totals,
 		Obfuscation: obfuscation(),
+		PreferED3K:  preferED3K,
 	}
 	ipf := openIPFilter(dataDir, settings.IPFilterURL, logf)
 	dc.IPFilter = &ipf.holder
 	var kadEng *kadEngine
 	if withKad {
 		kadEng = setupKad(&dc, &m, lib, uh)
+	}
+	if withED3K {
+		ed3 = setupED3K(&dc, &m, lib, up, uint16(*e.port), kadEng != nil, *e.conn.nick)
 	}
 	var pm *portmap.Mapper
 	if settings.UPnP {
@@ -575,6 +591,9 @@ func (e engineFlags) manager(tmp string, stayAlive, withKad bool) (*engine, erro
 		}
 		if kadEng != nil {
 			ports = append(ports, portmap.Port{Proto: "udp", Port: settings.KadPort})
+		}
+		if ed3 != nil && *e.port != 0 {
+			ports = append(ports, portmap.Port{Proto: "udp", Port: uint16(*e.port)}) // §14.1
 		}
 		if len(ports) > 0 {
 			// Only the TCP port MyMule really listens on: one in use by
@@ -603,7 +622,7 @@ func (e engineFlags) manager(tmp string, stayAlive, withKad bool) (*engine, erro
 		}
 	}
 	m = download.NewManager(dc)
-	*eng = engine{Manager: m, lib: lib, up: up, kad: kadEng, cred: cred, stats: totals, ipf: ipf, portmap: pm,
+	*eng = engine{Manager: m, lib: lib, up: up, kad: kadEng, ed3k: ed3, cred: cred, stats: totals, ipf: ipf, portmap: pm,
 		prefs:   prefs.Open(filepath.Join(dataDir, "preferences.json"), dataDir),
 		items:   library.OpenStore(filepath.Join(dataDir, "library.json")),
 		wanted:  wanted.Open(filepath.Join(dataDir, "wanted.json")),
@@ -657,7 +676,7 @@ func cmdDaemon(args []string, exe string) error {
 	for _, e := range bad {
 		logBadDownload(e)
 	}
-	m, err := ef.manager(tmp, true, settings.Kad)
+	m, err := ef.manager(tmp, true, settings.Kad, settings.ED3K)
 	if err != nil {
 		return err
 	}
@@ -688,6 +707,9 @@ func cmdDaemon(args []string, exe string) error {
 	if err != nil {
 		if m.kad != nil {
 			m.kad.close()
+		}
+		if m.ed3k != nil {
+			m.ed3k.Close()
 		}
 		return fmt.Errorf("control API: %w", err)
 	}
@@ -735,6 +757,9 @@ func cmdDaemon(args []string, exe string) error {
 	m.waitPortmap()
 	if m.kad != nil {
 		m.kad.wait() // it saves its nodes and what others published to us
+	}
+	if m.ed3k != nil {
+		m.ed3k.Wait() // so does ed3k
 	}
 	if n := m.moving.Load(); n > 0 {
 		logf("waiting for %d file(s) being moved into the library", n)
@@ -841,6 +866,9 @@ func cmdStatus(args []string) error {
 		if st.Kad != nil {
 			fmt.Printf("Kad: %s\n", st.Kad.Summary())
 		}
+		if st.ED3K != nil {
+			fmt.Printf("ed3k: %s\n", st.ED3K.Summary())
+		}
 		printSharing(st)
 		if *watch <= 0 {
 			return nil
@@ -915,7 +943,7 @@ func cmdAdd(args []string) error {
 	}
 	var links []string
 	for _, a := range fs.Args() {
-		if _, err := ed2k.ParseLink(a); err == nil {
+		if _, err := ed2k.ParseLink(a); err == nil || download.IsNodeLink(a) {
 			links = append(links, a)
 			continue
 		}

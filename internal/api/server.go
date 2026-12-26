@@ -149,7 +149,18 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	}
 	up, shared := s.m.SharingStatus()
 	reply(w, Status{Server: ss, Files: files, Upload: up, Shared: shared, Kad: KadInfoOf(s.m.KadStatus(), s.m.KadProblem()),
-		Totals: s.m.Totals(), Router: RouterInfoOf(s.m.Router())})
+		ED3K: s.m.ED3KStatus(), Totals: s.m.Totals(), Router: RouterInfoOf(s.m.Router())})
+}
+
+// addNode joins ed3k through an ed3k:node link among the links to add.
+func addNode(ctx context.Context, m *download.Manager, link string, resp *AddResponse) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := m.AddNodeLink(ctx, link); err != nil {
+		resp.Errors = append(resp.Errors, "ed3k node: "+err.Error())
+		return
+	}
+	resp.Added = append(resp.Added, "ed3k node")
 }
 
 func (s *Server) add(w http.ResponseWriter, r *http.Request) {
@@ -159,6 +170,10 @@ func (s *Server) add(w http.ResponseWriter, r *http.Request) {
 	}
 	resp := AddResponse{Added: []string{}}
 	for _, l := range req.Links {
+		if download.IsNodeLink(l) {
+			addNode(r.Context(), s.m, l, &resp)
+			continue
+		}
 		link, err := ed2k.ParseLink(l)
 		if err == nil {
 			err = s.m.AddLink(link, req.Sources...)

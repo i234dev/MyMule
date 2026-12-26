@@ -55,7 +55,7 @@ func (f connFlags) connectWith(ctx context.Context, cfg server.Config) (*server.
 // connectTo connects to addr, or to the best known servers when addr is
 // empty. With tryOthers, if addr doesn't answer the other servers are tried.
 func (f connFlags) connectTo(ctx context.Context, cfg server.Config, addr string, tryOthers bool) (*server.Conn, error) {
-	hash, err := config.UserHash()
+	hash, err := userHash()
 	if err != nil {
 		return nil, err
 	}

@@ -144,7 +144,8 @@ the connection idles while Hello is pending.
 
 1. TLS-006 belongs to phase 0 (QUIC-001 needs it). Phase 0 ends with a fork that behaves like
    upstream, before any RFC 7250 code.
-2. Dependency isolation is checked for real: `go mod tidy` sees all build tags, so the root module
+2. (Ended 2026-12-26: the author approved binaries and the owner had ed3k integrated for 1.4.0;
+   the check script is gone.) Dependency isolation is checked for real: `go mod tidy` sees all build tags, so the root module
    must never import `mymule/ed3k`; a test/check proves the classic binary links nothing of ed3k.
 3. OpenSSL interop is not "the handshake finished": check the negotiated certificate type, the
    expected identity and proof of possession; use a libssl harness when the CLI cannot.

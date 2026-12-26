@@ -119,7 +119,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          fetch-depth: 0 # check-isolation.sh compares go.mod/go.sum with master
+          fetch-depth: 1
 
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
@@ -128,10 +128,6 @@ jobs:
             go.sum
             ed3k/go.sum
 
-      - name: Isolation check (CONTRACT.md Rule 2)
-        working-directory: .
-        run: sh ed3k/scripts/check-isolation.sh origin/master
-
       - name: Generated tree matches the generator
         run: |
           if [ -d tools/upstream-sync ]; then
@@ -139,3 +135,71 @@ jobs:
           else
             echo "tools/upstream-sync does not exist yet; nothing to check"
           fi
+
+  # The program that uses the module, before it reaches a branch that ci.yml
+  # builds: the same tests, a build for every platform and the container
+  # image. Nothing built here is kept.
+  program:
+    name: MyMule (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: go test -count=1 -timeout 10m ./...
+
+  program-race:
+    name: MyMule with the race detector
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+      - name: Test (-race)
+        env:
+          CGO_ENABLED: "1"
+        run: go test -race -count=1 -timeout 20m ./...
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
+
+  program-build:
+    name: MyMule builds
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+      - name: Every platform
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          for t in windows/amd64 windows/arm64 linux/amd64 linux/arm64 linux/arm darwin/amd64 darwin/arm64 freebsd/amd64; do
+            echo "$t"
+            GOOS=${t%/*} GOARCH=${t#*/} GOARM=7 go build -trimpath -o /dev/null ./cmd/mymule
+          done
+      - name: Container image
+        run: |
+          docker build -q -t mymule-check .
+          docker run --rm mymule-check mymule version

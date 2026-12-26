@@ -192,6 +192,9 @@ func (d *doctor) checkRunning() {
 		if settings.Kad {
 			d.portFree("udp", int(settings.KadPort))
 		}
+		if settings.ED3K {
+			d.portFree("udp", int(settings.Port))
+		}
 		return
 	}
 	if err != nil {
@@ -226,6 +229,16 @@ func (d *doctor) checkRunning() {
 			d.warn("Kad: "+k.Summary(), fmt.Sprintf("Forward port %d (UDP) in your router to this computer.", settings.KadPort))
 		default:
 			d.ok("Kad: " + k.Summary())
+		}
+	}
+	if k := st.ED3K; k != nil {
+		switch {
+		case k.Error != "":
+			d.problem("ed3k is not running: "+k.Error, "")
+		case k.Contacts > 0 && !k.Open:
+			d.warn("ed3k: "+k.Summary(), fmt.Sprintf("Forward port %d (UDP) in your router to this computer.", settings.Port))
+		default:
+			d.ok("ed3k: " + k.Summary())
 		}
 	}
 	if r := st.Router; r != nil {

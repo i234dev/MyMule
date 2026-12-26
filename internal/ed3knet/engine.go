@@ -82,13 +82,9 @@ type Engine struct {
 	done chan struct{} // closed once Run ended
 }
 
-// LoadKey returns the node's key, made on first use. The node ID, and with it
-// a derived eD2K user hash, comes from it.
-func LoadKey(dir string) (*identity.NodeKey, error) {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, err
-	}
-	path := filepath.Join(dir, "node.pem")
+// LoadKey returns the node's key kept at path, made on first use. The node ID,
+// and with it a derived eD2K user hash, comes from it.
+func LoadKey(path string) (*identity.NodeKey, error) {
 	key, err := identity.LoadNodeKey(path)
 	if !errors.Is(err, os.ErrNotExist) {
 		return key, err
@@ -97,6 +93,15 @@ func LoadKey(dir string) (*identity.NodeKey, error) {
 		return nil, err
 	}
 	return key, key.Save(path)
+}
+
+// PortMapped tells the node that its port was opened on the router.
+func (e *Engine) PortMapped() { e.node.PortMappingChanged(false) }
+
+// IsDerived reports whether a user hash is derived from some node ID.
+func IsDerived(user ed2k.Hash) bool {
+	_, ok := identity.ED2KHint(user)
+	return ok
 }
 
 // UserHash is the eD2K user hash derived from the key's node ID (§14.2).
@@ -283,27 +288,10 @@ func (e *Engine) PreferED3K(user, file ed2k.Hash) bool {
 
 // ---- status ----
 
-// Status is the engine's state for the status pages.
-type Status struct {
-	ID        string `json:"id"`
-	Port      uint16 `json:"port"`
-	Contacts  int    `json:"contacts"`  // nodes known
-	Open      bool   `json:"open"`      // others can connect to us
-	Shared    int    `json:"shared"`    // files shared on ed3k
-	ToHash    int    `json:"to_hash"`   // files still to be read once for ed3k
-	Hashing   string `json:"hashing"`   // the one being read
-	Downloads int    `json:"downloads"` // downloads getting data, or waiting for it
-	Sent      int64  `json:"sent"`      // bytes since start
-	Received  int64  `json:"received"`
-	// Link is our ed3k:node link, for others to join through; empty while
-	// nobody can connect to us.
-	Link string `json:"link,omitempty"`
-}
-
 // Status returns the state now.
-func (e *Engine) Status() Status {
+func (e *Engine) Status() download.ED3KStatus {
 	id := e.node.ID()
-	st := Status{ID: fmt.Sprintf("%x", id[:]), Contacts: e.contacts(), Sent: e.sent.Load(), Received: e.received.Load()}
+	st := download.ED3KStatus{ID: fmt.Sprintf("%x", id[:]), Contacts: e.contacts(), Sent: e.sent.Load(), Received: e.received.Load()}
 	if a, ok := e.node.Addr().(*net.UDPAddr); ok {
 		st.Port = uint16(a.Port)
 	}

@@ -29,7 +29,8 @@ terminal.
 
 ## What it does
 
-**Downloads and sharing on eD2K and Kad.** Searches on servers and Kad,
+**Downloads and sharing on eD2K, Kad and ed3k.** Searches on servers, Kad
+and [ed3k](docs/CONFIG.md#ed3k), the new encrypted network without servers,
 downloads verified part by part (only the damaged blocks are downloaded
 again), sharing with an upload queue and eMule's credits, priorities,
 "first and last parts first" to watch a video sooner, eMule collections,

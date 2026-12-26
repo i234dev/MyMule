@@ -49,7 +49,7 @@ mymule restore mymule-backup-2026-12-01.mymule-backup   # with MyMule stopped
 ```
 
 A backup holds the settings (`mymule.conf`), your identity on the network
-(user hash, key, Kad ID), credits, statistics, the wish list, ratings, the
+(user hash, key, Kad ID, ed3k key), credits, statistics, the wish list, ratings, the
 library and the servers; not partial downloads, the poster cache or the
 log. It is encrypted and authenticated with the password you give
 (AES-256-GCM, the key derived from it with PBKDF2): without the password

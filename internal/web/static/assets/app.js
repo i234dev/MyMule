@@ -167,7 +167,7 @@ const STRINGS = {
     "adv.router.open": "Opened with {m}: {p}.", "adv.router.fail": "Could not open the ports automatically: {e}. Forward them by hand for HighID.",
     "adv.router.trying": "Trying UPnP / NAT-PMP…",
     "router.ok": "Router · {m}", "router.bad": "Router: ports by hand", "router.trying": "Router…",
-    "key.port": "TCP port", "key.kad": "Kad network", "key.kad_port": "Kad UDP port", "key.kad_nodes_url": "Kad nodes.dat URL",
+    "key.port": "TCP port", "key.kad": "Kad network", "key.ed3k": "ed3k network", "key.ed3k_user_hash": "eD2K user hash that tells you speak ed3k (loses credits once)", "key.kad_port": "Kad UDP port", "key.kad_nodes_url": "Kad nodes.dat URL",
     "key.upnp": "Open the ports on the router (UPnP / NAT-PMP)", "key.ip_filter_url": "IP filter list URL",
     "key.emule_security_only": "Only use servers from eMule Security",
     "key.server": "Server (ip:port, empty = automatic)", "key.nick": "Nickname", "key.temp_dir": "Folder for partial downloads",
@@ -182,7 +182,7 @@ const STRINGS = {
     "key.arr_hispashare": "Accept Hispashare magnets (requires Radarr/Sonarr support)",
     "key.arr_share_days": "Days Radarr/Sonarr downloads stay shared",
     "obf.true": "When the other side supports it", "obf.required": "Always (fewer sources)", "obf.false": "Never",
-    "add.placeholder": "Paste ed2k:// links here",
+    "add.placeholder": "Paste ed2k:// or ed3k: links here",
     "add.submit": "Add",
     "add.done": "Added: {n}",
     "dl.clear": "Clear finished",
@@ -250,6 +250,10 @@ const STRINGS = {
     "kad.openhint": "Other users can reach you.",
     "kad.udphint": "Other Kad nodes cannot reach your Kad port: forward it (UDP) in your router.",
     "kad.error": "Kad: not running",
+    "ed3k.error": "ed3k: not running", "ed3k.searching": "ed3k: looking for nodes", "ed3k.nodes": "nodes",
+    "ed3k.openhint": "Other users can reach you.", "ed3k.closedhint": "Other users cannot reach you directly: forward the TCP port number as UDP too in your router.",
+    "ed3k.newhint": "ed3k is new: it joins through other users who have it, or an ed3k:node link pasted where links are added.",
+    "ed3k.shared": "{n} files shared on ed3k", "ed3k.tohash": "{n} to be read for it", "ed3k.moved": "sent {s}, received {r}",
     "server.lowhint": "LowID: other users can't connect to you. Forward the port in your router.",
     "err.network": "Can't reach MyMule. Is it running?",
     "lang.switch": "View in English",
@@ -433,7 +437,7 @@ const STRINGS = {
     "adv.router.open": "Abiertos con {m}: {p}.", "adv.router.fail": "No se pudieron abrir los puertos automáticamente: {e}. Ábrelos a mano para tener HighID.",
     "adv.router.trying": "Probando UPnP / NAT-PMP…",
     "router.ok": "Router · {m}", "router.bad": "Router: puertos a mano", "router.trying": "Router…",
-    "key.port": "Puerto TCP", "key.kad": "Red Kad", "key.kad_port": "Puerto UDP de Kad", "key.kad_nodes_url": "URL del nodes.dat de Kad",
+    "key.port": "Puerto TCP", "key.kad": "Red Kad", "key.ed3k": "Red ed3k", "key.ed3k_user_hash": "Hash de usuario eD2K que indica que hablas ed3k (pierde los créditos una vez)", "key.kad_port": "Puerto UDP de Kad", "key.kad_nodes_url": "URL del nodes.dat de Kad",
     "key.upnp": "Abrir los puertos en el router (UPnP / NAT-PMP)", "key.ip_filter_url": "URL de la lista de filtro de IPs",
     "key.emule_security_only": "Usar solo servidores de eMule Security",
     "key.server": "Servidor (ip:puerto, vacío = automático)", "key.nick": "Apodo", "key.temp_dir": "Carpeta de descargas a medias",
@@ -448,7 +452,7 @@ const STRINGS = {
     "key.arr_hispashare": "Aceptar enlaces magnet de Hispashare (requiere soporte de Radarr/Sonarr)",
     "key.arr_share_days": "Días que se comparten las descargas de Radarr/Sonarr",
     "obf.true": "Cuando el otro lado la admite", "obf.required": "Siempre (menos fuentes)", "obf.false": "Nunca",
-    "add.placeholder": "Pega aquí enlaces ed2k://",
+    "add.placeholder": "Pega aquí enlaces ed2k:// o ed3k:",
     "add.submit": "Añadir",
     "add.done": "Añadidos: {n}",
     "dl.clear": "Limpiar terminadas",
@@ -516,6 +520,10 @@ const STRINGS = {
     "kad.openhint": "Los demás pueden conectar contigo.",
     "kad.udphint": "Los demás nodos Kad no llegan a tu puerto Kad: ábrelo (UDP) en el router.",
     "kad.error": "Kad: no funciona",
+    "ed3k.error": "ed3k: no funciona", "ed3k.searching": "ed3k: buscando nodos", "ed3k.nodes": "nodos",
+    "ed3k.openhint": "Los demás pueden conectar contigo.", "ed3k.closedhint": "Los demás no llegan a ti directamente: abre en el router también en UDP el número del puerto TCP.",
+    "ed3k.newhint": "ed3k es nueva: entra a través de otros usuarios que la tienen, o con un enlace ed3k:node pegado donde se añaden enlaces.",
+    "ed3k.shared": "{n} archivos compartidos en ed3k", "ed3k.tohash": "{n} por leer para ella", "ed3k.moved": "enviado {s}, recibido {r}",
     "server.lowhint": "LowID: los demás no pueden conectar contigo. Abre el puerto en el router.",
     "err.network": "No se puede conectar con MyMule. ¿Está en marcha?",
     "lang.switch": "Ver en español",
@@ -806,6 +814,32 @@ function renderKad(k) {
   }
 }
 
+// renderED3K shows how ed3k is connected.
+function renderED3K(k) {
+  const chip = $("#chip-ed3k");
+  chip.hidden = !k;
+  if (!k) return;
+  if (k.error) {
+    chip.textContent = t("ed3k.error");
+    chip.className = "chip bad";
+    chip.title = k.error;
+    return;
+  }
+  const about = [t("ed3k.shared", { n: k.shared }) + (k.to_hash ? " (" + t("ed3k.tohash", { n: k.to_hash }) + ")" : ""),
+    t("ed3k.moved", { s: size(k.sent), r: size(k.received) })];
+  if (!k.contacts) {
+    chip.textContent = t("ed3k.searching");
+    chip.className = "chip";
+    about.unshift(t("ed3k.newhint"));
+  } else {
+    chip.textContent = "ed3k · " + k.contacts + " " + t("ed3k.nodes");
+    chip.className = "chip " + (k.open ? "ok" : "warn");
+    about.unshift(t(k.open ? "ed3k.openhint" : "ed3k.closedhint"));
+  }
+  if (k.link) about.push(k.link);
+  chip.title = about.join("\n");
+}
+
 // renderRouter shows whether MyMule opened its ports on the router.
 function renderRouter(r) {
   renderAdvRouter();
@@ -840,6 +874,7 @@ function renderHeader() {
     chip.title = (s.high_id ? s.address : t("server.lowhint")) + " · " + t("srv.title");
   }
   renderKad(status.kad);
+  renderED3K(status.ed3k);
   renderRouter(status.router);
   const disk = $("#chip-disk");
   disk.hidden = !status.disk_low;
@@ -908,7 +943,7 @@ function renderDownloads() {
       row = { node: downloadRow(d), shape, numbers: "" };
       dlRows.set(d.hash, row);
     }
-    const numbers = JSON.stringify([d.progress, d.done, d.size, d.speed, d.eta, d.sources, d.downloading_from, d.queued_at, d.best_queue_rank]);
+    const numbers = JSON.stringify([d.progress, d.done, d.size, d.speed, d.eta, d.sources, d.downloading_from, d.queued_at, d.best_queue_rank, d.ed3k]);
     if (row.numbers !== numbers) {
       row.numbers = numbers;
       row.node.querySelector(".bar span").style.width = Math.min(100, d.progress * 100) + "%";
@@ -936,6 +971,7 @@ function downloadMeta(d) {
     if (d.downloading_from) src += " · " + t("meta.from", { n: d.downloading_from });
     if (d.queued_at) src += " · " + t("meta.queue", { n: d.queued_at });
     if (d.best_queue_rank) src += " · " + t("meta.rank", { n: d.best_queue_rank });
+    if (d.ed3k) src += " · ed3k";
     meta.push(el("span", { text: src }));
   }
   return meta;
@@ -1109,7 +1145,7 @@ $("#add-file").addEventListener("change", async e => {
 
 $("#add-form").addEventListener("submit", async e => {
   e.preventDefault();
-  const links = $("#add-links").value.match(/ed2k:\/\/\|file\|[^\s]+?\|\//gi) || [];
+  const links = $("#add-links").value.match(/ed2k:\/\/\|file\|[^\s]+?\|\/|ed3k:(?:file|node)\?[^\s]+/gi) || [];
   const msg = $("#add-msg");
   if (!links.length) { showMsg(msg, "ed2k://|file|...|/", "bad"); return; }
   try {
@@ -2420,7 +2456,7 @@ if ("serviceWorker" in navigator && window.isSecureContext) {
 
 // ---------- Advanced settings (mymule.conf) ----------
 const ADV_GROUPS = [
-  ["net", ["port", "kad", "kad_port", "upnp", "obfuscation", "max_conns", "emule_security_only", "server", "kad_nodes_url", "ip_filter_url"]],
+  ["net", ["port", "kad", "kad_port", "ed3k", "ed3k_user_hash", "upnp", "obfuscation", "max_conns", "emule_security_only", "server", "kad_nodes_url", "ip_filter_url"]],
   ["dirs", ["temp_dir", "download_dir", "sharing", "share_downloads", "shared_dirs"]],
   ["speed", ["upload_slots", "upload_limit", "download_limit", "schedule_from", "schedule_to", "schedule_upload_limit", "schedule_download_limit"]],
   ["notify", ["notify_urls", "notify_on", "media_server", "media_server_url", "media_server_token"]],

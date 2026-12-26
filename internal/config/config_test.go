@@ -26,11 +26,11 @@ func TestLockIsExclusive(t *testing.T) {
 
 func TestUserHashStable(t *testing.T) {
 	t.Setenv("MYMULE_HOME", t.TempDir())
-	a, err := UserHash()
+	a, err := UserHash(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, _ := UserHash()
+	b, _ := UserHash(nil)
 	if a != b || a[5] != 14 || a[14] != 111 {
 		t.Fatalf("hash %s / %s", a, b)
 	}

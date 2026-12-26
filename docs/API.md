@@ -240,6 +240,27 @@ next to `mymule.conf`, across restarts):
 | `searches` | Kad lookups running |
 | `stored_keywords`, `stored_sources`, `stored_notes` | What other nodes published to you (only when your Kad port is reachable) |
 
+### ed3k in the status
+
+`GET /api/v1/status` includes `ed3k` when it is on (`ed3k = true` in
+`mymule.conf`):
+
+| Field | Meaning |
+|---|---|
+| `error` | Only when ed3k is on but cannot run; the other fields are then empty |
+| `id`, `port` | The node's ID and UDP port |
+| `contacts` | ed3k nodes known |
+| `open` | Other nodes can connect to you |
+| `shared` | Files shared on ed3k |
+| `to_hash`, `hashing` | Files still to be read once for ed3k, and the one being read |
+| `downloads` | Downloads that look for data on ed3k or get it |
+| `sent`, `received` | File data over ed3k since MyMule started, in bytes |
+| `link` | Your `ed3k:node` link, for others to join through (only while `open`) |
+
+A download has `ed3k: true` while ed3k looks for its data or brings it.
+`POST /api/v1/downloads` also takes `ed3k:file?...` links that carry the
+eD2K hash (`ed2k=`), and `ed3k:node?...` links to join the network.
+
 ### Router in the status
 
 `GET /api/v1/status` includes `router` when `upnp = true`: which ports

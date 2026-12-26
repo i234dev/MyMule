@@ -644,7 +644,7 @@ func TestDamagedPartKeepsRoot(t *testing.T) {
 	b[7]++
 	os.WriteFile(pf.dataPath, b, 0o600)
 	pf = reopen(t, m, h)
-	for range 2 {
+	for i := 0; i < 2 && !pf.Complete(); i++ { // complete, it is being finished
 		if _, err := fetch(t, m, h, [32]byte{1}, data, 1000); err != nil {
 			t.Fatal(err)
 		}

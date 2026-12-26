@@ -406,7 +406,7 @@ const (
 )
 
 // qAdd accepts stand-in .torrent files (field "torrents") and URLs
-// (field "urls", one per line): ed2k:// links or MyMule's own
+// (field "urls", one per line): ed2k:// links, eD2K magnets or MyMule's own
 // /torznab/download URLs.
 func (a *Adapter) qAdd(w http.ResponseWriter, r *http.Request) {
 	// Stand-in torrents are a few KB: cap the whole request, so a client
@@ -420,7 +420,11 @@ func (a *Adapter) qAdd(w http.ResponseWriter, r *http.Request) {
 	} else {
 		r.ParseForm()
 	}
-	var links []ed2k.Link
+	type submission struct {
+		link       ed2k.Link
+		magnetHash string
+	}
+	var links []submission
 	var problems []string
 	if r.MultipartForm != nil {
 		for _, fh := range r.MultipartForm.File["torrents"] {
@@ -439,7 +443,7 @@ func (a *Adapter) qAdd(w http.ResponseWriter, r *http.Request) {
 				problems = append(problems, fh.Filename+": "+err.Error())
 				continue
 			}
-			links = append(links, l)
+			links = append(links, submission{link: l})
 		}
 	}
 	for _, u := range strings.Split(r.FormValue("urls"), "\n") {
@@ -447,18 +451,29 @@ func (a *Adapter) qAdd(w http.ResponseWriter, r *http.Request) {
 		if u == "" {
 			continue
 		}
-		l, err := linkFromURL(u)
+		var item submission
+		var err error
+		if strings.HasPrefix(strings.ToLower(u), "magnet:") {
+			if !a.cfg.Hispashare {
+				problems = append(problems, "eD2K magnets require arr_hispashare")
+				continue
+			}
+			item.link, item.magnetHash, err = parseMagnet(u)
+		} else {
+			item.link, err = linkFromURL(u)
+		}
 		if err != nil {
 			problems = append(problems, err.Error())
 			continue
 		}
-		links = append(links, l)
+		links = append(links, item)
 	}
 
 	cat := r.FormValue("category")
 	paused := r.FormValue("paused") == "true" || r.FormValue("stopped") == "true"
 	added := 0
-	for _, l := range links {
+	for _, item := range links {
+		l := item.link
 		err := a.cfg.Manager.AddLink(l)
 		if err != nil && !errors.Is(err, download.ErrExists) {
 			problems = append(problems, l.Name+": "+err.Error())
@@ -466,7 +481,13 @@ func (a *Adapter) qAdd(w http.ResponseWriter, r *http.Request) {
 		}
 		added++
 		a.mu.Lock()
+		// A duplicate from another feed must not change the ID already
+		// being tracked by the original app.
+		existing := a.store.Downloads[l.Hash.String()] != nil
 		e := a.entryLocked(l.Hash)
+		if err == nil || !existing {
+			e.MagnetHash = item.magnetHash
+		}
 		if cat != "" {
 			e.Category = cat
 		}
@@ -494,7 +515,7 @@ func linkFromURL(s string) (ed2k.Link, error) {
 	}
 	u, err := url.Parse(s)
 	if err != nil || !strings.Contains(u.Path, "/torznab/download/") {
-		return ed2k.Link{}, fmt.Errorf("unsupported URL (only ed2k:// links and MyMule's own results): %s", s)
+		return ed2k.Link{}, fmt.Errorf("unsupported URL (expected an ed2k:// link, eD2K magnet or MyMule result)")
 	}
 	return linkFromDownloadURL(u)
 }

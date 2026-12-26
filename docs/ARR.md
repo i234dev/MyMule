@@ -23,7 +23,7 @@ plugin: MyMule speaks the protocols they already know.
 | Feature | Details |
 |---|---|
 | **Torznab indexer** (`/torznab/api`) | Movie, TV (season/episode), music, audio, book and general searches over all known eD2K servers; Newznab categories (Movies, TV, Audio, Books, PC, Other). Works in Prowlarr ("Generic Torznab") or directly in each app ("Torznab", custom). |
-| **qBittorrent-compatible download client** (`/api/v2`) | Login, add (stand-in `.torrent` or plain `ed2k://` links), categories, pause/resume, remove (with or without files), progress and save path until the app imports the file. |
+| **qBittorrent-compatible download client** (`/api/v2`) | Login, add (stand-in `.torrent`, plain `ed2k://` links or Hispashare eD2K magnets), categories, pause/resume, remove (with or without files), progress and save path until the app imports the file. |
 | **Search in your language** | With `search_languages` (e.g. `es`, `it`, `fr`), searches also use the title in those languages, looked up on Wikidata from the IMDb/TMDB/TVDB id. Off by default. |
 | **Cleaner results** | Results nobody shares are left out; server prefixes such as `[kad example.org]` are removed; short language tags (`Spa`, `ESP-ING`, `[ita, eng]`...) get the full name added so the apps detect the language. Files keep their real name. |
 | **Safe by default** | Same address and `api_key` as the HTTP API, only on this computer unless you change `api_listen`. Download links in the results are signed for their own file and don't contain the `api_key`. Changes (add, remove, pause) need POST. Removing with files only deletes inside `download_dir`. |
@@ -90,6 +90,30 @@ Click *Test*, then *Save*.
 
 Leave *Initial State* on *Start*. MyMule doesn't seed, so ratio and seeding
 time limits have no effect.
+
+### Optional Hispashare indexer
+
+This feature is off by default, including on existing Radarr/Sonarr setups.
+Set `arr_support = true` and `arr_hispashare = true` in mymule.conf, then
+restart MyMule. In Docker set `MYMULE_ARR_SUPPORT=true` and
+`MYMULE_ARR_HISPASHARE=true` and recreate the container.
+
+Keep MyMule as the qBittorrent download client above, with URL Base empty.
+Add [hispashare-torznab](https://github.com/ahhhv/hispashare-torznab)
+as a separate Generic Torznab indexer in Prowlarr or directly in Sonarr
+or Radarr. You can keep MyMule's indexer enabled alongside it.
+
+- Use the address of the running indexer, e.g. `http://hispashare-torznab:9118`
+  on a shared Docker network, API Path `/api` and its own `TORZNAB_APIKEY`.
+  Only the indexer needs your Hispashare token.
+- MyMule accepts both aMuTorrent and Mularr formats. Pick one endpoint.
+  Use `/amutorrent/api` or `/mularr/api` to override the indexer's default.
+- In Sonarr or Radarr, grab a test result from this indexer and check the
+  queue. If you have other download clients, make sure the grab goes to
+  MyMule. The indexer's ID stays with the download across restarts.
+
+These magnets describe individual eD2K files. MyMule has no BitTorrent
+transport and does not query Hispashare itself.
 
 ## 4. Paths: where the app finds the finished file
 

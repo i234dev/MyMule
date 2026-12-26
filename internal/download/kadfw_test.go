@@ -251,11 +251,16 @@ func TestOurBuddy(t *testing.T) {
 	defer cancel2()
 	m2.ctx = ctx2
 	p2, _ := fakeKadPeer(t, 8) // its user hash is {9}
-	m2.KadConnectBuddy(net.ParseIP("127.0.0.1"), p2, ed2k.Hash{8})
+	if !m2.KadConnectBuddy(net.ParseIP("127.0.0.1"), p2, ed2k.Hash{8}) {
+		t.Fatal("second buddy connection was not attempted")
+	}
+	// Join the handshake before another test can change handshakeTimeout.
+	// An incorrect BuddyUp notification remains queued in the buffered channel.
+	m2.wg.Wait()
 	select {
 	case <-up:
 		t.Fatal("up with another client")
-	case <-time.After(3 * time.Second):
+	default:
 	}
 }
 

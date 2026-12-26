@@ -188,7 +188,43 @@ func (e *engine) Servers() ([]server.Info, error) { return loadServers() }
 
 // UpdateServers downloads the server list again.
 func (e *engine) UpdateServers() (total, added int, err error) {
-	return updateServerList(defaultServerMetURLs, logf)
+	total, added, err = updateServerList(defaultServerMetURLs, logf)
+	if settings.EMuleSecurityOnly && err == nil {
+		e.checkListedServer()
+	}
+	return
+}
+
+// A CLI update can also replace the snapshot while the daemon is running.
+func (e *engine) checkListedServer() {
+	addr := e.ServerAddr()
+	if addr == "" {
+		return
+	}
+	list, err := loadServers()
+	if err != nil || !listedServer(list, addr) {
+		logf("server %s no longer on the eMule Security list, reconnecting", addr)
+		e.Reconnect()
+	}
+}
+
+func (e *engine) refreshSecurityList(ctx context.Context) {
+	check := time.NewTicker(30 * time.Second)
+	defer check.Stop()
+	refresh := time.NewTicker(24 * time.Hour)
+	defer refresh.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-check.C:
+			e.checkListedServer()
+		case <-refresh.C:
+			if _, _, err := e.UpdateServers(); err != nil {
+				logf("eMule Security update: %v", err)
+			}
+		}
+	}
 }
 
 // finished tells about a download that finished (organized into the
@@ -368,6 +404,9 @@ func (e *engine) start(ctx context.Context) {
 		go e.ratings.Run(ctx, e.PublishNote, time.Minute)
 	}
 	go e.ipf.run(ctx)
+	if settings.EMuleSecurityOnly {
+		go e.refreshSecurityList(ctx)
+	}
 	if e.portmap != nil {
 		e.portmapDone = make(chan struct{})
 		go func() {
@@ -482,8 +521,8 @@ func (e engineFlags) manager(tmp string, stayAlive, withKad bool) (*engine, erro
 			// The daemon follows the server chosen in the web interface;
 			// if it doesn't answer, the others are tried.
 			target := eng.serverTarget(*e.conn.server)
-			if target == "" {
-				fetchServersIfNone(logf)
+			if target == "" || settings.EMuleSecurityOnly {
+				ensureServerList(logf)
 			}
 			return e.conn.connectTo(ctx, cfg, target, true)
 		},
@@ -1118,6 +1157,7 @@ func publicRoutes(e *engine, downloadDir string) http.Handler {
 		store, _ := config.Path("arr.json")
 		signKey, _ := config.SigningKey(settings.APIKey)
 		arr.New(arr.Config{Manager: m, REST: rest, Key: settings.APIKey, SignKey: signKey, DownloadDir: downloadDir,
+			Hispashare:     settings.ArrHispashare,
 			SharesFinished: settings.Sharing && settings.ShareDownloads,
 			ShareFor:       time.Duration(settings.ArrShareDays) * 24 * time.Hour,
 			StorePath:      store, Log: logf, Languages: settings.SearchLanguages,

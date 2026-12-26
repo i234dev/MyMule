@@ -169,6 +169,7 @@ const STRINGS = {
     "router.ok": "Router · {m}", "router.bad": "Router: ports by hand", "router.trying": "Router…",
     "key.port": "TCP port", "key.kad": "Kad network", "key.kad_port": "Kad UDP port", "key.kad_nodes_url": "Kad nodes.dat URL",
     "key.upnp": "Open the ports on the router (UPnP / NAT-PMP)", "key.ip_filter_url": "IP filter list URL",
+    "key.emule_security_only": "Only use servers from eMule Security",
     "key.server": "Server (ip:port, empty = automatic)", "key.nick": "Nickname", "key.temp_dir": "Folder for partial downloads",
     "key.download_dir": "Folder for completed downloads", "key.max_conns": "Maximum connections",
     "key.obfuscation": "Protocol obfuscation", "key.sharing": "Share files", "key.share_downloads": "Share the downloads folder",
@@ -178,6 +179,7 @@ const STRINGS = {
     "key.network_hosts": "Allowed network folder hosts", "key.web_ui": "Web interface",
     "key.folder_roots": "Where folders for downloads may be",
     "key.tmdb_api_key": "TMDB key", "key.arr_support": "Radarr/Sonarr support", "key.search_languages": "Extra search languages",
+    "key.arr_hispashare": "Accept Hispashare magnets (requires Radarr/Sonarr support)",
     "key.arr_share_days": "Days Radarr/Sonarr downloads stay shared",
     "obf.true": "When the other side supports it", "obf.required": "Always (fewer sources)", "obf.false": "Never",
     "add.placeholder": "Paste ed2k:// links here",
@@ -433,6 +435,7 @@ const STRINGS = {
     "router.ok": "Router · {m}", "router.bad": "Router: puertos a mano", "router.trying": "Router…",
     "key.port": "Puerto TCP", "key.kad": "Red Kad", "key.kad_port": "Puerto UDP de Kad", "key.kad_nodes_url": "URL del nodes.dat de Kad",
     "key.upnp": "Abrir los puertos en el router (UPnP / NAT-PMP)", "key.ip_filter_url": "URL de la lista de filtro de IPs",
+    "key.emule_security_only": "Usar solo servidores de eMule Security",
     "key.server": "Servidor (ip:puerto, vacío = automático)", "key.nick": "Apodo", "key.temp_dir": "Carpeta de descargas a medias",
     "key.download_dir": "Carpeta de descargas terminadas", "key.max_conns": "Conexiones máximas",
     "key.obfuscation": "Ofuscación del protocolo", "key.sharing": "Compartir archivos", "key.share_downloads": "Compartir la carpeta de descargas",
@@ -442,6 +445,7 @@ const STRINGS = {
     "key.network_hosts": "Equipos de carpetas de red permitidos", "key.web_ui": "Interfaz web",
     "key.folder_roots": "Dónde puede haber carpetas de descargas",
     "key.tmdb_api_key": "Clave de TMDB", "key.arr_support": "Soporte de Radarr/Sonarr", "key.search_languages": "Idiomas de búsqueda extra",
+    "key.arr_hispashare": "Aceptar enlaces magnet de Hispashare (requiere soporte de Radarr/Sonarr)",
     "key.arr_share_days": "Días que se comparten las descargas de Radarr/Sonarr",
     "obf.true": "Cuando el otro lado la admite", "obf.required": "Siempre (menos fuentes)", "obf.false": "Nunca",
     "add.placeholder": "Pega aquí enlaces ed2k://",
@@ -2416,11 +2420,11 @@ if ("serviceWorker" in navigator && window.isSecureContext) {
 
 // ---------- Advanced settings (mymule.conf) ----------
 const ADV_GROUPS = [
-  ["net", ["port", "kad", "kad_port", "upnp", "obfuscation", "max_conns", "server", "kad_nodes_url", "ip_filter_url"]],
+  ["net", ["port", "kad", "kad_port", "upnp", "obfuscation", "max_conns", "emule_security_only", "server", "kad_nodes_url", "ip_filter_url"]],
   ["dirs", ["temp_dir", "download_dir", "sharing", "share_downloads", "shared_dirs"]],
   ["speed", ["upload_slots", "upload_limit", "download_limit", "schedule_from", "schedule_to", "schedule_upload_limit", "schedule_download_limit"]],
   ["notify", ["notify_urls", "notify_on", "media_server", "media_server_url", "media_server_token"]],
-  ["other", ["nick", "tmdb_api_key", "arr_support", "arr_share_days", "search_languages"]],
+  ["other", ["nick", "tmdb_api_key", "arr_support", "arr_hispashare", "arr_share_days", "search_languages"]],
   ["access", ["api_listen", "api_key", "api_hosts", "network_hosts", "folder_roots", "web_ui"]],
 ];
 let advLoaded = {}; // key -> value as loaded

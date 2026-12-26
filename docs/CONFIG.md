@@ -19,6 +19,7 @@ kad = true             # Kad network (no servers needed): true or false
 kad_port = 4672        # UDP port for Kad; forward it in your router (UDP) too
 upnp = true            # open port and kad_port on the router (UPnP / NAT-PMP); false = by hand
 kad_nodes_url = https://upd.emule-security.org/nodes.dat  # first Kad nodes; empty = only from other clients
+emule_security_only = false  # restrict eD2K servers to the eMule Security list
 server =               # ip:port, or empty to choose automatically
 nick = MyMule
 temp_dir = temp        # partial downloads (relative or absolute path)
@@ -46,6 +47,7 @@ api_locked =           # more settings the web interface may not change (e.g. no
 web_ui = false         # true: web interface at http://127.0.0.1:4711/
 tmdb_api_key =         # empty: MyMule's TMDB key; your own key; or off
 arr_support = false    # true: Radarr/Sonarr/Prowlarr support (see ARR.md)
+arr_hispashare = false # accept Hispashare eD2K magnets (requires arr_support)
 search_languages =     # e.g. es: Radarr/Sonarr also search by Spanish titles
 arr_share_days = 7     # days a finished Radarr/Sonarr download stays shared before the app moves it; 0 = until removed by hand
 notify_urls =          # notifications: ntfy://topic, tgram://BOT_TOKEN/CHAT_ID, discord://ID/TOKEN, https://webhook
@@ -72,6 +74,25 @@ for example when the binary is installed in a read-only location.
 
 Most of these settings can also be changed from the web interface
 (**Settings** → **Advanced settings**); see the [web interface guide](WEBUI.md).
+
+## Only use servers from eMule Security
+
+Enable **Only use servers from eMule Security** in Advanced settings under
+Network, or set `emule_security_only = true` in mymule.conf
+(`MYMULE_EMULE_SECURITY_ONLY=true` in Docker), then restart MyMule.
+
+The daemon refreshes [server.met](https://upd.emule-security.org/server.met)
+over HTTPS on startup and every 24 hours. You can also refresh from the
+Servers tab or with `mymule servers update`. Each successful refresh replaces
+the separate list in `server-emule-security.met`. A failed, empty or invalid
+response leaves the previous snapshot in place. Until the first successful
+refresh MyMule uses no eD2K servers. Turning the option off restores the
+ordinary list.
+
+This applies to connections, global searches and source requests. The IP
+filter still applies and Kad works independently. A preferred server that
+leaves the list is skipped. Manual additions, other list URLs, redirects
+and direct connections to unlisted servers are refused.
 
 ## HighID
 

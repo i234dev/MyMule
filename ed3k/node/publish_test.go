@@ -223,7 +223,8 @@ func TestKadPublishRestore(t *testing.T) {
 	re := fam.targets[0]
 	// The never stored target is not re-stored; a batch may have taken it.
 	other := fam.targets[1]
-	if !re.stored.After(now) || re.restore || other.stored.IsZero() && !other.due.Equal(now.Add(time.Hour)) {
+	// A coarse clock may not have moved since now; it was stored a minute before.
+	if re.stored.Before(now) || re.restore || other.stored.IsZero() && !other.due.Equal(now.Add(time.Hour)) {
 		t.Fatal("re-store after an own address change", re.stored.Sub(now), fam.targets[1].due.Sub(now))
 	}
 	if p.restore.running || p.restore.next.Before(re.stored.Add(restoreMin)) {

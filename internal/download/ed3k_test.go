@@ -43,6 +43,8 @@ func ed3kManager(t *testing.T, data []byte) (*Manager, ed2k.Hash, []ed2k.Hash, c
 	if err := m.AddLink(ed2k.Link{Name: "f.bin", Size: int64(len(data)), Hash: h}); err != nil {
 		t.Fatal(err)
 	}
+	pf := m.files[h].pf
+	t.Cleanup(func() { m.wg.Wait(); pf.Close() }) // Windows removes no open file
 	return m, h, set, done
 }
 

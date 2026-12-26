@@ -487,6 +487,8 @@ func (s *session) handle(p *proto.Packet) error {
 					// the size another), and the download would never move.
 					s.m.cfg.Log("%s: %d peers sent a hash set that does not fit this file: the size in its link is probably wrong", s.pf.Name, badSetsWarn)
 				}
+			} else {
+				s.m.hashSetCame(s.pf.Hash)
 			}
 		}
 

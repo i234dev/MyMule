@@ -740,6 +740,8 @@ func cmdDaemon(args []string, exe string) error {
 			if ctx.Err() == nil {
 				if err := update.Confirm(dir, exe, version); err != nil {
 					logf("confirming update: %v", err)
+				} else if err := config.KeepAddedSettings(); err != nil {
+					logf("settings: %v", err)
 				}
 			}
 		})

@@ -364,3 +364,27 @@ func TestUndoAddedSettings(t *testing.T) {
 		t.Fatal("twice:", err)
 	}
 }
+
+// Once a version has proven to work, a later failed update undoes nothing of
+// what the user wrote since.
+func TestKeepAddedSettings(t *testing.T) {
+	t.Setenv("MYMULE_HOME", t.TempDir())
+	p, err := SettingsPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := "port = 1234\n\n" + addedMark + "\n\ned3k = false\n"
+	os.WriteFile(p, []byte(text), 0o600)
+	os.WriteFile(p+beforeSuffix, []byte("port = 1234\n"), 0o600)
+	for range 2 {
+		if err := KeepAddedSettings(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := UndoAddedSettings(); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(p); string(got) != text {
+		t.Fatalf("%s", got)
+	}
+}

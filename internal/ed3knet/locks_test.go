@@ -65,7 +65,7 @@ func TestNoLockInversion(t *testing.T) {
 	defer e.Close()
 	for i := range 50 {
 		h := ed2k.Hash{byte(i + 1)}
-		dl.wants = append(dl.wants, download.ED3KWant{Hash: h, Root: [32]byte{1}, Size: 10})
+		dl.wants = append(dl.wants, download.ED3KWant{Hash: h, Roots: [][32]byte{{1}}, Size: 10})
 		e.jobs[h] = &job{running: true, cancel: func() {}}
 	}
 	ctx, cancel := context.WithCancel(t.Context())

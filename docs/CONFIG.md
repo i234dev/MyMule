@@ -26,6 +26,7 @@ emule_security_only = false  # restrict eD2K servers to the eMule Security list
 server =               # ip:port, or empty to choose automatically
 nick = MyMule
 temp_dir = temp        # partial downloads (relative or absolute path)
+                       # (data from ed3k waits in <hash>.ed3k beside them until checked)
 download_dir = downloads
 max_conns = 40
 obfuscation = true     # hide eMule traffic: true, required (only obfuscated) or false

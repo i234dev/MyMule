@@ -40,23 +40,15 @@ type PartFile struct {
 	Added   time.Time
 	hashSet []ed2k.Hash // nil until known; not needed for single-part files
 
-	done     RangeSet // bytes written to disk
-	b3       RangeSet // of done: checked against root in this run (see ed3k.go)
-	root     [32]byte // BLAKE3 root (ed3k), zero until known
-	rootKept bool     // root came with a link, or is proven
-	// proven: data passed both root and the eD2K hash (see ed3k.go). Until
-	// then ed3k fills whole parts of its own, held for it in b3Hold.
-	proven    bool
-	b3Hold    map[int]*b3Hold
-	rootFails int                 // parts of data from both networks that failed
-	rootIdle  int                 // tries of an unproven root that brought nothing
-	rootSeen  int64               // bytes in b3 at the last of them
-	badRoots  map[[32]byte]bool   // roots found to be another file's
-	verified  []bool              // per part: hash checked OK
-	checked   []bool              // per part: verified in this run, not just per the state file
-	reserved  map[int64]string    // block start -> owner (peer key)
-	resAt     map[int64]time.Time // block start -> reserved or last written
-	corrupt   int                 // parts that failed verification (stats)
+	done     RangeSet            // bytes written to disk
+	sides    []*side             // data from ed3k (see sidedata.go)
+	root     [32]byte            // BLAKE3 root (ed3k) from the link, if any
+	badRoots map[[32]byte]bool   // roots found to be another file's
+	verified []bool              // per part: hash checked OK
+	checked  []bool              // per part: verified in this run, not just per the state file
+	reserved map[int64]string    // block start -> owner (peer key)
+	resAt    map[int64]time.Time // block start -> reserved or last written
+	corrupt  int                 // parts that failed verification (stats)
 	// verifying: parts complete and being hashed without pf.mu (see
 	// writeNew); nothing is written into them meanwhile.
 	verifying map[int]bool
@@ -113,10 +105,11 @@ type partMeta struct {
 	// AICHOff: the AICH hash turned out wrong, AICH is not used again
 	// (nor a hash from peers trusted) for this download.
 	AICHOff bool `json:"aich_off,omitempty"`
-	// Root is the file's BLAKE3 root (ed3k), in hexadecimal.
-	Root string `json:"root,omitempty"`
-	// BadRoots are roots found to be another file's.
-	BadRoots []string `json:"bad_roots,omitempty"`
+	// Root is the BLAKE3 root (ed3k) from the link, in hexadecimal; BadRoots
+	// are roots found to be another file's; Sides the data from ed3k.
+	Root     string     `json:"root,omitempty"`
+	BadRoots []string   `json:"bad_roots,omitempty"`
+	Sides    []sideMeta `json:"ed3k,omitempty"`
 	// Priority and Preview: see PartFile.
 	Priority int  `json:"priority,omitempty"`
 	Preview  bool `json:"preview,omitempty"`
@@ -189,7 +182,7 @@ func create(dir string, link ed2k.Link, checkSpace bool) (*PartFile, error) {
 		metaPath: base + ".part.json",
 	}
 	pf.trustLinkAICH(link.AICH)
-	pf.root, pf.rootKept = link.Root, link.Root != [32]byte{}
+	pf.root = link.Root
 	f, err := openRegular(pf.dataPath, os.O_RDWR, true)
 	if err != nil {
 		return nil, err
@@ -267,17 +260,6 @@ func Open(metaPath string) (*PartFile, error) {
 		}
 	}
 	pf.aich.off = m.AICHOff
-	if b, err := hex.DecodeString(m.Root); err == nil && len(b) == 32 {
-		pf.root, pf.rootKept = [32]byte(b), true
-	}
-	for _, s := range m.BadRoots {
-		if b, err := hex.DecodeString(s); err == nil && len(b) == 32 && len(pf.badRoots) < maxBadRoots {
-			if pf.badRoots == nil {
-				pf.badRoots = map[[32]byte]bool{}
-			}
-			pf.badRoots[[32]byte(b)] = true
-		}
-	}
 	pf.priority, pf.preview = min(max(m.Priority, Low), High), m.Preview
 	if pf.hashSet == nil && !pf.rootIsPartHash() {
 		// Verified against what? Without the hash set they cannot be
@@ -326,6 +308,7 @@ func Open(metaPath string) (*PartFile, error) {
 			pf.unknown[p] = true
 		}
 	}
+	pf.loadSides(&m)
 	return pf, nil
 }
 
@@ -363,6 +346,7 @@ func LoadAll(dir string) (pfs []*PartFile, bad []error, err error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	sweepSides(dir)
 	var out []*PartFile
 	for _, m := range matches {
 		pf, err := Open(m)
@@ -479,12 +463,13 @@ func (pf *PartFile) metaLocked() ([]byte, error) {
 		m.AICH = pf.aich.root.String()
 	}
 	m.AICHOff = pf.aich.off
-	if pf.rootKept {
+	if pf.root != [32]byte{} {
 		m.Root = hex.EncodeToString(pf.root[:])
 	}
 	for root := range pf.badRoots {
 		m.BadRoots = append(m.BadRoots, hex.EncodeToString(root[:]))
 	}
+	m.Sides = pf.sidesMetaLocked()
 	m.Priority, m.Preview = pf.priority, pf.preview
 	for _, h := range pf.hashSet {
 		m.HashSet = append(m.HashSet, h.String())
@@ -513,7 +498,17 @@ func (pf *PartFile) Close() error {
 func (pf *PartFile) Progress() (done, size int64) {
 	pf.mu.Lock()
 	defer pf.mu.Unlock()
-	return pf.done.Total(), pf.Size
+	done = pf.done.Total()
+	// With what one root brought so far; of several, the best.
+	for _, s := range pf.sides {
+		n := int64(0)
+		for p := range pf.verified {
+			pr := pf.partRange(p)
+			n += max(pf.done.Covered(pr), s.have.Covered(pr))
+		}
+		done = max(done, n)
+	}
+	return done, pf.Size
 }
 
 // Corrupt returns how many parts failed verification so far.
@@ -657,15 +652,11 @@ func (pf *PartFile) Reserve(owner string, avail []bool, n int) []Range {
 		if pf.aichHeldLocked(p, now) {
 			continue // waiting for its AICH recovery data
 		}
-		if pf.heldForB3Locked(p, now) {
-			continue // ed3k fills it alone, to prove its root
-		}
 		if pf.isolate[p] && pf.writtenByOther(p, owner) && !others[p] && time.Since(pf.lastWr[p]) > isolateAbandon {
 			// Its single peer went away: start the part over, and take
 			// the part's blocks from it.
 			pr := pf.partRange(p)
 			pf.done.Remove(pr)
-			pf.b3.Remove(pr)
 			delete(pf.writers, p)
 			delete(pf.unknown, p)
 			delete(pf.lastWr, p)
@@ -680,11 +671,22 @@ func (pf *PartFile) Reserve(owner string, avail []bool, n int) []Range {
 		}
 		cands = append(cands, cand{p, pf.done.Covered(pf.partRange(p)) + inFlight[p], rand.IntN(1 << 30)})
 	}
+	side := map[int]bool{}
+	for _, s := range pf.sides {
+		for _, c := range cands {
+			if s.open && s.have.Covered(pf.partRange(c.part)) > 0 {
+				side[c.part] = true
+			}
+		}
+	}
 	last := len(pf.verified) - 1
 	ends := func(p int) bool { return pf.preview && (p == 0 || p == last) }
 	sort.Slice(cands, func(i, j int) bool {
 		if ei, ej := ends(cands[i].part), ends(cands[j].part); ei != ej {
 			return ei // preview: the first and last parts before the rest
+		}
+		if si, sj := side[cands[i].part], side[cands[j].part]; si != sj {
+			return sj // ed3k is at it: the others first
 		}
 		if pf.preview {
 			return cands[i].part < cands[j].part // then in order, to watch it
@@ -700,9 +702,6 @@ func (pf *PartFile) Reserve(owner string, avail []bool, n int) []Range {
 		pr := pf.partRange(c.part)
 		for start := pr.Start; start < pr.End && len(out) < n; start += peer.BlockSize {
 			blk := Range{start, min(start+peer.BlockSize, pr.End)}
-			if start == pr.Start {
-				pf.takeFromB3Locked(c.part)
-			}
 			if pf.done.Contains(blk) {
 				continue
 			}
@@ -894,15 +893,8 @@ func (pf *PartFile) writeLocked(owner string, off int64, data []byte) (int64, []
 	if pieces := pf.done.Pieces(blk) - pf.done.Pieces(Range{off, end}) + 1; pieces > maxPiecesPerBlock {
 		return 0, nil, ErrNotReserved
 	}
-	// Bytes checked against the BLAKE3 root stay as they are.
-	for pos := off; pos < end; {
-		gap := pf.b3.nextGap(Range{pos, end})
-		if gap.Len() > 0 {
-			if _, err := pf.f.WriteAt(data[gap.Start-off:gap.End-off], gap.Start); err != nil {
-				return 0, nil, err
-			}
-		}
-		pos = gap.End
+	if _, err := pf.f.WriteAt(data, off); err != nil {
+		return 0, nil, err
 	}
 	before := pf.done.Covered(blk)
 	pf.done.Add(Range{off, end})
@@ -945,41 +937,52 @@ func (pf *PartFile) applyVerifyLocked(p int, ok bool) {
 		pf.checked[p] = true
 		delete(pf.isolate, p)
 		pf.aichDropLocked(p)
-		if pf.b3.Contains(pr) {
-			pf.proveRootLocked()
+		for _, s := range pf.sides {
+			if !s.busy[p] {
+				pf.clearSideLocked(s, p)
+			}
 		}
 	} else {
 		pf.done.Remove(pr)
 		pf.corrupt++
-		if pf.b3.Contains(pr) {
-			// All of it is right under the BLAKE3 root: that root is of
-			// another file, and no peer is to blame (§14.4).
-			pf.dropRootLocked()
-		} else {
-			if pf.b3.Covered(pr) > 0 {
-				// The root, or an eD2K peer: ed3k has to prove itself again
-				// with a part of its own.
-				pf.proven = false
-				if pf.rootFails++; pf.rootFails >= maxRootFails {
-					pf.dropRootLocked()
-				}
-			}
-			pf.blameLocked(p)
-			pf.aichFailedLocked(p)
-		}
+		pf.blameLocked(p)
+		pf.aichFailedLocked(p)
 	}
-	pf.b3.Remove(pr)
-	delete(pf.b3Hold, p)
 	delete(pf.writers, p)
 	delete(pf.unknown, p)
 	delete(pf.lastWr, p)
 	pf.dirty = true
 	// Drop reservations inside this part either way: verified blocks are
 	// no longer needed and corrupt ones must be re-reserved.
+	pf.releasePartLocked(pr)
+}
+
+func (pf *PartFile) releasePartLocked(pr Range) {
 	for start := pr.Start; start < pr.End; start += peer.BlockSize {
 		delete(pf.reserved, start)
 		delete(pf.resAt, start)
 	}
+}
+
+// completedLocked marks the parts of off to end that are whole and not
+// verified as being hashed, and returns them.
+func (pf *PartFile) completedLocked(off, end int64) []verifyJob {
+	var jobs []verifyJob
+	for p := int(off / ed2k.PartSize); p <= int((end-1)/ed2k.PartSize); p++ {
+		if pf.verified[p] || pf.verifying[p] || !pf.done.Contains(pf.partRange(p)) {
+			continue
+		}
+		want, known := pf.wantLocked(p)
+		if !known {
+			continue // can't verify yet; SetHashSet will do it
+		}
+		if pf.verifying == nil {
+			pf.verifying = map[int]bool{}
+		}
+		pf.verifying[p] = true
+		jobs = append(jobs, verifyJob{p, want})
+	}
+	return jobs
 }
 
 // banAfter is how many parts a peer may send on its own that fail
@@ -1025,7 +1028,6 @@ func (pf *PartFile) blameLocked(p int) {
 			for q, ws := range pf.writers {
 				if ws[owner] && !pf.verified[q] {
 					pf.done.Remove(pf.partRange(q))
-					pf.b3.Remove(pf.partRange(q))
 					delete(pf.writers, q)
 					delete(pf.lastWr, q)
 					pf.dirty = true
@@ -1254,6 +1256,7 @@ func (pf *PartFile) Finish(dir string) (string, error) {
 		os.Remove(pf.dataPath)
 	}
 	os.Remove(pf.metaPath)
+	os.RemoveAll(pf.sidesDir())
 	return dst, nil
 }
 
@@ -1290,6 +1293,7 @@ func (pf *PartFile) Delete() error {
 	pf.mu.Unlock()
 	err1 := os.Remove(pf.dataPath)
 	err2 := os.Remove(pf.metaPath)
+	os.RemoveAll(pf.sidesDir())
 	if err1 != nil && !os.IsNotExist(err1) {
 		return err1
 	}

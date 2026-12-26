@@ -401,6 +401,19 @@ const (
 	beforeSuffix = ".before"
 )
 
+// KeepAddedSettings is called once this version has proven to work: from
+// then on what is in mymule.conf is the user's, and is never undone.
+func KeepAddedSettings() error {
+	p, err := SettingsPath()
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(p + beforeSuffix); !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
 // UndoAddedSettings takes out of mymule.conf the settings this version added
 // to it last. It is for going back to the version before after a failed
 // update: that one refuses to start with settings it does not know. Other

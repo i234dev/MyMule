@@ -4,11 +4,11 @@ import (
 	"bytes"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
-
-	"mymule/ed3k/transfer"
 
 	"mymule/internal/ed2k"
 	"mymule/internal/md4"
@@ -61,10 +61,10 @@ func putBlocks(t *testing.T, f *ED3KFile, data []byte, from, to int) error {
 }
 
 // peerFills downloads what Reserve gives a peer of data, up to max blocks.
-func peerFills(t *testing.T, pf *PartFile, owner string, data []byte, max int) (n int) {
+func peerFills(t *testing.T, pf *PartFile, owner string, avail []bool, data []byte, max int) (n int) {
 	t.Helper()
 	for n < max {
-		blocks := pf.Reserve(owner, nil, 1)
+		blocks := pf.Reserve(owner, avail, 1)
 		if len(blocks) == 0 {
 			return n
 		}
@@ -76,145 +76,244 @@ func peerFills(t *testing.T, pf *PartFile, owner string, data []byte, max int) (
 	return n
 }
 
-// One file from both networks: once the root is proven, ed3k fills in where
-// an eD2K peer is, whose unchecked bytes there are replaced for good.
-func TestBothNetworksFillOneFile(t *testing.T) {
-	data := make([]byte, 3*ed2k.PartSize+1<<20)
-	rand.Read(data)
-	m, h, set, done := ed3kManager(t, data)
-	pf := m.files[h].pf
-	if err := pf.SetHashSet(set); err != nil {
+// fetch is what ed3k/transfer does with one source that has all of data: the
+// last block first, then in order, each taken from the disk when it is right
+// there. It ends after max blocks from the source.
+func fetch(t *testing.T, m *Manager, h ed2k.Hash, root [32]byte, data []byte, max int) (got int, err error) {
+	t.Helper()
+	f := m.ED3KOpen(h, root)
+	if f == nil {
+		t.Fatal("not opened")
+	}
+	defer f.Close()
+	if err := f.Complete(t.Context()); err != nil {
+		return 0, err
+	}
+	n := (len(data) + b3Block - 1) / b3Block
+	for i := range n {
+		off := (i + n - 1) % n * b3Block
+		want := data[off:min(off+b3Block, len(data))]
+		buf := make([]byte, len(want))
+		if _, err := f.ReadAt(buf, int64(off)); err == nil && bytes.Equal(buf, want) {
+			continue
+		}
+		if _, err := f.Unchecked().ReadAt(buf, int64(off)); err != nil || !bytes.Equal(buf, want) {
+			if got == max {
+				return got, nil
+			}
+			got++
+		}
+		if _, err := f.WriteAt(want, int64(off)); err != nil {
+			return got, err
+		}
+	}
+	return got, f.Complete(t.Context())
+}
+
+func reopen(t *testing.T, m *Manager, h ed2k.Hash) *PartFile {
+	t.Helper()
+	f := m.files[h]
+	if err := f.pf.Close(); err != nil {
 		t.Fatal(err)
 	}
-	blocks := pf.Reserve("peer", []bool{false, true, false, false}, 3)
-	first := blocks[0]
-	bad := bytes.Repeat([]byte{0xAA}, 10000)
-	if _, err := pf.Write("peer", first.Start, bad); err != nil {
+	pf, err := Open(f.pf.metaPath)
+	if err != nil {
 		t.Fatal(err)
 	}
-	f := m.ED3KOpen(h, [32]byte{1})
-	at := first.Start / b3Block * b3Block
-	if f.Wants(at, b3Block) {
-		t.Fatal("an unproven root may write into the peer's part")
+	f.pf = pf
+	t.Cleanup(func() { m.wg.Wait(); pf.Close() })
+	return pf
+}
+
+func finished(t *testing.T, m *Manager, done chan string, data []byte) {
+	t.Helper()
+	select {
+	case path := <-done:
+		if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, data) {
+			t.Fatal("finished file differs:", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("not finished")
 	}
-	if _, err := f.WriteAt(data[at:at+b3Block], at); !errors.Is(err, transfer.ErrUnwanted) {
-		t.Fatal(err)
-	}
-	// A part of its own proves it.
-	part := int(ed2k.PartSize) / b3Block * b3Block
-	if err := putBlocks(t, f, data, 0, part); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.WriteAt(data[part:ed2k.PartSize], int64(part)); err != nil {
-		t.Fatal(err)
-	}
-	if !f.Wants(at, b3Block) {
-		t.Fatal("a proven root is not used")
-	}
-	if _, err := f.WriteAt(data[at:at+b3Block], at); err != nil {
-		t.Fatal(err)
-	}
-	pf.mu.Lock()
-	pf.reserved[first.Start] = "peer"
-	pf.mu.Unlock()
-	pf.Write("peer", first.Start, bad)
-	got := make([]byte, 10000)
-	if _, err := f.ReadAt(got, first.Start); err != nil || !bytes.Equal(got, data[first.Start:first.Start+10000]) {
-		t.Fatal("checked data overwritten:", err)
-	}
-	if err := putBlocks(t, f, data, 0, len(data)); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := os.ReadFile(<-done); err != nil || !bytes.Equal(got, data) {
-		t.Fatal("finished file differs:", err)
+	m.wg.Wait()
+	if left, _ := filepath.Glob(filepath.Join(m.cfg.TempDir, "*")); len(left) != 0 {
+		t.Fatal("left behind:", left)
 	}
 }
 
-// Review of the integration, 3: whoever claims a false root and brings a
-// block now and then cannot hold up what eD2K brings.
-func TestFalseRootCannotStall(t *testing.T) {
-	data := make([]byte, 2*ed2k.PartSize+5)
-	rand.Read(data)
-	other := make([]byte, len(data))
-	rand.Read(other)
+func random(n int64) []byte {
+	b := make([]byte, n)
+	rand.Read(b)
+	return b
+}
+
+// One file from both networks: what eD2K sent and is right under the root is
+// used, what is wrong costs a block, and nobody waits for the other.
+func TestBothNetworksFillOneFile(t *testing.T) {
+	data := random(3*ed2k.PartSize + 1<<20)
 	m, h, set, done := ed3kManager(t, data)
+	pf := m.files[h].pf
+	pf.SetHashSet(set)
+	peerFills(t, pf, "peer", []bool{false, true, false, false}, data, 20)
+	r := pf.Reserve("bad", []bool{false, false, true, false}, 1)[0]
+	pf.Write("bad", r.Start, make([]byte, r.Len()))
+	got, err := fetch(t, m, h, [32]byte{1}, data, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if all := (len(data) + b3Block - 1) / b3Block; got > all-10 {
+		t.Fatalf("%d of %d blocks fetched: those of the peer were not used", got, all)
+	}
+	finished(t, m, done, data)
+}
+
+// Second review, A, C and E: whatever state eD2K left the parts in, one source
+// with the file completes it in one go.
+func TestED3KFinishesAlone(t *testing.T) {
+	for name, prepare := range map[string]func(pf *PartFile, data []byte, set []ed2k.Hash){
+		"nothing here":     func(pf *PartFile, _ []byte, set []ed2k.Hash) { pf.SetHashSet(set) },
+		"no hash set":      func(*PartFile, []byte, []ed2k.Hash) {},
+		"a peer left":      func(pf *PartFile, data []byte, _ []ed2k.Hash) { peerFills(t, pf, "p", nil, data, 1) },
+		"a peer is active": func(pf *PartFile, _ []byte, set []ed2k.Hash) { pf.SetHashSet(set); pf.Reserve("p", nil, 50) },
+		"isolated part": func(pf *PartFile, data []byte, set []ed2k.Hash) {
+			pf.SetHashSet(set)
+			pf.isolate[0] = true
+			peerFills(t, pf, "p", nil, data, 1)
+		},
+	} {
+		for _, size := range []int64{5 << 20, 4*ed2k.PartSize + 99, 2 * ed2k.PartSize} {
+			t.Run(fmt.Sprint(name, " ", size), func(t *testing.T) {
+				data := random(size)
+				m, h, set, done := ed3kManager(t, data)
+				prepare(m.files[h].pf, data, set)
+				if _, err := fetch(t, m, h, [32]byte{1}, data, 1000); err != nil {
+					t.Fatal(err)
+				}
+				finished(t, m, done, data)
+			})
+		}
+	}
+}
+
+// Second review, A and B: neither a restart nor a source that is away costs
+// what is here already.
+func TestED3KDataKept(t *testing.T) {
+	for _, size := range []int64{5 << 20, 4*ed2k.PartSize + 99} {
+		data := random(size)
+		m, h, _, done := ed3kManager(t, data)
+		all := (len(data) + b3Block - 1) / b3Block
+		got, err := fetch(t, m, h, [32]byte{1}, data, all/2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range 10 { // its source is away; others claim other roots
+			for _, root := range [][32]byte{{1}, {byte(i + 2)}} {
+				f := m.ED3KOpen(h, root)
+				f.Complete(t.Context())
+				f.Close()
+			}
+		}
+		pf := reopen(t, m, h)
+		if have, _ := pf.Progress(); have < int64(got-1)*b3Block {
+			t.Fatal("lost: have", have, "of", got, "blocks")
+		}
+		if roots := pf.SideRoots(); len(roots) != 1 || roots[0] != [32]byte{1} {
+			t.Fatal(roots)
+		}
+		more, err := fetch(t, m, h, [32]byte{1}, data, 1000)
+		if err != nil || got+more != all {
+			t.Fatalf("%v: %d and %d blocks of %d", err, got, more, all)
+		}
+		finished(t, m, done, data)
+	}
+}
+
+// Bytes damaged on the disk while MyMule was stopped are got again, and the
+// root is not blamed for them.
+func TestED3KDataDamaged(t *testing.T) {
+	data := random(ed2k.PartSize + 1<<20)
+	m, h, _, done := ed3kManager(t, data)
+	root := [32]byte{1}
+	fetch(t, m, h, root, data, 39)
+	pf := m.files[h].pf
+	path := pf.sidePath(pf.sides[0], 0)
+	pf = reopen(t, m, h)
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b[5]++
+	os.WriteFile(path, b, 0o600)
+	for range 3 {
+		if _, err = fetch(t, m, h, root, data, 1000); pf.BadRoot(root) {
+			t.Fatal("the root was blamed:", err)
+		}
+		if pf.Complete() {
+			finished(t, m, done, data)
+			return
+		}
+	}
+	t.Fatal(err)
+}
+
+// Second review, D: bad data from eD2K peers never costs a true root.
+func TestBadPeersDoNotCostRoot(t *testing.T) {
+	data := random(5*ed2k.PartSize + 5)
+	m, h, set, done := ed3kManager(t, data)
+	pf := m.files[h].pf
+	pf.SetHashSet(set)
+	root := [32]byte{1}
+	fetch(t, m, h, root, data, 60)
+	for p := 2; p < 5; p++ {
+		avail := make([]bool, 6)
+		avail[p] = true
+		peerFills(t, pf, fmt.Sprint("bad", p), avail, make([]byte, len(data)), 1000)
+	}
+	if pf.Corrupt() == 0 || pf.BadRoot(root) {
+		t.Fatal(pf.Corrupt(), pf.BadRoot(root))
+	}
+	if _, err := fetch(t, m, h, root, data, 1000); err != nil {
+		t.Fatal(err)
+	}
+	finished(t, m, done, data)
+}
+
+// First review, 3: whoever claims a false root and brings a block now and then
+// costs what eD2K brings nothing.
+func TestFalseRootCannotStall(t *testing.T) {
+	data := random(2*ed2k.PartSize + 5)
+	other := random(int64(len(data)))
+	m, h, set, _ := ed3kManager(t, data)
 	pf := m.files[h].pf
 	pf.SetHashSet(set)
 	perPart := int((ed2k.PartSize + peer.BlockSize - 1) / peer.BlockSize)
 	sent := 0
-	for try := 0; !pf.Complete() && try < 200; try++ {
+	for i := 0; !pf.Complete(); i++ {
 		if f := m.ED3KOpen(h, [32]byte{9}); f != nil {
-			for off := int64(0); off < int64(len(data)); off += b3Block {
-				if end := min(off+b3Block, int64(len(data))); f.Wants(off, int(end-off)) && !pf.Has(Range{off, end}) {
-					f.WriteAt(other[off:end], off)
-					break
-				}
-			}
+			off := i % (len(data) / b3Block) * b3Block
+			f.WriteAt(other[off:off+b3Block], int64(off))
 			f.Close()
 		}
-		n := peerFills(t, pf, "honest", data, perPart/4)
-		if sent += n; n == 0 { // nothing for the peer: time passes
-			pf.mu.Lock()
-			for _, hold := range pf.b3Hold {
-				hold.last = hold.last.Add(-time.Minute)
-				hold.since = hold.since.Add(-time.Minute)
-			}
-			pf.mu.Unlock()
+		n := peerFills(t, pf, "honest", nil, data, 7)
+		if n == 0 {
+			t.Fatal("nothing left for the honest peer")
 		}
+		sent += n
 	}
-	if !pf.Complete() {
-		t.Fatal("the download never ends")
-	}
-	if sent > 2*(2*perPart+1) {
+	if sent != 2*perPart+1 {
 		t.Fatalf("the honest peer sent %d blocks for a file of %d", sent, 2*perPart+1)
 	}
-	if pf.Banned("honest") || len(pf.strikes) != 0 {
-		t.Fatal("the honest peer was blamed")
-	}
-	path, err := pf.Finish(m.cfg.IncomingDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, _ := os.ReadFile(path); !bytes.Equal(got, data) {
-		t.Fatal("wrong file")
-	}
-	_ = done
 }
 
-// A part eD2K verified, read under the root, proves it.
-func TestVerifiedPartProvesRoot(t *testing.T) {
-	data := make([]byte, 2*ed2k.PartSize+5)
-	rand.Read(data)
-	m, h, set, _ := ed3kManager(t, data)
+// First review, 4, and second, F: a late hash set is checked without
+// holding up the status, and settles what ed3k brought before.
+func TestLateHashSet(t *testing.T) {
+	data := random(2*ed2k.PartSize + 5)
+	m, h, set, done := ed3kManager(t, data)
 	pf := m.files[h].pf
-	pf.SetHashSet(set)
-	for {
-		blocks := pf.Reserve("peer", []bool{true, false, false}, 60)
-		if len(blocks) == 0 {
-			break
-		}
-		for _, b := range blocks {
-			pf.Write("peer", b.Start, data[b.Start:b.End])
-		}
-	}
+	peerFills(t, pf, "p", []bool{true, false, false}, data, 1000)
 	f := m.ED3KOpen(h, [32]byte{1})
-	if pf.proven {
-		t.Fatal("proven by nothing")
-	}
-	f.Checked(b3Block, b3Block)
-	if !pf.proven {
-		t.Fatal("not proven")
-	}
-}
-
-// Review of the integration, 4: hashing the parts of a late hash set does not
-// hold up the status.
-func TestLateHashSetDoesNotBlock(t *testing.T) {
-	data := make([]byte, 2*ed2k.PartSize+5)
-	rand.Read(data)
-	m, h, set, _ := ed3kManager(t, data)
-	f := m.ED3KOpen(h, [32]byte{1})
-	if err := putBlocks(t, f, data, 0, len(data)-b3Block); err != nil {
+	if err := putBlocks(t, f, data, int(ed2k.PartSize)/b3Block*b3Block, len(data)); err != nil {
 		t.Fatal(err)
 	}
 	old := hashPart
@@ -222,7 +321,7 @@ func TestLateHashSetDoesNotBlock(t *testing.T) {
 	hashPart = func(f *os.File, r Range, want ed2k.Hash) bool { hashing <- true; <-release; return old(f, r, want) }
 	defer func() { hashPart = old }()
 	ended := make(chan error, 1)
-	go func() { ended <- m.files[h].pf.SetHashSet(set) }()
+	go func() { ended <- pf.SetHashSet(set) }()
 	<-hashing
 	status := make(chan bool)
 	go func() { m.Status(); close(status) }()
@@ -233,6 +332,34 @@ func TestLateHashSetDoesNotBlock(t *testing.T) {
 	}
 	close(release)
 	if err := <-ended; err != nil {
+		t.Fatal(err)
+	}
+	m.hashSetCame(h)
+	finished(t, m, done, data)
+}
+
+// Cancelling a download leaves nothing, nor does one whose state file is gone.
+func TestED3KDataRemoved(t *testing.T) {
+	data := random(5 << 20)
+	m, h, _, _ := ed3kManager(t, data)
+	fetch(t, m, h, [32]byte{1}, data, 5)
+	pf := m.files[h].pf
+	dir := pf.sidesDir()
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatal(err)
+	}
+	pf.Delete()
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	mine := filepath.Join(m.cfg.TempDir, "my files.ed3k")
+	os.MkdirAll(filepath.Join(dir, "x"), 0o755)
+	os.Mkdir(mine, 0o755)
+	LoadAll(m.cfg.TempDir)
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(mine); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -322,58 +449,25 @@ func TestFalsePair(t *testing.T) {
 	})
 }
 
-// A claimed root nothing came for makes room for another; one from a link,
-// or with data, is kept over a restart.
+// A root from a link is kept over a restart, as is one found false; a mere
+// claim is not.
 func TestRootKept(t *testing.T) {
-	data := make([]byte, 1<<20)
-	rand.Read(data)
-	m, h, _, _ := ed3kManager(t, data)
-	pf := m.files[h].pf
+	data := random(ed2k.PartSize + 5)
+	m := NewManager(Config{TempDir: t.TempDir(), IncomingDir: t.TempDir()})
+	h, set := ed2kOf(data)
+	if err := m.AddLink(ed2k.Link{Name: "f.bin", Size: int64(len(data)), Hash: h, Root: [32]byte{3}}); err != nil {
+		t.Fatal(err)
+	}
+	m.files[h].pf.SetHashSet(set)
 	m.ED3KOpen(h, [32]byte{1}).Close()
-	if _, known := pf.Root(); known {
-		t.Fatal("a mere claim stays")
-	}
-	f := m.ED3KOpen(h, [32]byte{2})
-	f.WriteAt(data[:b3Block], 0)
-	for range maxIdleRoot {
-		f.Close()
-		if root, _ := pf.Root(); root != [32]byte{2} {
-			t.Fatal("given up too soon")
-		}
-	}
-	f.Close() // nothing more came of it
-	if done, _ := pf.Progress(); done != 0 {
-		t.Fatal("an abandoned root left data")
-	}
-	f = m.ED3KOpen(h, [32]byte{3})
-	if err := putBlocks(t, f, data, 0, len(data)-b3Block); err != nil {
+	if _, err := fetch(t, m, h, [32]byte{4}, random(int64(len(data))), 1000); !errors.Is(err, ErrPairFalse) {
 		t.Fatal(err)
 	}
-	pf.mu.Lock()
-	pf.proveRootLocked()
-	pf.mu.Unlock()
-	f.Close()
-	if err := pf.Save(); err != nil {
-		t.Fatal(err)
+	reopen(t, m, h)
+	if w := m.ED3KWants(); len(w) != 1 || len(w[0].Roots) != 1 || w[0].Roots[0] != [32]byte{3} {
+		t.Fatal(w)
 	}
-	pf.Close()
-	again, err := Open(pf.metaPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer again.Close()
-	if root, _ := again.Root(); root != [32]byte{3} {
-		t.Fatal("root lost:", root)
-	}
-}
-
-func TestNextGap(t *testing.T) {
-	var s RangeSet
-	s.Add(Range{10, 20})
-	s.Add(Range{30, 40})
-	for _, c := range [][4]int64{{0, 50, 0, 10}, {10, 50, 20, 30}, {12, 18, 18, 18}, {30, 50, 40, 50}, {40, 50, 40, 50}, {20, 25, 20, 25}} {
-		if got := s.nextGap(Range{c[0], c[1]}); got != (Range{c[2], c[3]}) {
-			t.Errorf("%v: %v", c, got)
-		}
+	if m.ED3KOpen(h, [32]byte{4}) != nil {
+		t.Fatal("a false root is taken again after a restart")
 	}
 }

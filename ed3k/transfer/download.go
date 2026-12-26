@@ -737,7 +737,6 @@ const (
 	valuesLater                    // the source refused its values until src.hashesBusy
 	valuesElsewhere                // the source doesn't hold its values (NOT_FOUND)
 	claimed                        // another worker of the job fetches it
-	unwanted                       // the storage does not want it now (Chooser)
 )
 
 func downloadBlocks(src *source, root filehash.Digest, size uint64, dst *counted, job *assembly) error {
@@ -789,7 +788,7 @@ func downloadBlocks(src *source, root filehash.Digest, size uint64, dst *counted
 				progress = true
 			case valuesLater, claimed:
 				again = true
-			case valuesElsewhere, unwanted:
+			case valuesElsewhere:
 				missing = true
 			}
 		}
@@ -844,11 +843,6 @@ func (src *source) fetch(root filehash.Digest, size, pos uint64, cache *rangeCac
 		}
 		if job != nil && job.isDone(pos) {
 			return present, nil
-		}
-		if job != nil {
-			if c, ok := job.dst.(Chooser); ok && !c.Wants(int64(pos*filehash.BlockSize), int(min(size-pos*filehash.BlockSize, filehash.BlockSize))) {
-				return unwanted, nil
-			}
 		}
 		var verified *filehash.VerifiedRange
 		if total > 1 {
@@ -924,8 +918,6 @@ func (src *source) fetch(root filehash.Digest, size, pos uint64, cache *rangeCac
 		switch {
 		case err == nil:
 			return fetched, nil
-		case errors.Is(err, ErrUnwanted):
-			return unwanted, nil
 		case errors.Is(err, errNotHeld):
 			return notHeld, nil
 		case errors.Is(err, errSlotLost):
@@ -1081,9 +1073,6 @@ func readBlock(src *source, root filehash.Digest, size, pos uint64, verified *fi
 	if job != nil {
 		buf := make([]byte, length)
 		if n, _ := job.dst.ReadAt(buf, int64(offset)); n == len(buf) && verify(buf) == nil {
-			if c, ok := job.dst.(Chooser); ok {
-				c.Checked(int64(offset), len(buf))
-			}
 			return nil
 		}
 		if job.legacy != nil {

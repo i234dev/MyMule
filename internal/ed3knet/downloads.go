@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"mymule/ed3k/filehash"
@@ -188,21 +189,17 @@ func (e *Engine) nextLocked(h ed2k.Hash) time.Time {
 
 // download gets what it can of one download and returns when to try again.
 func (e *Engine) download(ctx context.Context, dl Downloads, w download.ED3KWant, j *job) time.Time {
-	root := filehash.Digest(w.Root)
-	if root == (filehash.Digest{}) {
-		claims := e.claims(dl, w)
-		// Looked for again even when some are known: they may be false.
-		if (len(claims) == 0 || j.claim >= len(claims)) && !time.Now().Before(j.find) {
-			j.find = time.Now().Add(findAgain)
-			e.findRoots(ctx, w)
-			claims = e.claims(dl, w)
-		}
-		if len(claims) == 0 {
-			return j.find
-		}
-		root = claims[j.claim%len(claims)]
-		j.claim++
+	claims := e.claims(dl, w)
+	// Looked for again even when some are known: they may be false.
+	if (len(claims) == 0 || j.claim >= len(claims)) && !time.Now().Before(j.find) {
+		j.find = time.Now().Add(findAgain)
+		e.findRoots(ctx, w)
+		claims = e.claims(dl, w)
 	}
+	if len(claims) == 0 {
+		return j.find
+	}
+	root := claims[j.claim%len(claims)]
 	f := dl.ED3KOpen(w.Hash, root)
 	if f == nil {
 		return time.Now().Add(time.Minute) // stopped, or that root was wrong
@@ -218,8 +215,8 @@ func (e *Engine) download(ctx context.Context, dl Downloads, w download.ED3KWant
 	if !dl.ED3KRunning(w.Hash) {
 		return time.Now().Add(time.Minute)
 	}
-	before := e.received.Load()
-	err := e.node.Resume(ctx, nil, root, uint64(w.Size), f, nil)
+	in := &counting{ED3KFile: f}
+	err := e.node.Resume(ctx, nil, root, uint64(w.Size), in, f.Unchecked())
 	if err == nil {
 		err = f.Complete(ctx)
 	}
@@ -235,16 +232,38 @@ func (e *Engine) download(ctx context.Context, dl Downloads, w download.ED3KWant
 		return later(time.Now().Add(retryAfter), kept.Retry)
 	case ctx.Err() == nil:
 		e.cfg.Debug("ed3k: %s: %v", w.Name, err)
-		if e.received.Load() > before {
+		if in.n.Load() > 0 {
 			return time.Now().Add(min(retryAfter, time.Minute)) // it goes on
 		}
 	}
+	j.claim++ // it brought nothing: another root next, if one is known
 	return time.Now().Add(retryAfter)
+}
+
+// counting counts what one try writes.
+type counting struct {
+	*download.ED3KFile
+	n atomic.Int64
+}
+
+func (c *counting) WriteAt(p []byte, off int64) (int, error) {
+	n, err := c.ED3KFile.WriteAt(p, off)
+	c.n.Add(int64(n))
+	return n, err
 }
 
 // claims are the roots named for a download, those found false left out.
 func (e *Engine) claims(dl Downloads, w download.ED3KWant) []filehash.Digest {
-	return slices.DeleteFunc(e.pairs.get(w.Hash, w.Size), func(root filehash.Digest) bool { return dl.ED3KBadRoot(w.Hash, root) })
+	var roots []filehash.Digest
+	for _, root := range w.Roots {
+		roots = append(roots, root)
+	}
+	for _, root := range e.pairs.get(w.Hash, w.Size) {
+		if !slices.Contains(roots, root) {
+			roots = append(roots, root)
+		}
+	}
+	return slices.DeleteFunc(roots, func(root filehash.Digest) bool { return dl.ED3KBadRoot(w.Hash, root) })
 }
 
 func later(a, b time.Time) time.Time {

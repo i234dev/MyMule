@@ -145,6 +145,8 @@ type Link struct {
 	Hash Hash
 	// AICH is the file's AICH hash, from an h= field (zero: none).
 	AICH aich.Hash
+	// Root is the file's BLAKE3 root, from an ed3k link (zero: none).
+	Root [32]byte
 }
 
 func (l Link) String() string {
@@ -168,6 +170,9 @@ func ValidSize(n int64) bool { return n > 0 && n <= MaxFileSize }
 func ParseLink(s string) (Link, error) {
 	var l Link
 	s = strings.TrimSpace(s)
+	if len(s) > 5 && strings.EqualFold(s[:5], "ed3k:") {
+		return parseED3K(s)
+	}
 	if !strings.HasPrefix(strings.ToLower(s), "ed2k://|file|") {
 		return l, fmt.Errorf("not an ed2k file link")
 	}

@@ -357,30 +357,32 @@ func (m *Manager) SearchGlobal(ctx context.Context, q server.Query, wait time.Du
 	c := m.srv
 	m.mu.Unlock()
 	useUDP := m.udp != nil && m.cfg.Servers != nil
-	if c == nil && !useUDP && m.cfg.KadSearch == nil {
+	if c == nil && !useUDP && m.cfg.KadSearch == nil && m.cfg.ED3KSearch == nil {
 		return nil, 0, ErrNoServer
 	}
 
-	// Kad, alongside the servers.
+	// Kad and ed3k, alongside the servers.
+	kctx, cancelKad := context.WithTimeout(ctx, kadSearchWait)
+	defer cancelKad()
+	var others sync.WaitGroup
 	kadDone := make(chan struct{})
-	if m.cfg.KadSearch != nil {
-		kctx, cancelKad := context.WithTimeout(ctx, kadSearchWait)
-		defer cancelKad()
-		go func() {
-			defer close(kadDone)
-			safe.Catch(m.cfg.Log, "kad search", func() {
-				m.cfg.KadSearch(kctx, q, func(r server.Result) {
-					// From other users, through Kad: an absurd size would
-					// make a download allocate too much.
+	for name, search := range map[string]func(context.Context, server.Query, func(server.Result)) error{"kad": m.cfg.KadSearch, "ed3k": m.cfg.ED3KSearch} {
+		if search == nil {
+			continue
+		}
+		others.Go(func() {
+			safe.Catch(m.cfg.Log, name+" search", func() {
+				search(kctx, q, func(r server.Result) {
+					// From other users: an absurd size would make a
+					// download allocate too much.
 					if r.Size <= uint64(ed2k.MaxFileSize) && ed2k.ValidSize(int64(r.Size)) && r.Name != "" {
-						mg.add("kad", r)
+						mg.add(name, r)
 					}
 				})
 			})
-		}()
-	} else {
-		close(kadDone)
+		})
 	}
+	go func() { others.Wait(); close(kadDone) }()
 	defer func() { <-kadDone }()
 
 	tcpDone := make(chan struct{})
@@ -502,8 +504,10 @@ func (mg *resultMerger) results() ([]server.Result, int) {
 		out = append(out, *mg.byHash[h])
 	}
 	n := len(mg.servers)
-	if mg.servers["kad"] {
-		n-- // Kad is not a server
+	for _, network := range []string{"kad", "ed3k"} {
+		if mg.servers[network] {
+			n-- // not a server
+		}
 	}
 	return out, n
 }

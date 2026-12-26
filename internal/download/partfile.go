@@ -4,6 +4,7 @@ package download
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -40,6 +41,10 @@ type PartFile struct {
 	hashSet []ed2k.Hash // nil until known; not needed for single-part files
 
 	done     RangeSet            // bytes written to disk
+	b3       RangeSet            // of done: checked against root in this run (see ed3k.go)
+	root     [32]byte            // BLAKE3 root (ed3k), zero until known
+	rootKept bool                // root came with a link, or data came for it
+	badRoots map[[32]byte]bool   // roots found to be another file's
 	verified []bool              // per part: hash checked OK
 	checked  []bool              // per part: verified in this run, not just per the state file
 	reserved map[int64]string    // block start -> owner (peer key)
@@ -101,6 +106,8 @@ type partMeta struct {
 	// AICHOff: the AICH hash turned out wrong, AICH is not used again
 	// (nor a hash from peers trusted) for this download.
 	AICHOff bool `json:"aich_off,omitempty"`
+	// Root is the file's BLAKE3 root (ed3k), in hexadecimal.
+	Root string `json:"root,omitempty"`
 	// Priority and Preview: see PartFile.
 	Priority int  `json:"priority,omitempty"`
 	Preview  bool `json:"preview,omitempty"`
@@ -173,6 +180,7 @@ func create(dir string, link ed2k.Link, checkSpace bool) (*PartFile, error) {
 		metaPath: base + ".part.json",
 	}
 	pf.trustLinkAICH(link.AICH)
+	pf.root, pf.rootKept = link.Root, link.Root != [32]byte{}
 	f, err := openRegular(pf.dataPath, os.O_RDWR, true)
 	if err != nil {
 		return nil, err
@@ -250,6 +258,9 @@ func Open(metaPath string) (*PartFile, error) {
 		}
 	}
 	pf.aich.off = m.AICHOff
+	if b, err := hex.DecodeString(m.Root); err == nil && len(b) == 32 {
+		pf.root, pf.rootKept = [32]byte(b), true
+	}
 	pf.priority, pf.preview = min(max(m.Priority, Low), High), m.Preview
 	if pf.hashSet == nil && !pf.rootIsPartHash() {
 		// Verified against what? Without the hash set they cannot be
@@ -451,6 +462,9 @@ func (pf *PartFile) metaLocked() ([]byte, error) {
 		m.AICH = pf.aich.root.String()
 	}
 	m.AICHOff = pf.aich.off
+	if pf.rootKept {
+		m.Root = hex.EncodeToString(pf.root[:])
+	}
 	m.Priority, m.Preview = pf.priority, pf.preview
 	for _, h := range pf.hashSet {
 		m.HashSet = append(m.HashSet, h.String())
@@ -626,6 +640,7 @@ func (pf *PartFile) Reserve(owner string, avail []bool, n int) []Range {
 			// the part's blocks from it.
 			pr := pf.partRange(p)
 			pf.done.Remove(pr)
+			pf.b3.Remove(pr)
 			delete(pf.writers, p)
 			delete(pf.unknown, p)
 			delete(pf.lastWr, p)
@@ -851,8 +866,15 @@ func (pf *PartFile) writeLocked(owner string, off int64, data []byte) (int64, []
 	if pieces := pf.done.Pieces(blk) - pf.done.Pieces(Range{off, end}) + 1; pieces > maxPiecesPerBlock {
 		return 0, nil, ErrNotReserved
 	}
-	if _, err := pf.f.WriteAt(data, off); err != nil {
-		return 0, nil, err
+	// Bytes checked against the BLAKE3 root stay as they are.
+	for pos := off; pos < end; {
+		gap := pf.b3.nextGap(Range{pos, end})
+		if gap.Len() > 0 {
+			if _, err := pf.f.WriteAt(data[gap.Start-off:gap.End-off], gap.Start); err != nil {
+				return 0, nil, err
+			}
+		}
+		pos = gap.End
 	}
 	before := pf.done.Covered(blk)
 	pf.done.Add(Range{off, end})
@@ -874,24 +896,7 @@ func (pf *PartFile) writeLocked(owner string, off int64, data []byte) (int64, []
 	}
 
 	// Any part this write completed is to be verified.
-	var jobs []verifyJob
-	first := int(off / ed2k.PartSize)
-	last := int((end - 1) / ed2k.PartSize)
-	for p := first; p <= last; p++ {
-		if pf.verified[p] || pf.verifying[p] || !pf.done.Contains(pf.partRange(p)) {
-			continue
-		}
-		want, known := pf.wantLocked(p)
-		if !known {
-			continue // can't verify yet; SetHashSet will do it
-		}
-		if pf.verifying == nil {
-			pf.verifying = map[int]bool{}
-		}
-		pf.verifying[p] = true
-		jobs = append(jobs, verifyJob{p, want})
-	}
-	return fresh, jobs, nil
+	return fresh, pf.completedLocked(off, end), nil
 }
 
 // verifyLocked checks part p against its hash. On mismatch the part's
@@ -914,9 +919,16 @@ func (pf *PartFile) applyVerifyLocked(p int, ok bool) {
 	} else {
 		pf.done.Remove(pr)
 		pf.corrupt++
-		pf.blameLocked(p)
-		pf.aichFailedLocked(p)
+		if pf.b3.Contains(pr) {
+			// All of it is right under the BLAKE3 root: that root is of
+			// another file, and no peer is to blame (§14.4).
+			pf.dropRootLocked()
+		} else {
+			pf.blameLocked(p)
+			pf.aichFailedLocked(p)
+		}
 	}
+	pf.b3.Remove(pr)
 	delete(pf.writers, p)
 	delete(pf.unknown, p)
 	delete(pf.lastWr, p)
@@ -972,6 +984,7 @@ func (pf *PartFile) blameLocked(p int) {
 			for q, ws := range pf.writers {
 				if ws[owner] && !pf.verified[q] {
 					pf.done.Remove(pf.partRange(q))
+					pf.b3.Remove(pf.partRange(q))
 					delete(pf.writers, q)
 					delete(pf.lastWr, q)
 					pf.dirty = true

@@ -35,7 +35,10 @@ const (
 type Config struct {
 	Slots     int
 	LimitKBps int // 0 = unlimited
-	Library   *share.Library
+	// PreferED3K reports whether a peer gets this file over ed3k: it is not
+	// given a place in the eD2K queue for it too (ed3k §14.4).
+	PreferED3K func(user, file ed2k.Hash) bool
+	Library    *share.Library
 	// Dial connects to a queued HighID peer whose turn has come. The
 	// connection must perform the hello handshake and then report it
 	// through Connected.
@@ -314,6 +317,9 @@ func (m *Manager) onStartUpload(c *peer.Conn, h peer.Hello, ip net.IP, p *proto.
 	copy(hash[:], p.Payload)
 	if m.cfg.Library.Get(hash) == nil {
 		return c.SendHash(proto.ProtoEDonkey, peer.OpFileReqAnsNoFil, hash)
+	}
+	if m.cfg.PreferED3K != nil && m.cfg.PreferED3K(h.UserHash, hash) {
+		return nil // as with a full queue: it may ask again later
 	}
 
 	m.mu.Lock()
@@ -968,6 +974,9 @@ func StatusBits(size int64, avail []bool) []bool {
 	copy(out, avail)
 	return out
 }
+
+// Throttle waits for the upload limit, for n bytes sent outside eD2K.
+func (m *Manager) Throttle(n int) { m.limiter.Wait(n) }
 
 // SetLimit changes the upload speed limit (KB/s, 0 = none) from now on.
 func (m *Manager) SetLimit(kbps int) {

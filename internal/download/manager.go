@@ -155,6 +155,15 @@ type Config struct {
 	// Nil when Kad is off.
 	KadPublishNote func(hash ed2k.Hash, size uint64, name string, rating int, comment string) error
 
+	// PreferED3K reports whether a peer, by its user hash, is reached over
+	// ed3k for this file: it is then not asked over eD2K too (ed3k §14.4).
+	PreferED3K func(user, file ed2k.Hash) bool
+	// OnPeerSource is told the user hash and address of sources, which may
+	// say that they speak ed3k (§14.2).
+	OnPeerSource func(ip net.IP, port uint16, user ed2k.Hash)
+	// ED3KSearch searches ed3k for files, like KadSearch. Nil when it is off.
+	ED3KSearch func(ctx context.Context, q server.Query, found func(server.Result)) error
+
 	// SkipFreeSpaceCheck adds downloads even if the disk has no room for
 	// them. Only for tests that use large made-up downloads.
 	SkipFreeSpaceCheck bool
@@ -230,6 +239,7 @@ type File struct {
 	lastSrcReq   time.Time
 	kadAsked     time.Time // last Kad source search
 	bytes        atomic.Int64
+	ed3k         atomic.Bool // ed3k is looking for or fetching its data
 	finishing    bool
 	finished     bool
 	finishTry    time.Time // last attempt to finish (move the file)
@@ -871,6 +881,9 @@ func (m *Manager) onKadSource(h ed2k.Hash, s kad.Source) {
 	}
 	ip := net.IP(s.IP.AsSlice())
 	src := server.Source{ID: server.IPToU32(ip), Port: s.TCPPort, Crypt: s.Crypt, UserHash: s.UserHash}
+	if m.cfg.OnPeerSource != nil {
+		m.cfg.OnPeerSource(ip, s.TCPPort, s.UserHash)
+	}
 	if added := m.addSources(f, []server.Source{src}, "kad", our, false); added > 0 {
 		m.cfg.Debug("%s: new source %s from Kad", f.pf.Name, src.Addr())
 	}
@@ -906,6 +919,10 @@ func (m *Manager) schedule(ctx context.Context) {
 			}
 			if m.active >= m.cfg.MaxConns {
 				break
+			}
+			if m.cfg.PreferED3K != nil && src.UserHash != (ed2k.Hash{}) && m.cfg.PreferED3K(src.UserHash, f.pf.Hash) {
+				src.NextAsk = now.Add(time.Minute)
+				continue
 			}
 			if src.kadFW != nil {
 				// Reached only when it connects to us: ask its buddy (or
@@ -1620,6 +1637,7 @@ type FileStatus struct {
 	Finished    bool
 	Paused      bool
 	Path        string
+	ED3K        bool  // ed3k is looking for or fetching its data too
 	Priority    int   // Low, Normal or High
 	Preview     bool  // first and last parts, then in order
 	Playable    int64 // bytes verified one after another from the start: can be watched
@@ -1648,7 +1666,7 @@ func (m *Manager) Status() (ServerStatus, []FileStatus) {
 	var pfs []*PartFile
 	for _, f := range m.files {
 		fs := FileStatus{Hash: f.pf.Hash, Name: f.pf.Name, Size: f.pf.Size, Finished: f.finished, Paused: f.paused, Path: f.path,
-			Priority: f.priority}
+			Priority: f.priority, ED3K: f.ed3k.Load()}
 		if dt := now.Sub(f.speedTime).Seconds(); dt >= 1 {
 			b := f.bytes.Load()
 			inst := float64(b-f.speedBytes) / dt

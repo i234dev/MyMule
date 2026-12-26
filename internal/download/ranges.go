@@ -107,3 +107,21 @@ func (s RangeSet) Total() int64 {
 	}
 	return n
 }
+
+// nextGap returns the first part of r that is not in s; empty, at r.End,
+// when there is none.
+func (s RangeSet) nextGap(r Range) Range {
+	pos := r.Start
+	for _, x := range s[s.first(pos):] {
+		if x.Start > pos {
+			return Range{pos, min(x.Start, r.End)}
+		}
+		if pos = max(pos, x.End); pos >= r.End {
+			return Range{r.End, r.End}
+		}
+	}
+	if pos >= r.End {
+		return Range{r.End, r.End}
+	}
+	return Range{pos, r.End}
+}

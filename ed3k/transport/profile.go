@@ -149,6 +149,22 @@ func clientTLSConfig(key *identity.NodeKey, expected [identity.NodeIDSize]byte, 
 	return c
 }
 
+// hintTLSConfig is clientTLSConfig for a peer known by its obf_id only.
+func hintTLSConfig(key *identity.NodeKey, obf [identity.ObfIDSize]byte, wrongPeer *atomic.Bool) *tls.Config {
+	c := baseTLSConfig()
+	applyRPK(c, key, func(pub ed25519.PublicKey) error {
+		if err := checkPeerKey(true, pub, nil); err != nil {
+			return err
+		}
+		if id, err := identity.NodeID(pub); err != nil || identity.ObfID(id) != obf {
+			wrongPeer.Store(true)
+			return ErrWrongPeer
+		}
+		return nil
+	})
+	return c
+}
+
 // PeerIdentity returns the peer's public key and node ID from the state of a
 // completed handshake. It refuses a state whose handshake has not completed
 // (rule 9) and re-applies the strict key check.

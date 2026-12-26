@@ -300,6 +300,24 @@ type source struct {
 	hashCap       uint64          // the count to ask at most, after a BUSY with retry_after
 	missing       map[uint64]bool // blocks whose values the source refused NOT_FOUND
 	peer          nodeID
+	throttle      func(int) // Downloader.Throttle
+}
+
+// readData reads a block's data, at the caller's speed limit.
+func (s *source) readData(block []byte) error {
+	if s.throttle == nil {
+		_, err := io.ReadFull(s, block)
+		return err
+	}
+	for len(block) > 0 {
+		n, err := io.ReadFull(s, block[:min(len(block), throttlePiece)])
+		if err != nil {
+			return err
+		}
+		s.throttle(n)
+		block = block[n:]
+	}
+	return nil
 }
 
 func (s *source) Read(p []byte) (int, error) {
@@ -466,6 +484,9 @@ func (d *Downloader) receive(ctx context.Context, session *protocol.Session, str
 		}()
 	}
 	src := &source{ctx: ctx, stream: stream, idle: time.Minute, peer: session.PeerNodeID()}
+	if d != nil {
+		src.throttle = d.Throttle
+	}
 	stop := context.AfterFunc(ctx, src.interrupt)
 	err := d.transfer(src, session, root, size, dst, job)
 	stop()
@@ -1072,7 +1093,7 @@ func readBlock(src *source, root filehash.Digest, size, pos uint64, verified *fi
 		return ErrBlockLayout
 	}
 	block := make([]byte, msg.Size)
-	if _, err := io.ReadFull(src, block); err != nil {
+	if err := src.readData(block); err != nil {
 		return err
 	}
 	if msg.Plain != 0 {

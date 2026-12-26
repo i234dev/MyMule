@@ -50,6 +50,10 @@ type Config struct {
 	Index              bool
 	Address4, Address6 netip.AddrPort
 	UploadSlots        int
+	// UploadThrottle and DownloadThrottle wait for the program's speed
+	// limits: called with the length of each piece of file data before it
+	// is sent, and after it is received.
+	UploadThrottle, DownloadThrottle func(n int)
 	// Leaf opts out of the ROUTER role. By default a node advertises
 	// ROUTER while open in ≥ 1 family (§2): it may be placed in routing
 	// tables, stores records of every version-1 kind for the targets it is
@@ -131,6 +135,7 @@ func Start(pc net.PacketConn, key *identity.NodeKey, config Config) (*Node, erro
 		return nil, err
 	}
 	n.downloads.Bind(tr)
+	n.uploads.Throttle, n.downloads.Throttle = config.UploadThrottle, config.DownloadThrottle
 	n.downloads.Source = n.sourcePeer
 	n.downloads.Redial = n.redial
 	n.downloads.Moved = n.keptSession
@@ -359,36 +364,94 @@ func (n *Node) Connect(ctx context.Context, contact kad.Contact) (*protocol.Sess
 	stop()
 	cancel()
 	if dial.err == nil {
-		now := time.Now()
-		// Only a report that changed the adopted endpoint or address is an
-		// own address change (§9.2, §10.4); Observe is false for the many
-		// that confirm it (review router 1).
-		if n.observed.Observe(dial.session, now) {
-			status := n.observed.State(contact.Endpoint.Addr().Is6(), now)
-			if status.Endpoint.IsValid() {
-				n.routing.Table(contact.Endpoint.Addr().Is6()).SetAddress(status.Endpoint)
-			}
-			n.refreshShares()
-		}
-		n.routing.Table(contact.Endpoint.Addr().Is6()).ObserveOutbound(dial.session, now)
+		n.dialled(contact, dial.session)
 	}
 	n.mu.Lock()
 	delete(n.pending, contact)
 	if dial.err == nil {
-		n.live[contact] = dial.session
-		context.AfterFunc(dial.session.Context(), func() {
-			n.mu.Lock()
-			defer n.mu.Unlock()
-			if n.live[contact] == dial.session {
-				delete(n.live, contact)
-			}
-		})
-		go n.serve(dial.session)
+		n.keepLive(contact, dial.session)
 	}
 	close(dial.done)
 	n.mu.Unlock()
 	return dial.session, dial.err
 }
+
+// dialled takes what a session this node opened tells of both ends.
+func (n *Node) dialled(contact kad.Contact, session *protocol.Session) {
+	now := time.Now()
+	// Only a report that changed the adopted endpoint or address is an
+	// own address change (§9.2, §10.4); Observe is false for the many
+	// that confirm it (review router 1).
+	if n.observed.Observe(session, now) {
+		status := n.observed.State(contact.Endpoint.Addr().Is6(), now)
+		if status.Endpoint.IsValid() {
+			n.routing.Table(contact.Endpoint.Addr().Is6()).SetAddress(status.Endpoint)
+		}
+		n.refreshShares()
+	}
+	n.routing.Table(contact.Endpoint.Addr().Is6()).ObserveOutbound(session, now)
+}
+
+// keepLive serves a session this node opened and keeps it for Connect. n.mu
+// is held.
+func (n *Node) keepLive(contact kad.Contact, session *protocol.Session) {
+	n.live[contact] = session
+	context.AfterFunc(session.Context(), func() {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		if n.live[contact] == session {
+			delete(n.live, contact)
+		}
+	})
+	go n.serve(session)
+}
+
+// ErrNoHint is returned by ConnectHint for a user hash not derived from a
+// node ID.
+var ErrNoHint = errors.New("ed3k: the user hash gives no node ID")
+
+// ConnectHint dials an eD2K peer whose user hash is derived from its node ID
+// (§14.2), at ep: its address and, as UDP port, its eD2K TCP port (§14.1).
+// The hint is no proof: the handshake is, and the contact returned carries
+// the node ID it proved. Callers bound how often they dial one address.
+func (n *Node) ConnectHint(ctx context.Context, user [16]byte, ep netip.AddrPort) (kad.Contact, error) {
+	obf, ok := identity.ED2KHint(user)
+	if !ok || obf == identity.ObfID(n.id) {
+		return kad.Contact{}, ErrNoHint
+	}
+	if !endpoint.Allowed(ep, n.config.NetworkName != "") {
+		return kad.Contact{}, endpoint.ErrEndpoint
+	}
+	n.mu.Lock()
+	for c, s := range n.live {
+		if identity.ObfID(c.ID) == obf && c.Endpoint == ep && usableSession(s) {
+			n.mu.Unlock()
+			return c, nil
+		}
+	}
+	n.mu.Unlock()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(n.ctx, cancel)()
+	session, err := protocol.DialHint(ctx, n.tr, net.UDPAddrFromAddrPort(ep), obf, n.hello(ep.Addr().Is6()))
+	if err != nil {
+		return kad.Contact{}, err
+	}
+	contact := kad.Contact{ID: session.PeerNodeID(), Endpoint: ep}
+	n.dialled(contact, session)
+	n.mu.Lock()
+	n.keepLive(contact, session)
+	n.mu.Unlock()
+	return contact, nil
+}
+
+// Contacts counts the routing table entries of each family.
+func (n *Node) Contacts() (v4, v6 int) {
+	return len(n.routing.Table(false).Closest(n.id, 5000)), len(n.routing.Table(true).Closest(n.id, 5000))
+}
+
+// ID is the node's ID.
+func (n *Node) ID() kad.ID { return n.id }
 
 // usableSession reports a live session on the connection kept with its
 // peer: new requests go there (§4.6, review K19/T11). A loser restored

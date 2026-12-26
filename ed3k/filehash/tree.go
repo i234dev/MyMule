@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"math/bits"
+	"slices"
 
 	"lukechampine.com/blake3"
 	"lukechampine.com/blake3/guts"
@@ -56,7 +57,14 @@ func Build(r io.Reader, size uint64) (*Tree, error) {
 		node = blockNode(block, index*(BlockSize/guts.ChunkSize))
 		leaves = append(leaves, guts.ChainingValue(node))
 	}
-	tree.levels = append(tree.levels, leaves)
+	tree.build(leaves, node)
+	return tree, nil
+}
+
+// build makes the levels above the leaves; node is the last leaf's, the root
+// of a file of one block.
+func (t *Tree) build(leaves [][8]uint32, node guts.Node) {
+	t.levels = append(t.levels, leaves)
 	for len(leaves) > 1 {
 		parents := make([][8]uint32, (len(leaves)+1)/2)
 		for j := 0; j < len(leaves)/2; j++ {
@@ -66,11 +74,44 @@ func Build(r io.Reader, size uint64) (*Tree, error) {
 		if len(leaves)%2 != 0 {
 			parents[len(parents)-1] = leaves[len(leaves)-1]
 		}
-		tree.levels = append(tree.levels, parents)
+		t.levels = append(t.levels, parents)
 		leaves = parents
 	}
-	tree.root = rootDigest(node)
-	return tree, nil
+	t.root = rootDigest(node)
+}
+
+// AppendLeaves appends the tree's block values, 32 B each: with the size and
+// the root all there is to keep of it (LoadTree).
+func (t *Tree) AppendLeaves(dst []byte) []byte {
+	if len(t.levels) == 0 {
+		return dst
+	}
+	dst = slices.Grow(dst, 32*len(t.levels[0]))
+	for _, cv := range t.levels[0] {
+		dst = appendCV(dst, cv)
+	}
+	return dst
+}
+
+// LoadTree rebuilds the tree of a file of more than one block from what
+// AppendLeaves gave. Values that do not give root are refused.
+func LoadTree(root Digest, size uint64, leaves []byte) (*Tree, error) {
+	n := blocks(size)
+	if n < 2 || uint64(len(leaves)) != 32*n {
+		return nil, ErrRange
+	}
+	cvs := make([][8]uint32, n)
+	for i := range cvs {
+		for j := range cvs[i] {
+			cvs[i][j] = binary.LittleEndian.Uint32(leaves[32*i+4*j:])
+		}
+	}
+	t := &Tree{size: size}
+	t.build(cvs, guts.Node{})
+	if t.root != root {
+		return nil, ErrProof
+	}
+	return t, nil
 }
 
 func (t *Tree) Root() Digest { return t.root }

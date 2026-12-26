@@ -32,6 +32,10 @@ type penalty struct {
 // Downloader keeps local §12.3 evidence. Transport enforcement happens outside
 // the lock and only after the BadBlock write has been attempted.
 type Downloader struct {
+	// Throttle, when set, is called after each piece of file data received,
+	// with its length: it waits for the caller's speed limit, and flow
+	// control slows the sender. Set before use.
+	Throttle func(n int)
 	// Source supplies verified reservations for callback requests. Set before use.
 	Source func() *wire.Peer
 	// Redial, when set, lets a job's source come back by itself after the

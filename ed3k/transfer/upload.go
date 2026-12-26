@@ -69,6 +69,9 @@ type waitingUpload struct {
 
 // Uploader serves locally indexed complete files and bounds concurrent uploads.
 type Uploader struct {
+	// Throttle, when set, is called before each piece of file data is sent,
+	// with its length: it waits for the caller's speed limit. Set before use.
+	Throttle func(n int)
 	// slotIdle and answerStall are the package defaults, copied at
 	// construction so tests can shorten them per uploader.
 	slotIdle, answerStall time.Duration
@@ -448,7 +451,7 @@ func (u *Uploader) serveFile(ctx context.Context, stream *transport.Stream, file
 				if err := protocol.WriteFrame(stream, &wire.Block{Offset: r.offset, Size: uint32(len(block))}, false); err != nil {
 					return err
 				}
-				if err := writeBlock(stream, block); err != nil {
+				if err := u.sendBlock(stream, block); err != nil {
 					return err
 				}
 				o.turn.bytes.Add(uint64(len(block)))
@@ -684,6 +687,28 @@ func finishError(stream *transport.Stream, code wire.Error_Code) error {
 		return err
 	}
 	return stream.Close()
+}
+
+// throttlePiece is how much file data goes out, or comes in, at a time under
+// the caller's speed limit.
+const throttlePiece = 16 << 10
+
+// sendBlock writes a block's data, in pieces when a speed limit may hold it
+// up: each piece then has its own deadline.
+func (u *Uploader) sendBlock(stream *transport.Stream, block []byte) error {
+	if u.Throttle == nil {
+		return writeBlock(stream, block)
+	}
+	for len(block) > 0 {
+		piece := block[:min(len(block), throttlePiece)]
+		u.Throttle(len(piece))
+		_ = stream.SetWriteDeadline(time.Now().Add(time.Minute))
+		if err := writeBlock(stream, piece); err != nil {
+			return err
+		}
+		block = block[len(piece):]
+	}
+	return nil
 }
 
 func writeBlock(w io.Writer, block []byte) error {

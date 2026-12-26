@@ -47,6 +47,19 @@ func Dial(ctx context.Context, t *transport.Transport, addr *net.UDPAddr, expect
 	return exchangeHello(ctx, conn, local, true)
 }
 
+// DialHint is Dial for a peer known by its obf_id only (transport.DialHint).
+func DialHint(ctx context.Context, t *transport.Transport, addr *net.UDPAddr, obf [identity.ObfIDSize]byte, hello *wire.Hello) (*Session, error) {
+	local, err := prepareHello(hello)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := t.DialHint(ctx, addr, obf)
+	if err != nil {
+		return nil, err
+	}
+	return exchangeHello(ctx, conn, local, true)
+}
+
 // PeerHello returns a copy of the peer's Hello. A present advertised endpoint
 // in the connection's family uses the observed peer IP and its advertised port.
 func (s *Session) PeerHello() *wire.Hello { return proto.CloneOf(s.peer) }

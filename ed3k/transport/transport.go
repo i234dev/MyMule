@@ -300,6 +300,30 @@ func (t *Transport) Dial(ctx context.Context, addr *net.UDPAddr, expected [ident
 	return c, err
 }
 
+// DialHint is Dial for a peer known by the obf_id in its derived eD2K user
+// hash (§14.2), the first 12 bytes of its node ID: enough to key the
+// datagrams, and what the peer's key must start with, else ErrWrongPeer.
+func (t *Transport) DialHint(ctx context.Context, addr *net.UDPAddr, obf [identity.ObfIDSize]byte) (*Conn, error) {
+	if err := checkDialAddr(addr); err != nil {
+		return nil, err
+	}
+	var id [identity.NodeIDSize]byte
+	copy(id[:], obf[:])
+	if t.budget != nil {
+		finish, err := t.budget.beginDialMode(id, addr, false)
+		if err != nil {
+			return nil, err
+		}
+		defer finish()
+	}
+	var wrongPeer atomic.Bool
+	c, err := t.dialTLS(ctx, addr, id, hintTLSConfig(t.key, obf, &wrongPeer))
+	if err != nil && wrongPeer.Load() {
+		return nil, fmt.Errorf("%w (%v): %v", ErrWrongPeer, addr, err)
+	}
+	return c, err
+}
+
 type checkDialKey struct{}
 
 // WithCheckDial marks a dial as a one-off check of a peer (§10.2): it may

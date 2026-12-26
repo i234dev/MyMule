@@ -85,6 +85,58 @@ func IndexFile(reader io.ReaderAt, size int64, name string) (*SharedFile, error)
 	return &SharedFile{reader: reader, tree: tree, name: name, alias: legacy.sum()}, nil
 }
 
+// Tree is the hash tree of a complete file indexed by IndexFile, to be kept
+// for OpenShared; nil for any other.
+func (f *SharedFile) Tree() *filehash.Tree {
+	t, _ := f.tree.(*filehash.Tree)
+	return t
+}
+
+// OpenShared shares a complete local file indexed before, without reading it
+// again. load gives its hash tree when a peer asks for data or proofs, so a
+// large library's trees need not stay in memory; every block read is checked
+// against the tree before it is sent, as for IndexFile.
+func OpenShared(reader io.ReaderAt, root filehash.Digest, size uint64, name string, alias [16]byte, load func() (*filehash.Tree, error)) (*SharedFile, error) {
+	if reader == nil || load == nil || size > 1<<44 || len(name) > 255 || !utf8.ValidString(name) {
+		return nil, errors.New("ed3k transfer: invalid local file")
+	}
+	return &SharedFile{reader: reader, tree: &storedTree{root, size, load}, name: name, alias: alias}, nil
+}
+
+// A storedTree is a file's tree kept by the caller of OpenShared.
+type storedTree struct {
+	root filehash.Digest
+	size uint64
+	load func() (*filehash.Tree, error)
+}
+
+func (t *storedTree) Root() filehash.Digest { return t.root }
+func (t *storedTree) Size() uint64          { return t.size }
+
+func (t *storedTree) tree() (*filehash.Tree, error) {
+	tree, err := t.load()
+	if err == nil && (tree == nil || tree.Root() != t.root || tree.Size() != t.size) {
+		err = filehash.ErrProof
+	}
+	return tree, err
+}
+
+func (t *storedTree) Proof(first uint64, count uint32) (*wire.HashAnswer, error) {
+	tree, err := t.tree()
+	if err != nil {
+		return nil, err
+	}
+	return tree.Proof(first, count)
+}
+
+func (t *storedTree) VerifyBlock(index uint64, data []byte) error {
+	tree, err := t.tree()
+	if err != nil {
+		return err
+	}
+	return tree.VerifyBlock(index, data)
+}
+
 func (f *SharedFile) Root() filehash.Digest { return f.tree.Root() }
 func (f *SharedFile) Size() uint64          { return f.tree.Size() }
 func (f *SharedFile) ED2K() [16]byte        { return f.alias }

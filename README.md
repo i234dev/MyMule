@@ -6,8 +6,8 @@
 # MyMule
 
 **A modern eMule client for your server or NAS.** One small program for
-the eD2K and Kad networks, managed from your browser, your phone or the
-terminal.
+the eD2K, Kad and **[ed3k](#ed3k-the-new-network)** networks, managed from
+your browser, your phone or the terminal.
 
 ![The web interface: downloads with their progress, sources and queue places](docs/webui-downloads.png)
 
@@ -21,6 +21,8 @@ terminal.
   15 MB of RAM.
 - **A real eMule client.** eD2K and Kad, credits, AICH, source exchange,
   obfuscation and HighID: it talks to eMule and aMule as one of them.
+- **Ready for what comes next.** It also speaks ed3k, the new encrypted
+  network without servers, side by side with eD2K and Kad.
 - **Made to run unattended.** It runs as a service, resumes after a stop
   or a reboot, checks everything other peers send, and has secure
   defaults.
@@ -68,6 +70,26 @@ interface or with `mymule backup` and `mymule restore`.
 
 > Only use MyMule for content you are allowed to download and share. See
 > the [terms of use and disclaimer](#terms-of-use-and-disclaimer).
+
+## ed3k, the new network
+
+Since version 1.4.0 MyMule also runs on
+[ed3k](https://github.com/ed3k-protocol/ed3k-spec), a modern file sharing
+protocol inspired by eD2K: no servers, every connection encrypted, and
+every 256 KiB block checked as it arrives. It is on by default and works
+beside eD2K and Kad: one download can take data from all of them, and a
+file is only finished when its eD2K hash is right too.
+
+- **Forward one more port:** the same number as `port` (4662 by default),
+  but **UDP**. With Docker, publish `4662:4662/udp` as well.
+- **The network is young.** There are few nodes yet, and MyMule finds them
+  through other users that speak ed3k. To join at once, add a friend's
+  `ed3k:node?...` link where you add downloads.
+- **For now** MyMule shares complete files on ed3k, and downloads from it
+  files that also have an eD2K hash.
+- To turn it off, set `ed3k = false` in `mymule.conf`.
+
+More in [Configuration](docs/CONFIG.md#ed3k).
 
 ## Install
 
@@ -161,6 +183,17 @@ If you need a feature MyMule doesn't have, or the most battle-tested
 client, aMule is a great choice. Both talk to the same network and to each
 other, so either way you're helping keep eD2K and Kad alive.
 
+## Thanks
+
+To **[ModderMule](https://github.com/ModderMule)**, author of
+**[eMuleQt](https://github.com/ModderMule/emule-qt)**
+([emule-qt.org](https://emule-qt.org/)), the modern eMule client for every
+desktop, and of the [ed3k protocol](https://github.com/ed3k-protocol/ed3k-spec).
+They designed ed3k, published its specification for everyone, and patiently
+reviewed MyMule's implementation round after round until it was right.
+MyMule speaks ed3k thanks to them. If you want a desktop client with ed3k,
+try eMuleQt.
+
 ## Documentation
 
 | Guide | What it covers |
@@ -180,8 +213,8 @@ and bounded, and its defaults are safe: the API and web interface only
 answer on this computer until you change `api_listen`, the web interface
 is off until you turn it on, and the `api_key` is long and random. What is
 up to you, and how MyMule protects itself, is in
-[Security](docs/CONFIG.md#security). Remember that eD2K is public: other
-users see your IP address and the files you share.
+[Security](docs/CONFIG.md#security). Remember that eD2K and ed3k are public:
+other users see your IP address and the files you share.
 
 Every release has a `SHA256SUMS` file, signed twice (with Sigstore, to
 check by hand, and with MyMule's release key, which the web interface's
@@ -212,8 +245,8 @@ By downloading, installing or using MyMule you accept these terms. If you
 don't accept them, don't use MyMule.
 
 1. **What MyMule is.** MyMule is free, open-source software that connects
-   to the public eD2K network. It is a tool: it doesn't host, index,
-   provide, control or endorse any content found on that network.
+   to the public eD2K, Kad and ed3k networks. It is a tool: it doesn't host, index,
+   provide, control or endorse any content found on those networks.
 2. **Lawful use only.** You may only use MyMule to search, download,
    share or distribute content that is in the public domain, that is
    released under a license that allows it (for example free software or

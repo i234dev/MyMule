@@ -92,7 +92,8 @@ los flujos manuales de ed3k. No lanzar una publicación desde esta rama.
 | 19/12/2026 | `db9abef` → `ae13a0e` | Segunda revisión del autor (issue #4 de ed3k-spec): T10 (grave), T11, K17, K19, X16, N16, K18 y unos 30 menores. Todos atendidos. La spec pasa a `68fb333`. |
 | 19/12/2026 | `ae13a0e` → `7fbcefd` | Revisión interna con 5 agentes antes de contestar: 4 graves (W1 Hello en conexión perdedora, X30 slot en subidas lentas, K23 y K24 cuotas y reparto del índice) y unos 10 medios. Todos arreglados con tests. Falta confirmar el CI 50495758643 y responder al autor. |
 | 21/12/2026 | `6726a35` → `5b14434` | Tercera revisión del autor: acepta la ronda 2; nuevos D1 (límites de marcado de ip-diversity §2.5), K40–K44, T14 y publicación en Kad (§10.4) con ROUTER activado por defecto. Spec a `8eddfc0`. Revisión interna posterior: 1 grave (agotar el ledger de un ROUTER) y varios medios, arreglados. Las extensiones se rechazan (DECLINED) a la espera del autor. |
-| 23/12/2026 | `17f5b63` → `HEAD` | Cuarta revisión del autor: bloqueante E1 (un ROUTER guarda los 18 tipos de registro), D2, P1–P4, K45–K48 y quic-go 0.67.0. Spec a `45cbcc7`. Revisión interna del almacén: 5 medios, arreglados. Pendiente de CI, interoperabilidad y de su respuesta. |
+| 23/12/2026 | `17f5b63` → `67d2f94` | Cuarta revisión del autor: bloqueante E1 (un ROUTER guarda los 18 tipos de registro), D2, P1–P4, K45–K48 y quic-go 0.67.0. Spec a `45cbcc7`. Revisión interna del almacén: 5 medios, arreglados. CI e interoperabilidad en verde. |
+| 26/12/2026 | `67d2f94` → `HEAD` | Quinta revisión del autor: dos puntos menores, K49 (registro de palabra clave de tamaño 0 con raíz distinta de `BLAKE3("")`) y K50 (zona CLAIM perdida si el registro nuevo se rechaza), arreglados; también el caso análogo de PROXY y SVC. El autor autoriza por escrito publicar binarios (issue #4). |
 
 ---
 

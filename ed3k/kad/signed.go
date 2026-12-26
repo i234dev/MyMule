@@ -10,6 +10,7 @@ import (
 
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
+	"lukechampine.com/blake3"
 
 	"mymule/ed3k/identity"
 	wire "mymule/ed3k/proto"
@@ -177,6 +178,11 @@ func VerifyRecord(pub ed25519.PublicKey, kind wire.Kind, target ID, level uint8,
 	return opened.record, opened.signed, nil
 }
 
+// emptyRoot is BLAKE3(""), the only root of a file of size 0 (§7.1).
+var emptyRoot = blake3.Sum256(nil)
+
+// recordContent checks the content of a KEYWORD or NOTE record. A keyword
+// record of size 0 needs the root of the empty input (review K49).
 func recordContent(kind wire.Kind, target ID, level uint8, record *wire.Record) bool {
 	if record == nil {
 		return false
@@ -186,7 +192,8 @@ func recordContent(kind wire.Kind, target ID, level uint8, record *wire.Record) 
 		file := record.File
 		if record.Note != nil || file == nil || len(file.Root) != 32 || (len(file.Ed2K) != 0 && len(file.Ed2K) != 16) ||
 			len(file.Name) == 0 || len(file.Name) > 255 || !utf8.ValidString(file.Name) ||
-			len(file.Artist) > 128 || len(file.Album) > 128 || len(file.Title) > 128 || len(file.Codec) > 32 || level > 15 {
+			len(file.Artist) > 128 || len(file.Album) > 128 || len(file.Title) > 128 || len(file.Codec) > 32 || level > 15 ||
+			file.Size == 0 && [32]byte(file.Root) != emptyRoot {
 			return false
 		}
 		return slices.ContainsFunc(Keywords(file.Name), func(word string) bool { return KeywordTarget(word, level) == target })

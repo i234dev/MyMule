@@ -669,7 +669,21 @@ func (s *recordStore) remove(target recordTarget, key recordKey) storedRecord {
 	return r
 }
 
+// insert stores a record, in place of the one held under its key, if there
+// is room for it.
 func (s *recordStore) insert(target recordTarget, key recordKey, record storedRecord, now time.Time) wire.StoreResult {
+	if result := s.room(target, key, record, now); result != wire.StoreResult_STORED {
+		return result
+	}
+	s.remove(target, key)
+	s.add(target, key, record)
+	return wire.StoreResult_STORED
+}
+
+// room makes room for a record, dropping what expired and what lies far when
+// it must, and answers STORED when the record fits: within the shares of its
+// address and the store's room.
+func (s *recordStore) room(target recordTarget, key recordKey, record storedRecord, now time.Time) wire.StoreResult {
 	old, found := s.sets[target][key]
 	counted := !placed(target.kind)
 	over := func() bool {
@@ -694,10 +708,6 @@ func (s *recordStore) insert(target recordTarget, key recordKey, record storedRe
 	if noRoom() && (s.evictFar(now) == 0 || noRoom()) {
 		return wire.StoreResult_BUSY
 	}
-	if old, found = s.sets[target][key]; found {
-		s.remove(target, key)
-	}
-	s.add(target, key, record)
 	return wire.StoreResult_STORED
 }
 
@@ -768,17 +778,30 @@ func (s *recordStore) putPeer(target recordTarget, p peerStore, ip netip.Addr, n
 	if s.overWeight(target.kind, record, old) {
 		return s.overResult()
 	}
-	if !held && len(set) >= rule.max && !(adKind(target.kind) && s.yieldSite(target, origin.site)) {
+	if held || len(set) < rule.max {
+		return s.insert(target, key, record, now)
+	}
+	if !adKind(target.kind) {
 		return s.full(target, now)
 	}
-	return s.insert(target, key, record, now)
+	victim, ok := s.yieldSite(target, origin.site)
+	if !ok {
+		return s.full(target, now)
+	}
+	displaced := s.remove(target, victim)
+	result := s.insert(target, key, record, now)
+	if result != wire.StoreResult_STORED {
+		s.add(target, victim, displaced)
+	}
+	return result
 }
 
-// yieldSite makes room in a full PROXY or SVC target for a record from a
-// site holding fewer than the one holding most: of that site (ties by the
-// lowest page rank of the site) the record stored longest ago goes, tie the
-// lower node ID (proxy.md §9). So a few sites can't lock out the rest.
-func (s *recordStore) yieldSite(target recordTarget, site netip.Prefix) bool {
+// yieldSite names the record that makes room in a full PROXY or SVC target
+// for one from a site holding fewer than the one holding most: of that site
+// (ties by the lowest page rank of the site) the record stored longest ago
+// goes, tie the lower node ID (proxy.md §9). So a few sites can't lock out
+// the rest.
+func (s *recordStore) yieldSite(target recordTarget, site netip.Prefix) (recordKey, bool) {
 	set := s.sets[target]
 	sites := make(map[netip.Prefix]int)
 	for _, r := range set {
@@ -793,7 +816,7 @@ func (s *recordStore) yieldSite(target recordTarget, site netip.Prefix) bool {
 		}
 	}
 	if !most.IsValid() || sites[site] >= sites[most] {
-		return false
+		return recordKey{}, false
 	}
 	var victim *recordKey
 	for key, r := range set {
@@ -805,8 +828,7 @@ func (s *recordStore) yieldSite(target recordTarget, site netip.Prefix) bool {
 			victim = &key
 		}
 	}
-	s.remove(target, *victim)
-	return true
+	return *victim, true
 }
 
 // siteBytes is a site as an input of H.

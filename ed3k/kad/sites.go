@@ -166,7 +166,9 @@ func (s *recordStore) dropRefused(target recordTarget, root [32]byte) {
 // refusals included, outnumber its own: then the new zone keeps its count,
 // the old one is remembered as refused, and STORED tells place to go on.
 // Else the zone is remembered with this site and the record is FULL. A Store
-// with signer neither replaces a zone nor is remembered.
+// with signer neither replaces a zone nor is remembered. A record the store
+// has no room for, judged without the weakest zone, changes no zone (review
+// K50).
 func (s *recordStore) claimZone(target recordTarget, key recordKey, record storedRecord, charges int, now time.Time) wire.StoreResult {
 	type held struct {
 		zone  [32]byte
@@ -225,8 +227,16 @@ func (s *recordStore) claimZone(target recordTarget, key recordKey, record store
 		s.charge(target, quotaKey{site: record.site, root: key.root}, record.expires, record.groups())
 		return s.full(target, now)
 	}
+	gone := make(map[recordKey]storedRecord)
 	for pub := range s.roots[target][weakest.zone] {
-		s.remove(target, recordKey{pub: pub, root: weakest.zone})
+		k := recordKey{pub: pub, root: weakest.zone}
+		gone[k] = s.remove(target, k)
+	}
+	if result := s.room(target, key, record, now); result != wire.StoreResult_STORED {
+		for k, r := range gone {
+			s.add(target, k, r)
+		}
+		return result
 	}
 	// The new zone leaves the refused ones before the old one joins them.
 	s.adoptRefused(target, key.root)

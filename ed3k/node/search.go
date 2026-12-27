@@ -161,11 +161,49 @@ const kadFallbackHits = 10
 // verification against file contents. Bound paging and deduplicate by root.
 // It asks the index node in use, and Kad when that gives fewer than
 // kadFallbackHits hits.
+//
+// A publisher may not have stored a file under each of its words (yet), so a
+// search of several words that finds nothing is made again under the next
+// longest one.
 func (n *Node) Search(ctx context.Context, text string) ([]*wire.FileInfo, error) {
 	word, others, ok := searchTerms(text)
 	if len(text) > 255 || len(others) > 64 || !ok {
 		return nil, protocol.ErrMalformed
 	}
+	results, err := n.searchWord(ctx, word, others)
+	if len(results) > 0 || ctx.Err() != nil {
+		return results, err
+	}
+	next, rest := nextWord(word, others)
+	if next == "" {
+		return results, err
+	}
+	more, again := n.searchWord(ctx, next, rest)
+	if len(more) == 0 {
+		again = errors.Join(err, again)
+	}
+	return more, again
+}
+
+// nextWord returns the longest of others to search under instead of word, and
+// the words the names must then have besides; empty when there is none.
+func nextWord(word string, others []string) (next string, rest []string) {
+	for _, w := range others {
+		if len(w) >= 2 && len(w) > len(next) {
+			next = w
+		}
+	}
+	rest = []string{word}
+	for _, w := range others {
+		if w != next {
+			rest = append(rest, w)
+		}
+	}
+	return next, rest
+}
+
+// searchWord finds the files stored under word whose names have the others.
+func (n *Node) searchWord(ctx context.Context, word string, others []string) ([]*wire.FileInfo, error) {
 	results := make([]*wire.FileInfo, 0)
 	seen := map[filehash.Digest]bool{}
 	add := func(a *wire.KadAnswer) {

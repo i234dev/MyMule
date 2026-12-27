@@ -167,7 +167,7 @@ const STRINGS = {
     "adv.router.open": "Opened with {m}: {p}.", "adv.router.fail": "Could not open the ports automatically: {e}. Forward them by hand for HighID.",
     "adv.router.trying": "Trying UPnP / NAT-PMP…",
     "router.ok": "Router · {m}", "router.bad": "Router: ports by hand", "router.trying": "Router…",
-    "key.port": "TCP port", "key.kad": "Kad network", "key.ed3k": "ed3k network", "key.ed3k_user_hash": "eD2K user hash that tells you speak ed3k (loses credits once)", "key.kad_port": "Kad UDP port", "key.kad_nodes_url": "Kad nodes.dat URL",
+    "key.port": "TCP port", "key.kad": "Kad network", "key.ed3k": "ed3k network", "key.ed3k_fetch_nodes": "Get ed3k nodes from emule-qt.org when too few are known", "key.ed3k_user_hash": "eD2K user hash that tells you speak ed3k (loses credits once)", "key.kad_port": "Kad UDP port", "key.kad_nodes_url": "Kad nodes.dat URL",
     "key.upnp": "Open the ports on the router (UPnP / NAT-PMP)", "key.ip_filter_url": "IP filter list URL",
     "key.emule_security_only": "Only use servers from eMule Security",
     "key.server": "Server (ip:port, empty = automatic)", "key.nick": "Nickname", "key.temp_dir": "Folder for partial downloads",
@@ -437,7 +437,7 @@ const STRINGS = {
     "adv.router.open": "Abiertos con {m}: {p}.", "adv.router.fail": "No se pudieron abrir los puertos automáticamente: {e}. Ábrelos a mano para tener HighID.",
     "adv.router.trying": "Probando UPnP / NAT-PMP…",
     "router.ok": "Router · {m}", "router.bad": "Router: puertos a mano", "router.trying": "Router…",
-    "key.port": "Puerto TCP", "key.kad": "Red Kad", "key.ed3k": "Red ed3k", "key.ed3k_user_hash": "Hash de usuario eD2K que indica que hablas ed3k (pierde los créditos una vez)", "key.kad_port": "Puerto UDP de Kad", "key.kad_nodes_url": "URL del nodes.dat de Kad",
+    "key.port": "Puerto TCP", "key.kad": "Red Kad", "key.ed3k": "Red ed3k", "key.ed3k_fetch_nodes": "Obtener nodos ed3k de emule-qt.org cuando se conocen pocos", "key.ed3k_user_hash": "Hash de usuario eD2K que indica que hablas ed3k (pierde los créditos una vez)", "key.kad_port": "Puerto UDP de Kad", "key.kad_nodes_url": "URL del nodes.dat de Kad",
     "key.upnp": "Abrir los puertos en el router (UPnP / NAT-PMP)", "key.ip_filter_url": "URL de la lista de filtro de IPs",
     "key.emule_security_only": "Usar solo servidores de eMule Security",
     "key.server": "Servidor (ip:puerto, vacío = automático)", "key.nick": "Apodo", "key.temp_dir": "Carpeta de descargas a medias",
@@ -2456,7 +2456,7 @@ if ("serviceWorker" in navigator && window.isSecureContext) {
 
 // ---------- Advanced settings (mymule.conf) ----------
 const ADV_GROUPS = [
-  ["net", ["port", "kad", "kad_port", "ed3k", "ed3k_user_hash", "upnp", "obfuscation", "max_conns", "emule_security_only", "server", "kad_nodes_url", "ip_filter_url"]],
+  ["net", ["port", "kad", "kad_port", "ed3k", "ed3k_user_hash", "ed3k_fetch_nodes", "upnp", "obfuscation", "max_conns", "emule_security_only", "server", "kad_nodes_url", "ip_filter_url"]],
   ["dirs", ["temp_dir", "download_dir", "sharing", "share_downloads", "shared_dirs"]],
   ["speed", ["upload_slots", "upload_limit", "download_limit", "schedule_from", "schedule_to", "schedule_upload_limit", "schedule_download_limit"]],
   ["notify", ["notify_urls", "notify_on", "media_server", "media_server_url", "media_server_token"]],

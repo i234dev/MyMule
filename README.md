@@ -82,9 +82,9 @@ file is only finished when its eD2K hash is right too.
 
 - **Forward one more port:** the same number as `port` (4662 by default),
   but **UDP**. With Docker, publish `4662:4662/udp` as well.
-- **The network is young.** There are few nodes yet, and MyMule finds them
-  through other users that speak ed3k. To join at once, add a friend's
-  `ed3k:node?...` link where you add downloads.
+- **It joins by itself**, with a signed list of nodes that the eMuleQt
+  project publishes for everyone. A friend's `ed3k:node?...` link, added
+  like a download, works too.
 - **For now** MyMule shares complete files on ed3k, and downloads from it
   files that also have an eD2K hash.
 - To turn it off, set `ed3k = false` in `mymule.conf`.
@@ -190,7 +190,8 @@ To **[ModderMule](https://github.com/ModderMule)**, author of
 ([emule-qt.org](https://emule-qt.org/)), the modern eMule client for every
 desktop, and of the [ed3k protocol](https://github.com/ed3k-protocol/ed3k-spec).
 They designed ed3k, published its specification for everyone, and patiently
-reviewed MyMule's implementation round after round until it was right.
+reviewed MyMule's implementation round after round until it was right. Their
+project also publishes the list of nodes MyMule joins ed3k with.
 MyMule speaks ed3k thanks to them. If you want a desktop client with ed3k,
 try eMuleQt.
 

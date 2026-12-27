@@ -298,7 +298,9 @@ func (m *Manager) Search(ctx context.Context, q server.Query, morePages int) ([]
 	c := m.srv
 	m.mu.Unlock()
 	if c == nil {
-		return nil, ErrNoServer
+		// Kad and ed3k need no server.
+		results, _, err := m.SearchGlobal(ctx, q, serverlessWait)
+		return results, err
 	}
 	results, more, err := c.Search(ctx, q)
 	if err != nil {
@@ -329,6 +331,10 @@ const (
 // connected server once the other servers have had their time (a
 // variable so tests can shorten it).
 var connectedGrace = 3 * time.Second
+
+// serverlessWait is how long Search asks everybody else for when no server is
+// connected.
+const serverlessWait = 5 * time.Second
 
 // silentAfter is how many searches in a row the connected server may
 // leave unanswered before Config.OnSilentServer is told.

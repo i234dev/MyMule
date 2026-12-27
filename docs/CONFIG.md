@@ -19,6 +19,7 @@ port = 4662            # TCP port for peers; forward it in your router for HighI
 kad = true             # Kad network (no servers needed): true or false
 kad_port = 4672        # UDP port for Kad; forward it in your router (UDP) too
 ed3k = true            # ed3k network (UDP, on the number of port): true or false
+ed3k_fetch_nodes = true # get a signed list of ed3k nodes from emule-qt.org when too few are known
 ed3k_user_hash = false # true: change to a user hash that tells you speak ed3k (loses credits once)
 upnp = true            # open port and kad_port on the router (UPnP / NAT-PMP); false = by hand
 kad_nodes_url = https://upd.emule-security.org/nodes.dat  # first Kad nodes; empty = only from other clients
@@ -156,8 +157,11 @@ it beside eD2K and Kad, on by default (`ed3k = true`):
 in your router as UDP too; `upnp = true` does it by itself. With Docker,
 publish `4662:4662/udp`. `kad_port` must be another number.
 
-**Joining.** ed3k is young and there are few users yet. MyMule finds them
-through eD2K and Kad users that have it. A friend's `ed3k:node?...` link,
+**Joining.** MyMule comes with a list of nodes, signed by the
+[eMuleQt](https://emule-qt.org/) project, and remembers the nodes it meets.
+If those are not enough, it gets the current list from emule-qt.org and
+checks its signature; `ed3k_fetch_nodes = false` keeps it from asking. It
+also finds nodes through eD2K and Kad users that have ed3k. A friend's `ed3k:node?...` link,
 pasted where links are added, joins at once; yours is in the hint of the
 ed3k chip of the web interface, and in the API, once others can reach you.
 

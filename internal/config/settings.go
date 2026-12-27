@@ -42,11 +42,12 @@ type Settings struct {
 	Server            string // ip:port to connect to; empty = pick from the server list
 	// ED3K runs an ed3k node beside eD2K and Kad, on the UDP port with the
 	// number of Port. ED3KUserHash replaces a user hash that does not say so.
-	ED3K, ED3KUserHash bool
-	Nick               string
-	TempDir            string // absolute after Load
-	DownloadDir        string // absolute after Load
-	MaxConns           int
+	// ED3KFetchNodes gets a list of nodes over HTTPS when too few are known.
+	ED3K, ED3KUserHash, ED3KFetchNodes bool
+	Nick                               string
+	TempDir                            string // absolute after Load
+	DownloadDir                        string // absolute after Load
+	MaxConns                           int
 	// Obfuscation of peer connections: "true" (when the peer supports
 	// it), "required" (only obfuscated connections) or "false".
 	Obfuscation string
@@ -133,11 +134,11 @@ type Settings struct {
 // Defaults returns the built-in settings (directories relative).
 func Defaults() Settings {
 	return Settings{
-		Port:           4662,
-		UpdateCheck:    true,
-		ArrShareDays:   7,
-		Kad:            true,
-		ED3K:           true,
+		Port:         4662,
+		UpdateCheck:  true,
+		ArrShareDays: 7,
+		Kad:          true,
+		ED3K:         true, ED3KFetchNodes: true,
 		KadPort:        4672,
 		KadNodesURL:    DefaultKadNodesURL,
 		UPnP:           true,
@@ -195,6 +196,8 @@ var settingsDoc = []setting{
 		func(s Settings) string { return strconv.FormatBool(s.ED3K) }},
 	{"ed3k_user_hash", "Take an eD2K user hash that tells other users you also speak ed3k, so\nthat they find you there: true or false. New installations have one\nalready. Changing to it loses, once, the credits you earned with other\nusers, and links your eD2K and ed3k identities in public.",
 		func(s Settings) string { return strconv.FormatBool(s.ED3KUserHash) }},
+	{"ed3k_fetch_nodes", "When MyMule knows too few ed3k nodes and the list that comes with it does\nnot help, get the current one, signed, from https://emule-qt.org: true or\nfalse. The request carries nothing about you but your IP address.",
+		func(s Settings) string { return strconv.FormatBool(s.ED3KFetchNodes) }},
 	{"upnp", "Open port (TCP, and UDP for ed3k) and kad_port (UDP) on the router\nautomatically, with UPnP or NAT-PMP, when the router allows it; they are closed again when\nMyMule stops. false = forward them by hand.",
 		func(s Settings) string { return strconv.FormatBool(s.UPnP) }},
 	{"ip_filter_url", "An IP filter list to download every week into ipfilter.dat in the data\nfolder, as http:// or https:// URL: eMule's ipfilter.dat or the P2P\nformat, plain, gzip or zip. MyMule neither connects to nor takes\nconnections from the addresses in it. Empty = only use an ipfilter.dat\nyou put in the data folder yourself (none by default).",
@@ -494,15 +497,18 @@ func parseSettings(text string, s *Settings) (map[string]bool, error) {
 				return present, fmt.Errorf("line %d: kad must be true or false", line)
 			}
 			s.Kad = b
-		case "ed3k", "ed3k_user_hash":
+		case "ed3k", "ed3k_user_hash", "ed3k_fetch_nodes":
 			b, err := strconv.ParseBool(val)
 			if err != nil {
 				return present, fmt.Errorf("line %d: %s must be true or false", line, key)
 			}
-			if key == "ed3k" {
+			switch key {
+			case "ed3k":
 				s.ED3K = b
-			} else {
+			case "ed3k_user_hash":
 				s.ED3KUserHash = b
+			default:
+				s.ED3KFetchNodes = b
 			}
 		case "upnp":
 			b, err := strconv.ParseBool(val)

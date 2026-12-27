@@ -50,6 +50,7 @@ func TestSettingsParse(t *testing.T) {
 		"kad = false",
 		"ed3k = false",
 		"ed3k_user_hash = true",
+		"ed3k_fetch_nodes = false",
 		"kad_port = 5000",
 		"kad_nodes_url = https://example.org/nodes.dat",
 		"server = 192.0.2.10:4661",

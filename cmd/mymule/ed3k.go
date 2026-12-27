@@ -105,7 +105,8 @@ func setupED3K(dc *download.Config, m **download.Manager, lib *share.Library, up
 		},
 		DownloadThrottle: func(n int) { (*m).ThrottleDownload(n) },
 		UploadSlots:      max(settings.UploadSlots/2, 1),
-		Log:              logf, Debug: dc.Debug,
+		FirstContacts:    true, FetchNodes: settings.ED3KFetchNodes,
+		Log: logf, Debug: dc.Debug,
 	}
 	if up != nil {
 		cfg.UploadThrottle = up.Throttle

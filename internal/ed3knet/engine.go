@@ -55,7 +55,11 @@ type Config struct {
 	// with eD2K.
 	UploadThrottle, DownloadThrottle func(n int)
 	UploadSlots                      int
-	Log, Debug                       func(string, ...any)
+	// FirstContacts joins the public network through the node list in the
+	// program; FetchNodes also gets the current one over HTTPS, when that
+	// is not enough.
+	FirstContacts, FetchNodes bool
+	Log, Debug                func(string, ...any)
 
 	// network names a private network, for tests.
 	network string
@@ -183,8 +187,8 @@ func (e *Engine) Run(ctx context.Context) {
 		wg.Go(func() { safe.Catch(e.cfg.Log, name, func() { f(ctx) }) })
 	}
 	start("ed3k network", func(ctx context.Context) {
-		e.node.Maintain(ctx, node.Discovery{Cache: filepath.Join(e.cfg.Dir, "contacts.json"),
-			OnError: func(err error) { e.cfg.Debug("ed3k: %v", err) }})
+		e.node.Maintain(ctx, e.discovery(node.Discovery{Cache: filepath.Join(e.cfg.Dir, "contacts.json"),
+			OnError: func(err error) { e.cfg.Debug("ed3k: %v", err) }}))
 	})
 	if e.cfg.Library != nil {
 		start("ed3k sharing", e.runShares)

@@ -354,3 +354,21 @@ func TestLocalBudgetKeepsIndex(t *testing.T) {
 		t.Fatal("local refusal triggered failover")
 	}
 }
+
+func TestNextWord(t *testing.T) {
+	for _, c := range []struct {
+		word   string
+		others []string
+		next   string
+		rest   []string
+	}{
+		{"regular", []string{"ubuntu"}, "ubuntu", []string{"regular"}},
+		{"embedded", []string{"c", "gnu", "tools"}, "tools", []string{"embedded", "c", "gnu"}},
+		{"linux", []string{"c"}, "", []string{"linux", "c"}},
+		{"linux", nil, "", []string{"linux"}},
+	} {
+		if next, rest := nextWord(c.word, c.others); next != c.next || !slices.Equal(rest, c.rest) {
+			t.Errorf("%s %v: %q %v", c.word, c.others, next, rest)
+		}
+	}
+}

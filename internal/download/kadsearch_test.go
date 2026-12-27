@@ -133,3 +133,17 @@ func TestGlobalSearchWithKad(t *testing.T) {
 		t.Fatalf("err %v", err)
 	}
 }
+
+// Kad and ed3k need no server: a plain search asks them when none is connected.
+func TestSearchWithoutServer(t *testing.T) {
+	m := NewManager(Config{ED3KSearch: func(_ context.Context, _ server.Query, found func(server.Result)) error {
+		found(server.Result{Hash: ed2k.Hash{1}, Name: "Quiet Orchard.mkv", Size: 1000, Sources: 1})
+		return nil
+	}})
+	if res, err := m.Search(t.Context(), server.Query{Keywords: "quiet"}, 1); err != nil || len(res) != 1 {
+		t.Fatal(res, err)
+	}
+	if _, err := NewManager(Config{}).Search(t.Context(), server.Query{Keywords: "quiet"}, 1); err != ErrNoServer {
+		t.Fatal(err)
+	}
+}
